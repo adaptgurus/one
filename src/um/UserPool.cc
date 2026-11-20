@@ -928,6 +928,7 @@ bool UserPool::authenticate_server(unique_ptr<User> user,
                                    int&          umask)
 {
     bool result = false;
+    bool cache_server_token = false;
 
     ostringstream oss;
 
@@ -952,6 +953,12 @@ bool UserPool::authenticate_server(unique_ptr<User> user,
     server_password = user->password;
 
     auth_driver = user->auth_driver;
+
+    // Built-in server tokens carry an authenticated expiration deadline.
+    // The driver interface does not return that deadline, so the generic
+    // session TTL cannot safely cache these authentication results.
+    cache_server_token = auth_driver != "server_cipher" &&
+                         auth_driver != "server_x509";
 
     AuthRequest ar(user->oid, user->get_groups());
 
@@ -1005,7 +1012,7 @@ bool UserPool::authenticate_server(unique_ptr<User> user,
 
     // Include the target and EGID in the cache key so a token cannot be
     // reused with a different effective group.
-    result = user->session->is_valid(token);
+    result = cache_server_token && user->session->is_valid(token);
 
     umask  = user->get_umask();
 
@@ -1053,11 +1060,14 @@ bool UserPool::authenticate_server(unique_ptr<User> user,
         goto auth_failure_driver;
     }
 
-    user = get(user_id);
-
-    if (user != 0)
+    if (cache_server_token)
     {
-        user->session->set(token, _session_expiration_time);
+        user = get(user_id);
+
+        if (user != 0)
+        {
+            user->session->set(token, _session_expiration_time);
+        }
     }
 
     return true;
