@@ -19,6 +19,7 @@ from collections import defaultdict
 import io
 import platform
 import sys
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -41,6 +42,11 @@ from lib.mapper.model import (
     VNetCapacity,
 )
 from lib.models.scheduler_driver_action import SchedulerDriverAction
+from lib.resilience import (
+    ResiliencePolicy,
+    migration_cooldown_holds,
+    validate_resilience,
+)
 
 
 class OptimizerParser:
@@ -75,6 +81,7 @@ class OptimizerParser:
             "MIGRATION_THRESHOLD": -1,
             "HOST_MIGRATION_THRESHOLD": -1,
             "DS_MIGRATION_THRESHOLD": 0,
+            "MIGRATION_COOLDOWN_SECONDS": 0,
             "WEIGHTS": {
                 "CPU_USAGE": 1,
             },
@@ -82,9 +89,25 @@ class OptimizerParser:
         "PREDICTIVE": 0,
         "MEMORY_SYSTEM_DS_SCALE": 0,
         "DIFFERENT_VNETS": True,
+        "RESILIENCE": {
+            "ENABLED": False,
+            "HOST_FAILURE_TOLERANCE": 0,
+            "FAILURE_DOMAIN_TOLERANCE": 0,
+            "CPU_RESERVE_PERCENT": 0,
+            "MEMORY_RESERVE_PERCENT": 0,
+            "MIN_HEALTHY_HOSTS": 1,
+            "FAILURE_DOMAIN_SPREAD": False,
+            "REQUIRE_FAILURE_DOMAIN_LABELS": False,
+            "COMBINED_FAILURE_MODES": False,
+            "MAX_GROUP_MIGRATIONS": -1,
+            "MAX_FAILURE_SCENARIOS": 1024,
+        },
     }
 
     __slots__ = (
+        "_checked_request",
+        "_reserve_input",
+        "_reserve_state",
         "parser",
         "scheduler_driver_action",
         "config",
@@ -100,6 +123,13 @@ class OptimizerParser:
     )
 
     def __init__(self, stdin_data: bytes, mode: str):
+        from lib.checked_request import request_binding
+        from lib.reserve_input import reserve_input
+        self._reserve_input = reserve_input(stdin_data, mode)
+        self._reserve_state = None
+        self._checked_request = request_binding(stdin_data)
+        if self._checked_request is not None and mode.lower() != "optimize":
+            raise ValueError("Checked request is only valid for native optimization")
         self.parser = XmlParser()
         self.parser.config.fail_on_unknown_properties = False
         self.scheduler_driver_action: SchedulerDriverAction = self.parser.parse(
@@ -128,10 +158,10 @@ class OptimizerParser:
                 elif item.qname.upper() == "DS_MIGRATE":
                     attrs["DS_MIGRATE"] = item.text.upper() == "YES"
             if type_ == "SYSTEM_DS":
+                attrs["CLUSTERS"] = list(data.clusters.id)
                 if (shared := attrs.get("SHARED")) == "YES":
                     attrs["TOTAL_MB"] = data.total_mb
                     attrs["USED_MB"] = data.used_mb
-                    attrs["CLUSTERS"] = data.clusters.id
                     shared_dstore_attrs[data.id] = attrs
                 elif shared == "NO":
                     local_dstore_attrs[data.id] = attrs
@@ -147,12 +177,18 @@ class OptimizerParser:
         # The hosts assiciated to the system local datastores.
         # Dict {dstore id: host ids} for system local datastores.
         local_dstore_hosts: defaultdict[int, set[int]] = defaultdict(set)
+        host_cluster_ids: dict[int, int] = {}
         for host_data in self.scheduler_driver_action.host_pool.host:
-            host_id = host_data.id
+            host_id = int(host_data.id)
+            host_cluster_ids[host_id] = int(host_data.cluster_id)
             for dstore_data in host_data.host_share.datastores.ds:
                 if dstore_data.id in local_dstore_attrs:
                     local_dstore_hosts[dstore_data.id].add(host_id)
-        self._system_local_dstore_hosts = local_dstore_hosts
+        self._system_local_dstore_hosts = self._expand_local_dstore_hosts(
+            local_dstore_hosts,
+            local_dstore_attrs,
+            host_cluster_ids,
+        )
 
         # Currently used hosts and datastores.
         curr_alloc: dict[int, int] = {}
@@ -174,9 +210,72 @@ class OptimizerParser:
         self._used_local_dstores = used_local_dstores
         self._used_shared_dstores = used_shared_dstores
 
+    def reserve_proof(self, plan, current_placement, proposed_placement):
+        if self._reserve_input is None:
+            return None
+        if self._reserve_state is None:
+            raise ValueError("Native reserve input has not been validated")
+        from lib.models.admission import AdmissionProof
+        from lib.reserve_outcome import validate_outcome, outcome_sha256
+        hosts, requirements, policy, groups, background, recovery, degraded = self._reserve_state
+        if self._reserve_input.binding.resource_id != plan.id:
+            raise ValueError("Native reserve proof resource differs from emitted plan")
+        if not policy.enabled:
+            # Correlate and consume this native input without claiming a
+            # reserve proof. Explicit native NO remains ordinary unprotected
+            # scheduling, with native final capacity enforcement unchanged.
+            return AdmissionProof(self._reserve_input.binding, "UNPROTECTED", outcome_sha256(plan), len(plan.action))
+        protection, digest = validate_outcome(
+            plan, current_placement, proposed_placement, hosts, requirements, policy, groups,
+            background_ids=background, recovery_ids=recovery, degraded_recovery=degraded,
+        )
+        return AdmissionProof(self._reserve_input.binding, protection, digest, len(plan.action))
+
+    @property
+    def checked_request(self):
+        return self._checked_request
+
     @property
     def plan_id(self) -> int:
         return self._plan_id
+
+    @property
+    def plan_template_sha256(self) -> str | None:
+        """Echo the native request's template identity without recomputing XML."""
+        if self._plan_id < 0:
+            return None
+        clusters = self.scheduler_driver_action.cluster_pool.cluster
+        matches = [cluster for cluster in clusters if int(cluster.id) == self._plan_id]
+        if len(matches) != 1:
+            raise ValueError("Optimization request must identify exactly one cluster")
+        digest = getattr(matches[0], "template_sha256", None)
+        if digest is not None and (len(digest) != 64 or any(
+                c not in "0123456789abcdef" for c in digest)):
+            raise ValueError("Invalid native cluster template SHA-256")
+        return digest
+
+    @property
+    def plan_eligibility(self) -> dict[tuple[int, int], str] | None:
+        """Echo only the candidate identities captured in native optimizer input."""
+        native = self.scheduler_driver_action.one_drs_eligibility
+        if native is None:
+            return None  # Legacy input stays explicitly unbound.
+        allowed = {}
+        for vm in self.scheduler_driver_action.requirements.vm:
+            if type(vm.id) is not int or vm.id < 0 or vm.id in allowed or vm.hosts is None:
+                raise ValueError("Invalid native eligibility requirement identity")
+            allowed[vm.id] = set(vm.hosts.id)
+        tokens = {}
+        for candidate in native.candidate:
+            vm_id, host_id, digest = candidate.vm_id, candidate.host_id, candidate.sha256
+            if (type(vm_id) is not int or type(host_id) is not int or vm_id < 0 or host_id < 0
+                    or host_id not in allowed.get(vm_id, set())
+                    or not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)
+                    or (vm_id, host_id) in tokens):
+                raise ValueError("Invalid or duplicate native eligibility candidate")
+            tokens[(vm_id, host_id)] = digest
+        return tokens
 
     @classmethod
     def _resolve_solver_path(cls, path: str) -> str:
@@ -256,6 +355,9 @@ class OptimizerParser:
         sched_config["PREDICTIVE"] = config_data.get(
             "PREDICTIVE", cls.DEFAULT_CONFIG["PREDICTIVE"]
         )
+        resilience = cls.DEFAULT_CONFIG["RESILIENCE"].copy()
+        resilience.update(config_data.get("RESILIENCE", {}) or {})
+        sched_config["RESILIENCE"] = resilience
 
         return {
             "MODE": mode_config,
@@ -274,6 +376,7 @@ class OptimizerParser:
             allowed_migrations = -1
             allowed_host_migrations = -1
             allowed_storage_migrations = 0
+            migration_cooldown_seconds = 0
             migration_priority = None
         else:
             cluster_config = self._parse_cluster()
@@ -292,13 +395,17 @@ class OptimizerParser:
                 "DS_MIGRATION_THRESHOLD",
                 self.config["MODE"]["DS_MIGRATION_THRESHOLD"],
             )
+            migration_cooldown_seconds = cluster_config.get(
+                "MIGRATION_COOLDOWN_SECONDS",
+                self.config["MODE"].get("MIGRATION_COOLDOWN_SECONDS", 0),
+            )
             smp = self.config["MODE"].get("PRIORITIZE_STORAGE_MIGRATIONS", "")
             if smp is True or str(smp).upper() == "YES":
                 migration_priority = "storage"
             else:
                 migration_priority = "host"
-            self.config["PREDICTIVE"] = cluster_config.get(
-                "PREDICTIVE", self.config["PREDICTIVE"]
+            self.config["PREDICTIVE"] = self._effective_predictive(
+                cluster_config, self.config["PREDICTIVE"]
             )
             criteria = (
                 self._normalize_weights(cluster_config["WEIGHTS"])
@@ -306,21 +413,60 @@ class OptimizerParser:
                 else policy.lower()
             )
             self._plan_id = self.scheduler_driver_action.cluster_pool.cluster[0].id
-        vmg, affined_hosts, anti_affined_hosts = self._parse_vm_groups()
+        (
+            vmg,
+            affined_hosts,
+            anti_affined_hosts,
+            resilience_affined_hosts,
+            resilience_anti_affined_hosts,
+        ) = self._parse_vm_groups()
         vm_reqs_dict = self._parse_vm_requirements()
-        for vm_req in self.scheduler_driver_action.requirements.vm:
-            if vm_req.id in affined_hosts:
-                # Available hosts are only the affined hosts
-                new_host_ids = affined_hosts[vm_req.id]
-            elif vm_req.id in anti_affined_hosts:
-                # Remove anti-affined hosts from the available host_ids
-                current_ids = vm_reqs_dict[vm_req.id].host_ids
-                new_host_ids = current_ids - anti_affined_hosts[vm_req.id]
-            else:
-                continue
-            vm_reqs_dict[vm_req.id] = replace(
-                vm_reqs_dict[vm_req.id], host_ids=new_host_ids
-            )
+
+        # Recovery admission must preserve explicit VMGroup host policies, but
+        # it must not inherit optimizer-only exclusions derived from the
+        # current placement of peer VMs. Anti-affinity between VMs is modeled
+        # directly by validate_resilience() across each failure scenario.
+        resilience_vm_reqs_dict = vm_reqs_dict.copy()
+
+        def apply_host_constraints(requirements, host_affined, host_anti_affined):
+            for vm_req in self.scheduler_driver_action.requirements.vm:
+                # Independently apply both native host constraints. Their
+                # coexistence must never discard a deny-set or restore a host
+                # excluded by native authorization / SCHED_REQUIREMENTS.
+                new_host_ids = requirements[vm_req.id].host_ids
+                if vm_req.id in host_affined:
+                    new_host_ids = new_host_ids & host_affined[vm_req.id]
+                if vm_req.id in host_anti_affined:
+                    new_host_ids = new_host_ids - host_anti_affined[vm_req.id]
+                requirements[vm_req.id] = replace(
+                    requirements[vm_req.id], host_ids=new_host_ids
+                )
+
+        apply_host_constraints(vm_reqs_dict, affined_hosts, anti_affined_hosts)
+        apply_host_constraints(
+            resilience_vm_reqs_dict,
+            resilience_affined_hosts,
+            resilience_anti_affined_hosts,
+        )
+
+        if self._reserve_input is not None and self.mode.upper() == "PLACE":
+            for vid in self._reserve_input.background_ids:
+                requirement = vm_reqs_dict.get(vid)
+                current_host = self._curr_alloc.get(vid)
+                if requirement is None or current_host is None or requirement.state is VMState.PENDING:
+                    raise ValueError("Native resident context lacks current placement custody")
+                current_ds = self._used_shared_dstores.get(vid, self._used_local_dstores.get(vid))
+                fixed_storage = {}
+                for key, storage in requirement.storage.items():
+                    if vid in self._used_shared_dstores:
+                        if current_ds not in storage.shared_dstore_ids:
+                            raise ValueError("Native resident shared datastore is no longer eligible")
+                        fixed_storage[key] = replace(storage, shared_dstore_ids=[current_ds], local_dstore_ids={})
+                    else:
+                        if current_ds is None or storage.local_dstore_ids is None or current_ds not in storage.local_dstore_ids.get(current_host, []):
+                            raise ValueError("Native resident local datastore is no longer eligible")
+                        fixed_storage[key] = replace(storage, shared_dstore_ids=[], local_dstore_ids={current_host: [current_ds]})
+                vm_reqs_dict[vid] = replace(requirement, host_ids=requirement.host_ids & {current_host}, storage=fixed_storage)
 
         if allowed_migrations == -1:
             migrations = None
@@ -335,23 +481,180 @@ class OptimizerParser:
         else:
             storage_migrations = allowed_storage_migrations
 
-        used_local_dstores = self._used_local_dstores
-        used_shared_dstores = self._used_shared_dstores
-        curr_placement: list[Allocation] = []
-        for vm_id, host_id in self._curr_alloc.items():
-            if (dstore_id := used_local_dstores.get(vm_id)) is not None:
-                alloc = Allocation(vm_id, host_id, dstore_id, "local")
-            elif (dstore_id := used_shared_dstores.get(vm_id)) is not None:
-                alloc = Allocation(vm_id, host_id, dstore_id, "shared")
-            else:
-                alloc = Allocation(vm_id, host_id)
-            curr_placement.append(alloc)
+        curr_placement = self._build_current_placement(
+            self._curr_alloc,
+            self._used_local_dstores,
+            self._used_shared_dstores,
+            vm_reqs_dict,
+        )
+
+        host_capacities = self._parse_host_capacities()
+
+        # A healthy-host migration cooldown is only an optimization
+        # disruption guard; it must never remove recovery destinations from
+        # N+K admission. resilience_vm_reqs_dict already contains only the
+        # static host constraints that also apply during recovery.
+        if self.mode.upper() == "OPTIMIZE" and migration_cooldown_seconds > 0:
+            healthy_ids = {host.id for host in host_capacities if host.healthy}
+            vm_pool = {
+                int(vm.id): vm
+                for vm in self.scheduler_driver_action.vm_pool.vm
+            }
+            now = int(time.time())
+            for vm_id, vm_req in tuple(vm_reqs_dict.items()):
+                current_host = self._curr_alloc.get(vm_id)
+                vm_obj = vm_pool.get(vm_id)
+                history = (
+                    vm_obj.history_records.history
+                    if vm_obj is not None and vm_obj.history_records
+                    else []
+                )
+                if not history:
+                    continue
+                latest = max(history, key=lambda item: int(item.seq or 0))
+                started = int(latest.stime or 0)
+                if not migration_cooldown_holds(
+                    current_host=current_host,
+                    eligible_host_ids=vm_req.host_ids,
+                    healthy_host_ids=healthy_ids,
+                    last_placement_time=started,
+                    cooldown_seconds=migration_cooldown_seconds,
+                    now=now,
+                ):
+                    continue
+                vm_reqs_dict[vm_id] = replace(
+                    vm_req, host_ids={current_host}
+                )
+                self.log_vm(
+                    "INFO",
+                    vm_id,
+                    "Host migration suppressed by OneDRS cooldown; "
+                    f"{migration_cooldown_seconds - (now - started)}s remaining",
+                )
+
+        resilience_config = self.config["RESILIENCE"].copy()
+        # Resilience is a cluster admission contract, so it must govern both
+        # initial PLACE and later OPTIMIZE operations. Restricting cluster
+        # overrides to OPTIMIZE would let a new VM bypass N+K admission.
+        cluster_resilience = self._parse_cluster()
+        for key in resilience_config:
+            if (
+                key in cluster_resilience
+                and cluster_resilience[key] is not None
+            ):
+                resilience_config[key] = cluster_resilience[key]
+
+        if self._reserve_input is not None:
+            # Native explicit NO is the unprotected authority. Native YES must
+            # supply the complete hard policy; no unfenced global fallback.
+            resilience_config = self.DEFAULT_CONFIG["RESILIENCE"].copy()
+            resilience_config.update(self._reserve_input.policy)
+
+        max_group_migrations = int(
+            resilience_config["MAX_GROUP_MIGRATIONS"]
+        )
+        resilience_policy = ResiliencePolicy(
+            enabled=(
+                resilience_config["ENABLED"] is True
+                or str(resilience_config["ENABLED"]).upper() == "YES"
+            ),
+            host_failure_tolerance=int(
+                resilience_config["HOST_FAILURE_TOLERANCE"]
+            ),
+            failure_domain_tolerance=int(
+                resilience_config["FAILURE_DOMAIN_TOLERANCE"]
+            ),
+            cpu_reserve_percent=float(
+                resilience_config["CPU_RESERVE_PERCENT"]
+            ),
+            memory_reserve_percent=float(
+                resilience_config["MEMORY_RESERVE_PERCENT"]
+            ),
+            min_healthy_hosts=max(
+                1, int(resilience_config["MIN_HEALTHY_HOSTS"])
+            ),
+            failure_domain_spread=(
+                resilience_config["FAILURE_DOMAIN_SPREAD"] is True
+                or str(resilience_config["FAILURE_DOMAIN_SPREAD"]).upper()
+                == "YES"
+            ),
+            require_failure_domain_labels=(
+                resilience_config["REQUIRE_FAILURE_DOMAIN_LABELS"] is True
+                or str(
+                    resilience_config["REQUIRE_FAILURE_DOMAIN_LABELS"]
+                ).upper()
+                == "YES"
+            ),
+            combined_failure_modes=(
+                resilience_config["COMBINED_FAILURE_MODES"] is True
+                or str(
+                    resilience_config["COMBINED_FAILURE_MODES"]
+                ).upper()
+                == "YES"
+            ),
+            max_group_migrations=(
+                None if max_group_migrations < 0 else max_group_migrations
+            ),
+            max_failure_scenarios=max(
+                1, int(resilience_config["MAX_FAILURE_SCENARIOS"])
+            ),
+        )
+        vm_pool_by_id = {
+            int(vm.id): vm for vm in self.scheduler_driver_action.vm_pool.vm
+        }
+        resilience_vm_requirements = []
+        for vm_req in resilience_vm_reqs_dict.values():
+            vm_obj = vm_pool_by_id.get(vm_req.id)
+            if vm_obj is not None and self._vm_resilience_exempt(vm_obj):
+                if self._reserve_input is not None and resilience_policy.enabled:
+                    raise ValueError("Native protected outcome cannot yet certify resilience-exempt resident custody")
+                self.log_vm(
+                    "INFO",
+                    vm_req.id,
+                    "Excluded from LayerSentry resilience admission by "
+                    "LAYERSENTRY_DRS_RESILIENCE_EXEMPT=YES",
+                )
+                continue
+            resilience_vm_requirements.append(vm_req)
+
+        background = self._reserve_input.background_ids if self._reserve_input is not None else frozenset()
+        recovery = frozenset(
+            vid for vid, vm in vm_pool_by_id.items()
+            if vid not in background and (vm.state, vm.lcm_state, vm.resched) == (3, 16, 1)
+            and vid in resilience_vm_reqs_dict
+        ) if self._reserve_input is not None and self._reserve_input.recovery_only else frozenset()
+        degraded = bool(self._reserve_input is not None and self._reserve_input.recovery_only and resilience_policy.enabled)
+        if degraded:
+            selected = set(vm_reqs_dict) - set(background)
+            if not recovery or selected != set(recovery):
+                raise ValueError("Native degraded recovery input contains discretionary or new demand")
+            self.log_general("INFO", "Native recovery proposal requires outcome validation; configured failure tolerances remain unchanged and spare protection is DEGRADED")
+        else:
+            report = validate_resilience(
+                host_capacities,
+                resilience_vm_requirements,
+                resilience_policy,
+                vm_groups=vmg,
+            )
+            self.log_general(
+                "INFO",
+                "Resilience input validation passed: "
+                f"healthy_hosts={report.healthy_hosts} "
+                f"host_failures={report.host_failure_tolerance} "
+                f"domain_failures={report.failure_domain_tolerance}",
+            )
+        self._reserve_state = (host_capacities, resilience_vm_requirements, resilience_policy, vmg, background, recovery, degraded)
 
         return ILPOptimizer(
             current_placement=curr_placement,
             vm_requirements=list(vm_reqs_dict.values()),
             vm_groups=vmg,
-            host_capacities=self._parse_host_capacities(),
+            # Never offer ERROR/DISABLED/OFFLINE hosts as placement targets.
+            # They remain in the resilience inventory so existing failures are
+            # accounted for, but OneDRS may place only on MONITORED hosts.
+            host_capacities=[
+                host for host in host_capacities if host.healthy
+            ],
             dstore_capacities=self._parse_shared_dstore_capacities(),
             image_dstore_capacities=self._parse_image_dstore_capacities(),
             vnet_capacities=self._parse_vnet_capacities(),
@@ -361,87 +664,112 @@ class OptimizerParser:
             allowed_host_migrations=host_migrations,
             allowed_storage_migrations=storage_migrations,
             migration_priority=migration_priority,
+            failure_domain_spread=resilience_policy.failure_domain_spread,
+            max_group_migrations=resilience_policy.max_group_migrations,
             solver=self.config["SOLVER"],
         )
 
     def _parse_vm_requirements(self) -> dict[int, VMRequirements]:
         vm_requirements = {}
-        vm_pool = {
-            vm.id: vm for vm in self.scheduler_driver_action.vm_pool.vm
-        }
+        # Never let duplicate identities overwrite one another or silently
+        # omit a required VM. This is native snapshot validation, not a grant
+        # to change workload power-state, placement or protection policy.
+        vm_pool = {}
+        for vm in self.scheduler_driver_action.vm_pool.vm:
+            if type(vm.id) is not int or vm.id < 0:
+                raise ValueError("invalid native VM identity")
+            if vm.id in vm_pool:
+                raise ValueError(f"duplicate native VM identity {vm.id}")
+            vm_pool[vm.id] = vm
+
+        required_ids = set()
         for vm_req in self.scheduler_driver_action.requirements.vm:
-            if vm := vm_pool.get(vm_req.id):
-                sys_storage, img_storage = self._build_vm_storage(vm, vm_req)
-                cpu_current = float(vm.monitoring.cpu or 0)
-                cpu_forecast = float(vm.monitoring.cpu_forecast or 0)
-                net_current = float(vm.monitoring.nettx_bw or 0) + float(
-                    vm.monitoring.netrx_bw or 0
-                )
-                net_forecast = float(vm.monitoring.nettx_bw_forecast or 0) + float(
-                    vm.monitoring.netrx_bw_forecast or 0
-                )
-                disk_current = float(vm.monitoring.diskrdbytes_bw or 0) + float(
-                    vm.monitoring.diskwrbytes_bw or 0
-                )
-                disk_forecast = float(
-                    vm.monitoring.diskrdbytes_bw_forecast or 0
-                ) + float(vm.monitoring.diskwrbytes_bw_forecast or 0)
-                # Predictive factor only for 'optimize'
-                cpu_usage = (
-                    self._apply_predictive_adjustment(cpu_current, cpu_forecast)
-                    if self.mode.upper() == "OPTIMIZE"
-                    else cpu_current
-                ) / 100.0
-                net_usage = (
-                    self._apply_predictive_adjustment(net_current, net_forecast)
-                    if self.mode.upper() == "OPTIMIZE"
-                    else net_current
-                )
-                disk_usage = (
-                    self._apply_predictive_adjustment(disk_current, disk_forecast)
-                    if self.mode.upper() == "OPTIMIZE"
-                    else disk_current
-                )
+            if type(vm_req.id) is not int or vm_req.id < 0:
+                raise ValueError("invalid native VM requirement")
+            if vm_req.id in required_ids:
+                raise ValueError(f"duplicate native VM requirement {vm_req.id}")
+            required_ids.add(vm_req.id)
+        for vm_req in self.scheduler_driver_action.requirements.vm:
+            vm = vm_pool.get(vm_req.id)
+            if vm is None:
+                raise ValueError(f"required VM {vm_req.id} is absent from native snapshot")
+            try:
+                vm_state = self._map_vm_requirement_state(vm, vm_req)
+            except ValueError as error:
+                raise ValueError(f"VM {vm_req.id}: {error}") from error
+            sys_storage, img_storage = self._build_vm_storage(vm, vm_req)
+            cpu_current = float(vm.monitoring.cpu or 0)
+            cpu_forecast = float(vm.monitoring.cpu_forecast or 0)
+            net_current = float(vm.monitoring.nettx_bw or 0) + float(
+                vm.monitoring.netrx_bw or 0
+            )
+            net_forecast = float(vm.monitoring.nettx_bw_forecast or 0) + float(
+                vm.monitoring.netrx_bw_forecast or 0
+            )
+            disk_current = float(vm.monitoring.diskrdbytes_bw or 0) + float(
+                vm.monitoring.diskwrbytes_bw or 0
+            )
+            disk_forecast = float(
+                vm.monitoring.diskrdbytes_bw_forecast or 0
+            ) + float(vm.monitoring.diskwrbytes_bw_forecast or 0)
+            # Predictive factor only for 'optimize'
+            cpu_usage = (
+                self._apply_predictive_adjustment(cpu_current, cpu_forecast)
+                if self.mode.upper() == "OPTIMIZE"
+                else cpu_current
+            ) / 100.0
+            net_usage = (
+                self._apply_predictive_adjustment(net_current, net_forecast)
+                if self.mode.upper() == "OPTIMIZE"
+                else net_current
+            )
+            disk_usage = (
+                self._apply_predictive_adjustment(disk_current, disk_forecast)
+                if self.mode.upper() == "OPTIMIZE"
+                else disk_current
+            )
 
-                host_ids = set(vm_req.hosts.id)
-                if (
-                    self.mode.upper() == "OPTIMIZE"
-                    and vm.user_template is not None
-                ):
-                    for item in vm.user_template.any_element:
-                        if (
-                            item.qname.upper() == "ONEDRS_BLOCKED"
-                            and (item.text or "").upper() == "YES"
-                        ):
-                            curr_host_id = self._curr_alloc.get(vm.id)
-                            host_ids &= {curr_host_id}
-                            break
+            host_ids = set(vm_req.hosts.id)
+            if (
+                self.mode.upper() == "OPTIMIZE"
+                and vm.user_template is not None
+            ):
+                for item in vm.user_template.any_element:
+                    if (
+                        item.qname.upper() == "ONEDRS_BLOCKED"
+                        and (item.text or "").upper() == "YES"
+                    ):
+                        curr_host_id = self._curr_alloc.get(vm.id)
+                        host_ids &= {curr_host_id}
+                        break
 
-                vm_requirements[int(vm_req.id)] = VMRequirements(
-                    id=int(vm_req.id),
-                    state=self._map_vm_state(vm.state, vm.lcm_state),
-                    memory=int(vm.template.memory),
-                    cpu_ratio=float(vm.template.cpu),
-                    cpu_usage=cpu_usage,
-                    storage=sys_storage,
-                    image_storage=img_storage,
-                    disk_usage=disk_usage,
-                    pci_devices=self._build_pci_devices_requirements(
-                        vm.template.pci
-                    ),
-                    host_ids=host_ids,
-                    share_vnets=not self.config["DIFFERENT_VNETS"],
-                    nic_matches={nic.id: nic.vnets.id for nic in vm_req.nic},
-                    net_usage=net_usage,
-                )
+            vm_requirements[int(vm_req.id)] = VMRequirements(
+                id=int(vm_req.id),
+                state=vm_state,
+                memory=int(vm.template.memory),
+                cpu_ratio=float(vm.template.cpu),
+                cpu_usage=cpu_usage,
+                storage=sys_storage,
+                image_storage=img_storage,
+                disk_usage=disk_usage,
+                pci_devices=self._build_pci_devices_requirements(
+                    vm.template.pci
+                ),
+                host_ids=host_ids,
+                share_vnets=not self.config["DIFFERENT_VNETS"],
+                nic_matches={nic.id: nic.vnets.id for nic in vm_req.nic},
+                net_usage=net_usage,
+            )
         return vm_requirements
 
-    def _parse_vm_groups(self) -> list[VMGroup]:
-        # IDs of the required VMs
-        allowed_vm_ids = {vm.id for vm in self.scheduler_driver_action.requirements.vm}
-        # OpenNebla VM Groups
-        # groups = {group_id: {role_name: set(vm_ids)}}
-        groups = {}
+    def _parse_vm_groups(self) -> tuple[
+        list[VMGroup], dict[int, set[int]], dict[int, set[int]],
+        dict[int, set[int]], dict[int, set[int]],
+    ]:
+        # Native VMGroup definitions remain the authority. These are temporary
+        # optimizer constraints, not a separate membership or placement store.
+        required_ids = {vm.id for vm in self.scheduler_driver_action.requirements.vm}
+        members = {}
         for vm in self.scheduler_driver_action.vm_pool.vm:
             if not vm.template.vmgroup:
                 continue
@@ -450,174 +778,187 @@ class OptimizerParser:
                 for child in vm.template.vmgroup.children
             }
             gid, role = int(attrs.get("VMGROUP_ID")), attrs.get("ROLE")
-            groups.setdefault(gid, {}).setdefault(role, set()).add(vm.id)
-        # Auxiliar dict for creating role to role affinity
-        aux_vmg = {}
-        # vmg = list[VMGroup]
-        vmg, idx = [], 0
-        # Dicts for Host-VM Affinity
-        # affined_hosts = {vm_id: set(host_ids)}
-        # anti_affined_hosts = {vm_id: set(host_ids)}
-        affined_hosts, anti_affined_hosts = {}, {}
-        # Create VM Groups for VM-VM and Host-VM Affinity
-        for group in self.scheduler_driver_action.vm_group_pool.vm_group:
-            gid = int(group.id)
-            if gid not in groups:
+            if gid < 0 or not role:
+                raise ValueError("Invalid native VMGroup membership")
+            members.setdefault(gid, {}).setdefault(role, set()).add(vm.id)
+
+        native_groups = {
+            int(group.id): group
+            for group in self.scheduler_driver_action.vm_group_pool.vm_group
+        }
+        if set(members) - set(native_groups):
+            raise ValueError("Native VMGroup definition is missing")
+
+        affined_sets, anti_sets = [], set()
+        static_affined_hosts, static_anti_affined_hosts = {}, {}
+
+        def host_ids(value):
+            result = {int(item.strip()) for item in value.split(",")}
+            if any(hid < 0 for hid in result):
+                raise ValueError("Invalid native VMGroup host constraint")
+            return result
+
+        for gid, role_members in members.items():
+            group = native_groups[gid]
+            roles = {role.name: role for role in group.roles.role}
+            if set(role_members) - set(roles):
+                raise ValueError("Native VMGroup role is missing")
+
+            for name, role in roles.items():
+                ids = role_members.get(name, set())
+                # HOST_AFFINED and HOST_ANTI_AFFINED may coexist. Preserve both
+                # for optimizer and resilience projections; neither widens the
+                # native authorization / scheduling-requirements candidates.
+                for value, destination in (
+                    (role.host_affined, static_affined_hosts),
+                    (role.host_anti_affined, static_anti_affined_hosts),
+                ):
+                    if value is not None and value.strip():
+                        hosts = host_ids(value)
+                        for vm_id in ids:
+                            destination[vm_id] = set(hosts)
+                policy = (role.policy or "").upper()
+                if ids and policy == "AFFINED":
+                    affined_sets.append(set(ids))
+                elif ids and policy == "ANTI_AFFINED":
+                    anti_sets.add(frozenset(ids))
+
+            if group.template is None:
                 continue
-            for role_obj in group.roles.role:
-                if role_obj.name not in groups[gid]:
+            for attribute in group.template.children:
+                policy = attribute.qname.upper()
+                if policy not in ("AFFINED", "ANTI_AFFINED"):
                     continue
-                if (
-                    role_obj.host_affined is not None
-                    or role_obj.host_anti_affined is not None
-                ):
-                    target_hosts = (
-                        affined_hosts
-                        if role_obj.host_affined is not None
-                        else anti_affined_hosts
-                    )
-                    host_list = (
-                        role_obj.host_affined or role_obj.host_anti_affined
-                    ).split(",")
-                    for vm_id in groups[gid][role_obj.name]:
-                        # Affined or anti-affined host policies
-                        target_hosts.setdefault(vm_id, set()).update(
-                            map(int, host_list)
-                        )
-                if role_obj.policy:
-                    vm_group = VMGroup(
-                        id=idx,
-                        affined=role_obj.policy.upper() == "AFFINED",
-                        vm_ids=groups[gid][role_obj.name],
-                    )
-                    vmg.append(vm_group)
-                    aux_vmg[(gid, role_obj.name)] = vm_group
-                    idx += 1
+                # Native VMGroupRoles::names_to_ids splits commas and trims
+                # each role. A comma followed by a space is not required.
+                names = sorted({name.strip() for name in (attribute.text or "").split(",")})
+                if any(not name or name not in roles for name in names):
+                    raise ValueError("Native VMGroup rule references an unknown role")
+                if policy == "AFFINED":
+                    ids = set().union(*(role_members.get(name, set()) for name in names))
+                    if ids:
+                        affined_sets.append(ids)
                 else:
-                    # Only for Role-Role affinity or VM-Host affinity
-                    vm_group = VMGroup(
-                        id=idx, affined=False, vm_ids=groups[gid][role_obj.name]
-                    )
-                    aux_vmg[(gid, role_obj.name)] = vm_group
-                    idx += 1
-        # Create VM Groups for Role-Role affinity
-        for group in self.scheduler_driver_action.vm_group_pool.vm_group:
-            gid = int(group.id)
-            if gid not in groups:
+                    # Inter-role anti-affinity excludes pairs across roles;
+                    # it does not invent anti-affinity inside a role whose
+                    # native POLICY is absent. Intra-role rules are above.
+                    for index, left in enumerate(names):
+                        for right in names[index + 1:]:
+                            for a in role_members.get(left, set()):
+                                for b in role_members.get(right, set()):
+                                    anti_sets.add(frozenset((a, b)))
+
+        # Merge affinity transitively without mutating an iterated list. The
+        # existing components are disjoint, so a union cannot miss a prior one.
+        components = []
+        for ids in affined_sets:
+            merged, remaining = set(ids), []
+            for component in components:
+                if merged & component:
+                    merged |= component
+                else:
+                    remaining.append(component)
+            components = remaining + [merged]
+
+        affined_hosts = {vid: set(hosts) for vid, hosts in static_affined_hosts.items()}
+        anti_affined_hosts = {vid: set(hosts) for vid, hosts in static_anti_affined_hosts.items()}
+        constraints = [(True, ids) for ids in components]
+        constraints += [(False, set(ids)) for ids in anti_sets]
+        constraints.sort(key=lambda item: (not item[0], tuple(sorted(item[1]))))
+        result = []
+        for affined, ids in constraints:
+            required = ids & required_ids
+            if not required:
                 continue
-            if not group.template:
-                continue
-            template_attr = [
-                {child.qname.upper(): child.text} for child in group.template.children
-            ]
-            for attr in template_attr:
-                # Affined role to role
-                if "AFFINED" in attr:
-                    affined_role = VMGroup(id=idx, affined=True, vm_ids=set())
-                    for role in attr["AFFINED"].split(", "):
-                        if (gid, role) in aux_vmg:
-                            affined_role.vm_ids.update(aux_vmg[(gid, role)].vm_ids)
-                    # Add affined_role only if there are req vm with affined roles
-                    if affined_role.vm_ids:
-                        vmg.append(affined_role)
-                        idx += 1
-                # Anti affined role to role
-                elif "ANTI_AFFINED" in attr:
-                    anti_affined_role = VMGroup(id=idx, affined=False, vm_ids=set())
-                    for role in attr["ANTI_AFFINED"].split(", "):
-                        if (gid, role) in aux_vmg:
-                            # Join anti-affined VMGroups
-                            if not aux_vmg[(gid, role)].affined:
-                                anti_affined_role.vm_ids.update(
-                                    aux_vmg[(gid, role)].vm_ids
-                                )
-                            # Create special anti-affined rules for affined roles
-                            else:
-                                for _role in attr["ANTI_AFFINED"].split(", "):
-                                    if _role == role:
-                                        continue
-                                    for vm_id in aux_vmg[(gid, _role)].vm_ids:
-                                        idx += 1
-                                        extra_vmg = VMGroup(
-                                            idx,
-                                            False,
-                                            {
-                                                sorted(aux_vmg[(gid, role)].vm_ids)[0],
-                                                vm_id,
-                                            },
-                                        )
-                                        vmg.append(extra_vmg)
-                    # Add anti_affined_role only if there are req vm with anti_affined roles
-                    if anti_affined_role.vm_ids:
-                        vmg.append(anti_affined_role)
-                        idx += 1
-        # List of VMGroups that conatin only required VMs
-        result, idx = [], 0
-        current_placement = self._curr_alloc
-        for vm_group in vmg:
-            target_hosts = affined_hosts if vm_group.affined else anti_affined_hosts
-            new_group = VMGroup(idx, vm_group.affined, set())
-            for vm_id in vm_group.vm_ids:
-                if vm_id in allowed_vm_ids:
-                    for aux_vm_id in vm_group.vm_ids:
-                        if aux_vm_id in current_placement:
-                            # Affined or anti-affined host by the placed VMs
-                            target_hosts.setdefault(vm_id, set()).add(
-                                current_placement[aux_vm_id]
-                            )
-                    # Return only required VMs
-                    # NOTE: If the role has at least 1 running VM, we won't
-                    # create a VMGroup for the requested VMs
-                    if not (vm_group.vm_ids & current_placement.keys()):
-                        new_group.vm_ids.add(vm_id)
-            if new_group.vm_ids:
-                result.append(new_group)
-                idx += 1
-        # Merge affined VMGroups
-        for i in range(len(result)):
-            for j in range(i + 1, len(result)):
-                if (
-                    result[i].vm_ids.intersection(result[j].vm_ids)
-                    and result[i].affined
-                    and result[j].affined
-                ):
-                    result[i].vm_ids.update(result[j].vm_ids)
-                    result.pop(j)
-        # Return a unique list that contain the affined and antiaffined roles
-        # and the dicts with the affined and anti_affined hosts
-        return result, affined_hosts, anti_affined_hosts
+            fixed_hosts = {
+                self._curr_alloc[vid] for vid in ids - required_ids
+                if vid in self._curr_alloc and self._curr_alloc[vid] >= 0
+            }
+            for vm_id in required:
+                if affined and fixed_hosts:
+                    # Every fixed affined peer must be compatible. Conflicting
+                    # fixed placements cannot authorize either arbitrary host.
+                    allowed = fixed_hosts if len(fixed_hosts) == 1 else set()
+                    if vm_id in affined_hosts:
+                        affined_hosts[vm_id] &= allowed
+                    else:
+                        affined_hosts[vm_id] = set(allowed)
+                elif not affined and fixed_hosts:
+                    anti_affined_hosts.setdefault(vm_id, set()).update(fixed_hosts)
+            result.append(VMGroup(len(result), affined, set(required)))
+
+        return (
+            result, affined_hosts, anti_affined_hosts,
+            static_affined_hosts, static_anti_affined_hosts,
+        )
 
     def _parse_host_capacities(self) -> list[HostCapacity]:
-        return [
-            HostCapacity(
-                id=int(host.id),
-                memory=Capacity(
-                    total=host.host_share.max_mem / 1000,
-                    usage=self._apply_predictive_adjustment(
-                        float(host.monitoring.capacity.used_memory or 0),
-                        float(host.monitoring.capacity.used_memory_forecast or 0),
-                    )
-                    / 1000,
-                ),
-                cpu=Capacity(
-                    total=host.host_share.max_cpu / 100,
-                    usage=self._apply_predictive_adjustment(
-                        float(host.host_share.cpu_usage or 0),
-                        float(host.monitoring.capacity.used_cpu_forecast or 0),
-                    )
-                    / 100,
-                ),
-                dstores=self._parse_local_dstore_capacities(host),
-                # disk_io=Capacity(total=self._build_disk_io_capacity(host), usage=0.0),
-                net=Capacity(total=self._build_net_capacity(host), usage=0.0),
-                pci_devices=self._build_pci_devices(host.host_share.pci_devices.pci),
-                cluster_id=int(host.cluster_id),
+        result = []
+        for host in self.scheduler_driver_action.host_pool.host:
+            attrs = {
+                child.qname.upper(): str(child.text or "").strip()
+                for child in (host.template.children if host.template else [])
+            }
+            explicit_failure_domain = (
+                attrs.get("LAYERSENTRY_FAILURE_DOMAIN")
+                or attrs.get("FAILURE_DOMAIN")
+                or attrs.get("ZONE")
+                or attrs.get("RACK")
             )
-            for host in self.scheduler_driver_action.host_pool.host
-        ]
+            failure_domain = explicit_failure_domain or f"host:{host.id}"
+            drs_ready = str(
+                attrs.get("LAYERSENTRY_DRS_READY", "YES")
+            ).upper() not in {"NO", "FALSE", "0"}
+            # Native HostShare and host monitoring memory are KiB; VM
+            # TEMPLATE/MEMORY and OneDRS demand are MiB. Keep all three
+            # host memory fields in MiB to avoid false HA admission/refusal.
+            result.append(
+                HostCapacity(
+                    id=int(host.id),
+                    memory=Capacity(
+                        total=host.host_share.max_mem / 1024,
+                        usage=self._apply_predictive_adjustment(
+                            float(host.monitoring.capacity.used_memory or 0),
+                            float(host.monitoring.capacity.used_memory_forecast or 0),
+                        )
+                        / 1024,
+                    ),
+                    cpu=Capacity(
+                        total=host.host_share.max_cpu / 100,
+                        usage=self._apply_predictive_adjustment(
+                            float(host.host_share.cpu_usage or 0),
+                            float(host.monitoring.capacity.used_cpu_forecast or 0),
+                        )
+                        / 100,
+                    ),
+                    dstores=self._parse_local_dstore_capacities(host),
+                    net=Capacity(total=self._build_net_capacity(host), usage=0.0),
+                    pci_devices=self._build_pci_devices(
+                        host.host_share.pci_devices.pci
+                    ),
+                    cluster_id=int(host.cluster_id),
+                    failure_domain=failure_domain,
+                    failure_domain_labeled=bool(explicit_failure_domain),
+                    # A recovered Host can remain MONITORED but explicitly
+                    # withheld from DRS until storage/network/trust warm-up is
+                    # complete.
+                    healthy=self._host_drs_healthy(
+                        int(host.state), drs_ready, qualified=self._reserve_input is not None
+                    ),
+                    committed_memory=float(host.host_share.mem_usage or 0) / 1024,
+                    committed_cpu=float(host.host_share.cpu_usage or 0) / 100,
+                )
+            )
+        return result
 
     def _parse_local_dstore_capacities(self, host) -> dict[int, Capacity]:
         # Returns the capacities of the host system local datastores.
+        #
+        # HostShare lists local SYSTEM_DS entries that are currently observed
+        # on the Host, but an idle Host can omit an otherwise valid cluster-
+        # assigned local datastore. Cluster membership is the authoritative
+        # availability boundary for a local SYSTEM_DS; use the Host's generic
+        # local-disk capacity when a valid datastore is idle/unreported.
         local_dstore_ids = set(self._system_local_dstore_attrs)
         local_dstore_attrs = self._system_local_dstore_attrs
         caps: dict[int, Capacity] = {}
@@ -633,6 +974,22 @@ class OptimizerParser:
                 total_size = data.total_mb
             cap = Capacity(total=total_size, usage=data.used_mb)
             caps[data.id] = cap
+
+        host_cluster_id = int(host.cluster_id)
+        generic_used = float(host.host_share.datastores.used_disk or 0)
+        generic_free = float(host.host_share.datastores.free_disk or 0)
+        for dstore_id, attrs in local_dstore_attrs.items():
+            if dstore_id in caps:
+                continue
+            cluster_ids = {int(cluster_id) for cluster_id in attrs.get("CLUSTERS", [])}
+            if host_cluster_id not in cluster_ids:
+                continue
+            if (limit := attrs.get("LIMIT_MB")) is not None:
+                total_size = float(limit)
+            else:
+                total_size = generic_used + generic_free
+            caps[dstore_id] = Capacity(total=total_size, usage=generic_used)
+
         return caps
 
     def _parse_dstore_capacities(
@@ -677,17 +1034,52 @@ class OptimizerParser:
                 alloc[int(vm.id)] = int(last_rec.hid)
         return alloc
 
+    @staticmethod
+    def _select_common_cluster_onedrs(clusters):
+        if not clusters:
+            raise ValueError(
+                "OneDRS scheduler request is missing CLUSTER_POOL policy context"
+            )
+
+        selected = []
+        signatures = []
+        for cluster in clusters:
+            one_drs = next(
+                (
+                    child
+                    for child in cluster.template.children
+                    if child.qname.upper() == "ONE_DRS"
+                ),
+                None,
+            )
+            selected.append(one_drs)
+            if one_drs is None:
+                signatures.append(None)
+            else:
+                signatures.append(
+                    tuple(
+                        sorted(
+                            (
+                                child.qname.upper(),
+                                str(child.text or "").strip(),
+                            )
+                            for child in one_drs.children
+                        )
+                    )
+                )
+
+        if len(set(signatures)) != 1:
+            raise ValueError(
+                "OneDRS PLACE spans candidate clusters with different "
+                "ONE_DRS policies; split placement or align cluster policy"
+            )
+
+        return selected[0]
+
     def _parse_cluster(self) -> dict:
         result = {}
-        one_drs = next(
-            (
-                child
-                for child in self.scheduler_driver_action.cluster_pool.cluster[
-                    0
-                ].template.children
-                if child.qname.upper() == "ONE_DRS"
-            ),
-            None,
+        one_drs = self._select_common_cluster_onedrs(
+            self.scheduler_driver_action.cluster_pool.cluster
         )
         if one_drs is None:
             return {
@@ -703,6 +1095,26 @@ class OptimizerParser:
                 result["HOST_MIGRATION_THRESHOLD"] = max(-1, int(child.text))
             elif name == "DS_MIGRATION_THRESHOLD":
                 result["DS_MIGRATION_THRESHOLD"] = max(-1, int(child.text))
+            elif name == "MIGRATION_COOLDOWN_SECONDS":
+                result["MIGRATION_COOLDOWN_SECONDS"] = max(0, int(child.text))
+            elif name in {
+                "HOST_FAILURE_TOLERANCE",
+                "FAILURE_DOMAIN_TOLERANCE",
+                "MIN_HEALTHY_HOSTS",
+                "MAX_FAILURE_SCENARIOS",
+            }:
+                result[name] = max(0, int(child.text))
+            elif name == "MAX_GROUP_MIGRATIONS":
+                result[name] = max(-1, int(child.text))
+            elif name in {"CPU_RESERVE_PERCENT", "MEMORY_RESERVE_PERCENT"}:
+                result[name] = max(0.0, min(99.0, float(child.text)))
+            elif name in {
+                "ENABLED",
+                "FAILURE_DOMAIN_SPREAD",
+                "REQUIRE_FAILURE_DOMAIN_LABELS",
+                "COMBINED_FAILURE_MODES",
+            }:
+                result[name] = str(child.text).upper() == "YES"
         policy = next(
             (
                 child.text
@@ -756,16 +1168,74 @@ class OptimizerParser:
             for pci in pci_list
         ]
 
+    def _map_vm_requirement_state(self, vm, requirement) -> VMState:
+        # UNKNOWN is never a RUNNING observation. Native failed-host recovery
+        # deliberately submits ACTIVE/UNKNOWN with RESCHED=1 to PLACE after
+        # its separate fencing/ownership workflow. Model only that explicit
+        # request as RESCHED; this parser grants no fencing or mutation rights.
+        if not (
+            type(vm.state) is int and vm.state == 3
+            and type(vm.lcm_state) is int and vm.lcm_state == 16
+            and type(getattr(vm, "resched", None)) is int and vm.resched == 1
+            and str(self.mode).upper() == "PLACE"
+        ):
+            return self._map_vm_state(vm.state, vm.lcm_state)
+
+        def refuse(reason):
+            raise ValueError("unsupported native UNKNOWN recovery request: " + reason)
+
+        history = getattr(getattr(vm, "history_records", None), "history", None)
+        if not history:
+            refuse("missing current placement history")
+        seen = set()
+        for item in history:
+            if (type(item.seq) is not int or item.seq < 0
+                    or type(item.oid) is not int or item.oid != vm.id
+                    or item.seq in seen):
+                refuse("ambiguous history generation or VM identity")
+            seen.add(item.seq)
+        current = max(history, key=lambda item: item.seq)
+        if (type(current.hid) is not int or current.hid < 0
+                or type(current.ds_id) is not int or current.ds_id < 0
+                or type(current.etime) is not int or current.etime != 0
+                or self._curr_alloc.get(vm.id) != current.hid):
+            refuse("invalid or inconsistent current placement")
+        datastore = self._system_shared_dstore_attrs.get(current.ds_id)
+        if (self._used_shared_dstores.get(vm.id) != current.ds_id
+                or vm.id in self._used_local_dstores
+                or not datastore or datastore.get("TYPE") != "SYSTEM_DS"
+                or datastore.get("SHARED") != "YES"
+                or not isinstance(current.tm_mad, str)
+                or current.tm_mad.upper() != datastore.get("TM_MAD")):
+            refuse("original shared system datastore is not proven")
+        candidates = getattr(getattr(requirement, "datastores", None), "id", None)
+        if (not candidates or len(candidates) != 1
+                or type(candidates[0]) is not int or candidates[0] != current.ds_id):
+            refuse("recovery must retain the original system datastore")
+        hosts = getattr(getattr(requirement, "hosts", None), "id", None)
+        if (not hosts or any(type(h) is not int or h < 0 for h in hosts)
+                or len(set(hosts)) != len(hosts) or current.hid in hosts):
+            refuse("invalid destination set or source host is still eligible")
+        return VMState.RESCHED
+
     @staticmethod
     def _map_vm_state(state: int, lcm_state: int) -> VMState:
-        if state == 3 and lcm_state == 3:
-            return VMState.RUNNING
-        elif state == 8:
-            return VMState.POWEROFF
-        elif state == 1:
-            return VMState.PENDING
-        else:
-            return VMState.RUNNING  # TODO: default value
+        # Only stable native states supported by this scheduler may enter
+        # planning. HOLD, SUSPENDED, transient LCM states and unknown values
+        # must not acquire RUNNING semantics through a permissive fallback.
+        if type(state) is not int or type(lcm_state) is not int:
+            raise ValueError("unsupported or unstable native VM state: integer fields required")
+        stable = {
+            (1, 0): VMState.PENDING,
+            (3, 3): VMState.RUNNING,
+            (8, 0): VMState.POWEROFF,
+        }
+        mapped = stable.get((state, lcm_state))
+        if mapped is None:
+            raise ValueError(
+                f"unsupported or unstable native VM state: STATE={state}, LCM_STATE={lcm_state}"
+            )
+        return mapped
 
     @staticmethod
     def _get_weights(one_drs):
@@ -786,6 +1256,78 @@ class OptimizerParser:
         }
 
     @staticmethod
+    def _expand_local_dstore_hosts(
+        local_dstore_hosts,
+        local_dstore_attrs,
+        host_cluster_ids,
+    ):
+        expanded: defaultdict[int, set[int]] = defaultdict(set)
+        for dstore_id, host_ids in local_dstore_hosts.items():
+            expanded[int(dstore_id)].update(int(host_id) for host_id in host_ids)
+
+        for dstore_id, attrs in local_dstore_attrs.items():
+            cluster_ids = {int(cluster_id) for cluster_id in attrs.get("CLUSTERS", [])}
+            for host_id, cluster_id in host_cluster_ids.items():
+                if int(cluster_id) in cluster_ids:
+                    expanded[int(dstore_id)].add(int(host_id))
+
+        return expanded
+
+    @staticmethod
+    def _build_current_placement(
+        curr_alloc,
+        used_local_dstores,
+        used_shared_dstores,
+        vm_reqs_dict,
+    ) -> list[Allocation]:
+        curr_placement: list[Allocation] = []
+        for vm_id, host_id in curr_alloc.items():
+            vm_req = vm_reqs_dict.get(vm_id)
+            # A recreated VM can be PENDING while retaining historical host
+            # records. That history is not a current allocation. Treating it
+            # as one makes the PLACE mapper serialize a migrate action for a
+            # PENDING VM, which OpenNebula correctly rejects.
+            if vm_req is not None and vm_req.state is VMState.PENDING:
+                continue
+
+            if (dstore_id := used_local_dstores.get(vm_id)) is not None:
+                alloc = Allocation(vm_id, host_id, dstore_id, "local")
+            elif (dstore_id := used_shared_dstores.get(vm_id)) is not None:
+                alloc = Allocation(vm_id, host_id, dstore_id, "shared")
+            else:
+                alloc = Allocation(vm_id, host_id)
+            curr_placement.append(alloc)
+
+        return curr_placement
+
+    @staticmethod
+    def _effective_predictive(cluster_config, default):
+        predictive = cluster_config.get("PREDICTIVE")
+        return default if predictive is None else predictive
+
+    @staticmethod
+    def _host_drs_healthy(state, drs_ready, *, qualified=False):
+        # The qualified 7.4.1 native classifier emits MONITORED=2; state1
+        # is commented out in that version. Retain older unbound fixture
+        # behavior only; it cannot authorize a native reserve proof.
+        return int(state) in ({2} if qualified else {1, 2}) and bool(drs_ready)
+
+    @staticmethod
+    def _vm_resilience_exempt(vm):
+        # Resilience admission is fail-safe by default: every VM is protected
+        # unless an operator/product workflow explicitly marks that workload
+        # outside the published N+K/failure-domain SLA. ONEDRS_BLOCKED does
+        # not imply exemption; a blocked VM remains non-movable and therefore
+        # correctly makes HA admission fail unless this separate marker exists.
+        if vm.user_template is None:
+            return False
+        for item in vm.user_template.any_element:
+            if item.qname.upper() != "LAYERSENTRY_DRS_RESILIENCE_EXEMPT":
+                continue
+            return str(item.text or "").strip().upper() == "YES"
+        return False
+
+    @staticmethod
     def _sanity_check(value):
         return max(0, min(1, value))
 
@@ -803,10 +1345,15 @@ class OptimizerParser:
         host_ids = set(vm_req.hosts.id)
 
         if (curr_dstore_id := used_local_dstores.get(vm_id)) is not None:
-            # VM already allocated to a local datastore.
+            # VM already allocated to a local datastore. Optimization requests
+            # can omit datastore candidates for an already-running VM. When
+            # that happens, retain the current migratable datastore as a valid
+            # same-ID target instead of collapsing recovery reachability to
+            # zero hosts.
             curr_dstore_attrs = local_dstore_attrs.get(curr_dstore_id) or {}
-            if curr_dstore_attrs.get("DS_MIGRATE"):
-                dstore_ids = vm_req.datastores.id
+            candidate_dstore_ids = list(vm_req.datastores.id)
+            if curr_dstore_attrs.get("DS_MIGRATE") and candidate_dstore_ids:
+                dstore_ids = candidate_dstore_ids
             else:
                 dstore_ids = [curr_dstore_id]
 
@@ -821,11 +1368,13 @@ class OptimizerParser:
                         local_dstore_ids[host_id].append(dstore_id)
 
         elif (curr_dstore_id := used_shared_dstores.get(vm_id)) is not None:
-            # VM already allocated to a shared datastore.
+            # VM already allocated to a shared datastore. Preserve the current
+            # datastore when the optimizer request omits candidate IDs.
             curr_dstore_attrs = shared_dstore_attrs.get(curr_dstore_id) or {}
             tm_mad = curr_dstore_attrs.get("TM_MAD")
-            if curr_dstore_attrs.get("DS_MIGRATE"):
-                dstore_ids = vm_req.datastores.id
+            candidate_dstore_ids = list(vm_req.datastores.id)
+            if curr_dstore_attrs.get("DS_MIGRATE") and candidate_dstore_ids:
+                dstore_ids = candidate_dstore_ids
             else:
                 dstore_ids = [curr_dstore_id]
 

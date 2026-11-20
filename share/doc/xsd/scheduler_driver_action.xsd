@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" elementFormDefault="qualified"
   targetNamespace="http://opennebula.org/XMLSchema" xmlns="http://opennebula.org/XMLSchema">
+  <xs:include schemaLocation="one_drs_admission.xsd"/>
   <xs:include schemaLocation="vm_pool_extended.xsd"/>
   <xs:include schemaLocation="host_pool.xsd"/>
   <xs:include schemaLocation="datastore_pool.xsd"/>
@@ -18,6 +19,39 @@
         <xs:element ref="VM_GROUP_POOL" minOccurs="1" maxOccurs="1"/>
         <xs:element ref="CLUSTER_POOL" minOccurs="1" maxOccurs="1"/>
         <xs:element ref="REQUIREMENTS" minOccurs="1" maxOccurs="1"/>
+        <xs:element name="ONE_DRS_ELIGIBILITY" minOccurs="0">
+          <xs:complexType><xs:sequence>
+            <xs:element name="CANDIDATE" minOccurs="0" maxOccurs="unbounded">
+              <xs:complexType><xs:sequence>
+                <xs:element name="VM_ID" type="xs:integer"/>
+                <xs:element name="HOST_ID" type="xs:integer"/>
+                <xs:element name="SHA256" type="xs:string"/>
+              </xs:sequence></xs:complexType>
+            </xs:element>
+          </xs:sequence></xs:complexType>
+        </xs:element>
+        <xs:element name="ONE_DRS_CONTEXT" minOccurs="0">
+          <xs:complexType><xs:sequence>
+            <xs:element name="RECOVERY_ONLY">
+              <xs:simpleType><xs:restriction base="xs:int">
+                <xs:minInclusive value="0"/><xs:maxInclusive value="1"/>
+              </xs:restriction></xs:simpleType>
+            </xs:element>
+            <xs:element name="BACKGROUND_VMS">
+              <xs:complexType><xs:sequence>
+                <xs:element name="ID" type="xs:nonNegativeInteger" minOccurs="0" maxOccurs="unbounded"/>
+              </xs:sequence></xs:complexType>
+            </xs:element>
+          </xs:sequence></xs:complexType>
+        </xs:element>
+        <xs:element name="ONE_DRS_REQUEST" minOccurs="0">
+          <xs:complexType><xs:sequence>
+            <xs:element name="NONCE" type="xs:string"/>
+            <xs:element name="CLUSTER_ID" type="xs:integer"/>
+            <xs:element name="TEMPLATE_SHA256" type="xs:string"/>
+          </xs:sequence></xs:complexType>
+        </xs:element>
+        <xs:element name="ONE_DRS_ADMISSION" type="OneDRSAdmissionInput" minOccurs="0"/>
       </xs:sequence>
     </xs:complexType>
   </xs:element>

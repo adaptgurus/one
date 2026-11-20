@@ -14,6 +14,7 @@
 /* limitations under the License.                                           */
 /* ------------------------------------------------------------------------ */
 
+#include "OneDRSAdmission.h"
 #include "Host.h"
 #include "HostPool.h"
 #include "Nebula.h"
@@ -134,7 +135,7 @@ int Host::insert_replace(SqlDB *db, bool replace, string& error_str)
             <<  cluster_id << ")";
     }
 
-    rc = db->exec_wr(oss);
+    rc = one_drs_admission::write(db, oss, one_db::host_table, oid, xml_body);
 
     db->free_str(sql_hostname);
     db->free_str(sql_xml);

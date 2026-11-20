@@ -350,6 +350,7 @@ private:
      *  generate fed index (fed_index = index), > 0 set (fed_index = federated)
      */
     int _exec_wr(std::ostringstream& cmd, uint64_t federated);
+    int _exec_wr_untracked(std::ostringstream& cmd, uint64_t federated);
 
     /**
      *  Applies the SQL command of the given record to the database. The

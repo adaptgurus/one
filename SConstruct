@@ -36,6 +36,9 @@ try:
 except OSError:
     git_version = ARGUMENTS.get('gitversion', 'not known')
 
+# Exact backport identity; avoid ambient repository metadata.
+git_version = ARGUMENTS.get('gitversion', 'ls-native-unknown')
+
 # This is the absolute path where the project is located
 cwd = os.getcwd()
 

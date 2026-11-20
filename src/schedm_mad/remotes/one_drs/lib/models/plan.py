@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Optional
+from lib.models.admission import AdmissionProof
 
 
 @dataclass
@@ -14,6 +15,19 @@ class Plan:
             "type": "Element",
             "required": True,
         },
+    )
+    template_sha256: Optional[str] = field(
+        default=None,
+        metadata={"name": "TEMPLATE_SHA256", "type": "Element"},
+    )
+    request_nonce: Optional[str] = field(
+        default=None, metadata={"name": "REQUEST_NONCE", "type": "Element"},
+    )
+    request_error: Optional[str] = field(
+        default=None, metadata={"name": "REQUEST_ERROR", "type": "Element"},
+    )
+    admission_proof: Optional[AdmissionProof] = field(
+        default=None, metadata={"name": "ADMISSION_PROOF", "type": "Element"},
     )
     action: list["Plan.Action"] = field(
         default_factory=list,
@@ -55,6 +69,10 @@ class Plan:
                 "name": "DS_ID",
                 "type": "Element",
             },
+        )
+        eligibility_sha256: Optional[str] = field(
+            default=None,
+            metadata={"name": "ELIGIBILITY_SHA256", "type": "Element"},
         )
         nic: list["Plan.Action.Nic"] = field(
             default_factory=list,

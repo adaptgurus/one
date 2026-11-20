@@ -15,12 +15,20 @@
 /* -------------------------------------------------------------------------- */
 
 #include "SchedulerManagerDriver.h"
+#include "SchedulerHostContext.h"
+#include "OneDRSEligibility.h"
+#include "OneDRSAdmission.h"
+#include "OneDRSMaterial.h"
+#include "PlanManager.h"
+#include "PlanPool.h"
 #include "SchedulerManagerMatch.h"
 
 #include "AclManager.h"
 #include "VMGroupPool.h"
 #include "ClusterPool.h"
 #include "Nebula.h"
+
+#include <set>
 
 SchedulerManagerDriver::SchedulerManagerDriver(const std::string& c,
         const std::string& a, int ct): Driver(c, a, ct)
@@ -40,6 +48,8 @@ SchedulerManagerDriver::SchedulerManagerDriver(const std::string& c,
 
 void SchedulerManagerDriver::place() const
 {
+    std::string epoch, admission_error;
+    if (one_drs_admission::capture_start(epoch, admission_error) != one_drs_admission::OK) return;
     SchedRequest sr(vmpool, hpool, dspool, vnpool, upool, clpool);
 
     if ( setup_place_pools(sr) == -1 )
@@ -48,6 +58,50 @@ void SchedulerManagerDriver::place() const
     }
 
     match(sr, "Cannot dispatch VM: ");
+    if (!sr.reserve_error.empty()) return;
+
+    // Protected PLACE must include the resident commitments in the same
+    // matched clusters. They are context, never newly selected workload.
+    std::set<int> clusters;
+    bool protected_input = false;
+    for (int hid : sr.match.match_host)
+    {
+        auto host = sr.hpool.get(hid);
+        if (!host) return;
+        clusters.insert(host->get_cluster_id());
+        auto cluster = sr.clpool.get(host->get_cluster_id());
+        if (!cluster) return;
+        const int protection = one_drs_admission::protection_policy(*cluster, admission_error);
+        if (protection != one_drs_admission::OK && protection != one_drs_admission::UNPROTECTED)
+        { NebulaLog::info("SCM", admission_error); return; }
+        protected_input = protected_input || protection == one_drs_admission::OK;
+    }
+    if (protected_input)
+    {
+        std::set<int> selected(sr.vmpool.ids.begin(), sr.vmpool.ids.end());
+        std::set<int> all = selected;
+        for (int cid : clusters)
+        {
+            std::vector<int> resident;
+            if (vmpool->get_cluster_vms(-1, -1, cid, resident) != 0) return;
+            for (int vid : resident)
+            {
+                all.insert(vid);
+                if (!selected.count(vid)) sr.reserve_background.insert(vid);
+            }
+        }
+        sr.vmpool.ids.assign(all.begin(), all.end());
+        match(sr, "Protected placement context: ");
+        if (!sr.reserve_error.empty()) return;
+        for (int vid : sr.reserve_background)
+        {
+            if (!sr.match.is_host_matched(vid) || !sr.match.is_ds_matched(vid) || !sr.match.is_net_matched(vid))
+            {
+                log_vm(vid, "Protected placement cannot prove complete resident eligibility");
+                return;
+            }
+        }
+    }
 
     if (sr.match.vms.empty())
     {
@@ -56,31 +110,96 @@ void SchedulerManagerDriver::place() const
 
     std::ostringstream oss;
 
-    scheduler_message(sr, oss);
+    if (scheduler_message(sr, oss) != 0)
+    {
+        return;
+    }
 
+    one_drs_admission::InputBinding binding;
+    if (one_drs_admission::bind_input("PLACE", -1, epoch, oss.str(), binding, admission_error) != one_drs_admission::OK)
+    { NebulaLog::info("SCM", admission_error); return; }
+    auto message = oss.str();
+    const auto close = message.rfind("</SCHEDULER_DRIVER_ACTION>");
+    if (close == std::string::npos) return;
+    message.insert(close, binding.to_xml());
+    oss.str(""); oss.clear(); oss << message;
     place(oss);
 }
 
-void SchedulerManagerDriver::optimize(int cluster_id) const
+void SchedulerManagerDriver::optimize(int cluster_id, const std::string& request_nonce,
+                                       const std::string& expected_template) const
 {
-    SchedRequest sr(vmpool, hpool, dspool, vnpool, upool, clpool);
-
-    if ( setup_optimize_pools(cluster_id, sr) == -1 )
+    const bool checked = !request_nonce.empty();
+    auto planm = Nebula::instance().get_planm();
+    const auto complete = [&](bool noop, const std::string& error)
     {
+        if (checked) planm->finish_generate(cluster_id, request_nonce, noop, error);
+    };
+    if (checked)
+    {
+        auto plan = Nebula::instance().get_planpool()->get_ro(cluster_id);
+        if (!plan || !plan->generating() || plan->request().nonce != request_nonce ||
+            plan->request().template_sha256 != expected_template) return;
+    }
+    std::string epoch, admission_error;
+    if (one_drs_admission::capture_start(epoch, admission_error) != one_drs_admission::OK)
+    { complete(false, admission_error); return; }
+    SchedRequest sr(vmpool, hpool, dspool, vnpool, upool, clpool);
+    const int setup = setup_optimize_pools(cluster_id, sr);
+    if (setup != 0)
+    {
+        complete(setup == 1, "Native optimizer could not load the approved cluster resources");
         return;
     }
-
+    auto policy_cluster = sr.clpool.get(cluster_id);
+    if (!policy_cluster) { complete(false, "Native cluster policy is unavailable"); return; }
+    const int protection = one_drs_admission::protection_policy(*policy_cluster, admission_error);
+    if (protection != one_drs_admission::OK && protection != one_drs_admission::UNPROTECTED)
+    { complete(false, admission_error); return; }
     match(sr, "Optimize: ");
-
+    if (!sr.reserve_error.empty()) { complete(false, sr.reserve_error); return; }
     if (sr.match.vms.empty())
     {
+        complete(false, "Native input has no eligible workload and destination matching the approved policy");
         return;
     }
-
     std::ostringstream oss;
-
-    scheduler_message(sr, oss);
-
+    if (scheduler_message(sr, oss) != 0)
+    {
+        complete(false, "Native scheduler could not construct an authoritative optimizer input");
+        return;
+    }
+    if (checked)
+    {
+        auto cluster = sr.clpool.get(cluster_id);
+        if (!cluster || cluster->template_sha256() != expected_template)
+        {
+            complete(false, "Native cluster policy changed before optimizer dispatch");
+            return;
+        }
+        // This nonce came from the durable checked request, never a late readback.
+        auto message = oss.str();
+        const std::string close = "</SCHEDULER_DRIVER_ACTION>";
+        const auto pos = message.rfind(close);
+        if (pos == std::string::npos)
+        {
+            complete(false, "Native optimizer input is malformed");
+            return;
+        }
+        message.insert(pos, "<ONE_DRS_REQUEST><NONCE>" + request_nonce +
+            "</NONCE><CLUSTER_ID>" + std::to_string(cluster_id) +
+            "</CLUSTER_ID><TEMPLATE_SHA256>" + expected_template +
+            "</TEMPLATE_SHA256></ONE_DRS_REQUEST>");
+        oss.str(""); oss.clear(); oss << message;
+    }
+    one_drs_admission::InputBinding binding;
+    if (one_drs_admission::bind_input("OPTIMIZE", cluster_id, epoch, oss.str(), binding, admission_error) != one_drs_admission::OK)
+    { complete(false, admission_error); return; }
+    auto message = oss.str();
+    const auto close = message.rfind("</SCHEDULER_DRIVER_ACTION>");
+    if (close == std::string::npos) { complete(false, "Native optimizer input is malformed"); return; }
+    message.insert(close, binding.to_xml());
+    oss.str(""); oss.clear(); oss << message;
     optimize(cluster_id, oss);
 }
 
@@ -90,20 +209,40 @@ void SchedulerManagerDriver::optimize(int cluster_id) const
 int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstream& oss) const
 {
     std::string temp;
+    std::string context_error;
+    std::set<int> context_host_ids;
+    std::set<int> matched_cluster_ids;
+
+    // Rescheduling/requirements filter destinations, not cluster membership.
+    // Reuse the same authoritative cached pool; never add destinations to the
+    // per-VM REQUIREMENTS produced by native authorization/match-making.
+    const auto cluster_for = [&sr](int id)
+    {
+        auto host = sr.hpool.get(id);
+        return host == nullptr ? -1 : host->get_cluster_id();
+    };
+
+    if (!scheduler_host_context(sr.hpool.ids, sr.match.match_host,
+                                cluster_for, context_host_ids,
+                                matched_cluster_ids, context_error))
+    {
+        NebulaLog::error("SCM", context_error);
+        return -1;
+    }
 
     oss << "<SCHEDULER_DRIVER_ACTION>";
-
     sr.vmpool.to_xml(oss, sr.match.vms);
+    sr.hpool.to_xml(oss, context_host_ids);
 
-    sr.hpool.to_xml(oss, sr.match.match_host);
-
-    //Include Image and System datastores to compute SELF LN/CP methods
+    // Include Image and System datastores to compute SELF LN/CP methods.
     dspool->dump(temp, "", 0, -1, false);
-
     oss << temp;
-
     sr.vnpool.to_xml(oss, sr.match.match_net);
 
+    // Cluster policy identities remain bounded by actual matching candidates.
+    sr.clpool.ids.assign(matched_cluster_ids.begin(), matched_cluster_ids.end());
+
+    std::map<int, std::unique_ptr<VMGroup>> input_groups;
     if ( sr.match.match_vmgroups.empty() )
     {
         oss << "<VM_GROUP_POOL/>";
@@ -119,7 +258,9 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
                 std::string grp_s;
 
                 oss << grp->to_xml(grp_s);
+                input_groups.emplace(id, std::move(grp));
             }
+            else return -1;
         }
 
         oss << "</VM_GROUP_POOL>";
@@ -128,6 +269,39 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
     sr.clpool.to_xml(oss);
 
     sr.match.to_xml(oss);
+
+    // Bind each candidate to the same cached VM, target and policy objects
+    // serialized above. The optimizer may only echo a native candidate token.
+    oss << "<ONE_DRS_ELIGIBILITY>";
+    for (const auto& entry : sr.match.requirements)
+    {
+        auto vm = sr.vmpool.get(entry.first);
+        if (!vm || !vm->hasHistory()) continue;
+        for (int hid : entry.second.host_ids)
+        {
+            auto host = sr.hpool.get(hid);
+            auto cluster = host ? sr.clpool.get(host->get_cluster_id()) : nullptr;
+            if (!host || !cluster) return -1;
+            const VMGroup* group = nullptr;
+            if (auto membership = vm->get_template_attribute("VMGROUP"))
+            {
+                int gid = -1;
+                if (membership->vector_value("VMGROUP_ID", gid) != 0) return -1;
+                const auto found = input_groups.find(gid);
+                if (found == input_groups.end()) return -1;
+                group = found->second.get();
+            }
+            const auto digest = one_drs_eligibility::identity(*vm, *host, *cluster, false, group);
+            if (digest.empty()) return -1;
+            oss << "<CANDIDATE><VM_ID>" << entry.first << "</VM_ID><HOST_ID>" << hid
+                << "</HOST_ID><SHA256>" << digest << "</SHA256></CANDIDATE>";
+        }
+    }
+    oss << "</ONE_DRS_ELIGIBILITY>";
+    oss << "<ONE_DRS_CONTEXT><RECOVERY_ONLY>" << (sr.reserve_recovery_only ? 1 : 0)
+        << "</RECOVERY_ONLY><BACKGROUND_VMS>";
+    for (int vid : sr.reserve_background) oss << "<ID>" << vid << "</ID>";
+    oss << "</BACKGROUND_VMS></ONE_DRS_CONTEXT>";
 
     oss << "</SCHEDULER_DRIVER_ACTION>";
 
@@ -175,7 +349,9 @@ int SchedulerManagerDriver::setup_place_pools(SchedRequest &sr) const
     // -------------------------------------------------------------------------
     // Host matching
     // -------------------------------------------------------------------------
-    int rc = hpool->search(sr.hpool.ids, "state = 2");
+    // Health inventory includes failed hosts. match_hosts independently keeps
+    // the exact enabled destination classifier; this never widens candidates.
+    int rc = hpool->list(sr.hpool.ids);
 
     if ( rc != 0 )
     {
@@ -190,6 +366,20 @@ int SchedulerManagerDriver::setup_place_pools(SchedRequest &sr) const
         return -1;
     }
 
+    std::vector<int> recovery;
+    for (int vid : sr.vmpool.ids)
+    {
+        auto vm = sr.vmpool.get(vid);
+        if (!vm || vm->get_state() != VirtualMachine::ACTIVE ||
+            vm->get_lcm_state() != VirtualMachine::UNKNOWN || !vm->is_resched() || !vm->hasHistory()) continue;
+        auto source = sr.hpool.get(vm->get_hid());
+        if (source && (source->get_state() == Host::ERROR || source->get_state() == Host::OFFLINE)) recovery.push_back(vid);
+    }
+    if (!recovery.empty())
+    {
+        sr.vmpool.ids = std::move(recovery);
+        sr.reserve_recovery_only = true;
+    }
     sr.merge_cluster_to_host();
 
     // -------------------------------------------------------------------------
@@ -249,16 +439,13 @@ int SchedulerManagerDriver::setup_optimize_pools(int cluster_id, SchedRequest& s
     // -------------------------------------------------------------------------
     // Setup VM pool with pending VMs
     // -------------------------------------------------------------------------
-    if ( vmpool->get_cluster_vms(-1, -1, cluster_id, sr.vmpool.ids) != 0 ||
-            sr.vmpool.ids.empty() )
-    {
-        return -1;
-    }
+    if (vmpool->get_cluster_vms(-1, -1, cluster_id, sr.vmpool.ids) != 0) return -1;
+    if (sr.vmpool.ids.empty()) return 1; // authoritative empty workload set
 
     // -------------------------------------------------------------------------
     // Host matching
     // -------------------------------------------------------------------------
-    std::string filter = "cid = " + std::to_string(cluster_id) + " AND (state = 1 OR state = 2)";
+    std::string filter = "cid = " + std::to_string(cluster_id);
 
     if ( hpool->search(sr.hpool.ids, filter) != 0 )
     {
@@ -511,10 +698,14 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
     {
         Host * host = sr.hpool.get(host_id);
 
-        if (host == nullptr)
+        if (host == nullptr || host->get_state() != Host::MONITORED)
         {
             continue;
         }
+        std::string ready;
+        host->get_template_attribute("DRS_READY", ready);
+        one_util::toupper(ready);
+        if (ready == "NO" || ready == "FALSE" || ready == "0") continue;
 
         //VM cannot be migrated to its current Host
         if (vm->is_resched() &&
@@ -544,10 +735,23 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
         // ---------------------------------------------------------------------
         if (!requirements->empty())
         {
-            char * estr;
+            char * estr = nullptr;
             bool   matched;
 
-            if ( host->eval_bool(*requirements, matched, &estr) != 0 )
+            one_drs_material::RequirementTrace trace(*host);
+            const int evaluated = host->eval_bool(*requirements, matched, &estr);
+            std::string provenance_error;
+            auto policy = sr.clpool.get(host->get_cluster_id());
+            std::string protected_flag;
+            if (policy) policy->xpath(protected_flag, "/CLUSTER/TEMPLATE/ONE_DRS/ENABLED", "");
+            one_util::toupper(protected_flag);
+            if ((protected_flag == "YES" || protected_flag == "TRUE" || protected_flag == "1") && !trace.supported(provenance_error))
+            {
+                if (estr) free(estr);
+                error = sr.reserve_error = provenance_error;
+                return -1;
+            }
+            if ( evaluated != 0 )
             {
                 std::ostringstream oss;
 
@@ -586,6 +790,24 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
 }
 
 // -----------------------------------------------------------------------------
+
+static int protected_requirement(SchedRequest& sr, int vmid, std::string& error)
+{
+    const auto found = sr.match.requirements.find(vmid);
+    if (found == sr.match.requirements.end()) return -1;
+    bool protected_input = false;
+    for (int hid : found->second.host_ids)
+    {
+        auto host = sr.hpool.get(hid);
+        auto cluster = host ? sr.clpool.get(host->get_cluster_id()) : nullptr;
+        if (!cluster) { error = sr.reserve_error = "Native destination cluster policy is unavailable"; return -1; }
+        const int result = one_drs_admission::protection_policy(*cluster, error);
+        if (result != one_drs_admission::OK && result != one_drs_admission::UNPROTECTED)
+        { sr.reserve_error = error; return -1; }
+        protected_input = protected_input || result == one_drs_admission::OK;
+    }
+    return protected_input ? 1 : 0;
+}
 
 int match_system_ds(SchedRequest& sr, VirtualMachine * vm, std::string& error)
 {
@@ -644,10 +866,20 @@ int match_system_ds(SchedRequest& sr, VirtualMachine * vm, std::string& error)
         // ---------------------------------------------------------------------
         if (!requirements->empty())
         {
-            char * estr;
+            char * estr = nullptr;
             bool   matched;
 
-            if ( ds->eval_bool(*requirements, matched, &estr) != 0 )
+            one_drs_material::RequirementTrace trace(*ds);
+            const int evaluated = ds->eval_bool(*requirements, matched, &estr);
+            const int protection = protected_requirement(sr, vm->get_oid(), error);
+            std::string provenance_error;
+            if (protection < 0 || (protection > 0 && !trace.supported(provenance_error)))
+            {
+                if (estr) free(estr);
+                if (!provenance_error.empty()) error = sr.reserve_error = provenance_error;
+                return -1;
+            }
+            if ( evaluated != 0 )
             {
                 std::ostringstream oss;
 
@@ -748,10 +980,20 @@ int match_networks(SchedRequest& sr, VirtualMachine * vm, std::string& error)
             // -----------------------------------------------------------------
             if (!requirements->empty())
             {
-                char * estr;
+                char * estr = nullptr;
                 bool   matched;
 
-                if ( net->eval_bool(*requirements, matched, &estr) != 0 )
+                one_drs_material::RequirementTrace trace(*net);
+                const int evaluated = net->eval_bool(*requirements, matched, &estr);
+                const int protection = protected_requirement(sr, vm->get_oid(), error);
+                std::string provenance_error;
+                if (protection < 0 || (protection > 0 && !trace.supported(provenance_error)))
+                {
+                    if (estr) free(estr);
+                    if (!provenance_error.empty()) error = sr.reserve_error = provenance_error;
+                    return -1;
+                }
+                if ( evaluated != 0 )
                 {
                     std::ostringstream oss;
 

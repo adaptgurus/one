@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSAdmission.h"
 #include "PoolObjectSQL.h"
 #include "PoolObjectAuth.h"
 #include "NebulaUtil.h"
@@ -217,7 +218,7 @@ int PoolObjectSQL::drop(SqlDB *db)
 
     oss << "DELETE FROM " << table << " WHERE oid=" << oid;
 
-    rc = db->exec_wr(oss);
+    rc = one_drs_admission::write(db, oss, table, oid, "");
 
     return rc;
 }

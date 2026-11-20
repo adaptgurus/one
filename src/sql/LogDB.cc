@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "LogDB.h"
+#include "OneDRSAdmission.h"
 #include "Nebula.h"
 #include "SSLUtil.h"
 #include "ZoneServer.h"
@@ -481,6 +482,11 @@ int LogDB::insert_log_record(uint64_t index, unsigned int term,
 /* -------------------------------------------------------------------------- */
 
 int LogDB::_exec_wr(ostringstream& cmd, uint64_t federated)
+{
+    return one_drs_admission::raw_write(this, cmd, [&]() { return _exec_wr_untracked(cmd, federated); });
+}
+
+int LogDB::_exec_wr_untracked(ostringstream& cmd, uint64_t federated)
 {
     int rc;
 

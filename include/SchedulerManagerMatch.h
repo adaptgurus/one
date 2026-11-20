@@ -394,6 +394,9 @@ struct SchedRequest
     SchedPool<ClusterPool, Cluster> clpool;
 
     SchedMatch match;
+    std::set<int> reserve_background;
+    bool reserve_recovery_only = false;
+    std::string reserve_error;
 
     void merge_cluster_to_host()
     {

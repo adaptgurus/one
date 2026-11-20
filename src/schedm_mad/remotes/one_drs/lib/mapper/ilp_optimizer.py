@@ -90,6 +90,8 @@ class ILPOptimizer(Mapper):
         "_w_migr",
         "_ws_migr",
         "_opt_placement",
+        "_failure_domain_spread",
+        "_max_group_migrations",
     )
 
     if TYPE_CHECKING:
@@ -140,6 +142,8 @@ class ILPOptimizer(Mapper):
         _w_migr: float
         _ws_migr: float
         _opt_placement: dict[int, Optional[Allocation]]
+        _failure_domain_spread: bool
+        _max_group_migrations: Optional[int]
 
     def __init__(
         self,
@@ -159,6 +163,8 @@ class ILPOptimizer(Mapper):
         migration_priority: Optional[Literal["host", "storage"]] = None,
         balance_constraints: Optional[Mapping[str, float]] = None,
         preemptive: bool = False,
+        failure_domain_spread: bool = False,
+        max_group_migrations: Optional[int] = None,
         **kwargs
     ) -> None:
         # Capturing the inputs.
@@ -214,6 +220,8 @@ class ILPOptimizer(Mapper):
         self._affined_vms = affined_vms
         self._affined_vm_groups = affined_vm_groups
         self._anti_affined_vm_groups = anti_affined_vm_groups
+        self._failure_domain_spread = bool(failure_domain_spread)
+        self._max_group_migrations = max_group_migrations
 
         # Whether migrations are allowed.
         # TODO: Add `migrations` as a parameter.
@@ -400,7 +408,13 @@ class ILPOptimizer(Mapper):
             dstore_matches = vm_req.find_storage_matches(
                 host_capacities=vm_host_matches[vm_id],
                 dstore_capacities=all_dstore_caps.values(),
-                free=free
+                free=free,
+                retained_shared_dstores={
+                    req_id: dstore_id
+                    for (existing_vm_id, req_id), dstore_id
+                    in used_shared_dstores.items()
+                    if existing_vm_id == vm_id
+                },
             )
             all_dstore_matches += dstore_matches
 
@@ -732,6 +746,33 @@ class ILPOptimizer(Mapper):
                         f"anti_affined_on_host_{host_id}"
                     )
 
+        # When failure-domain spreading is enabled, anti-affined VMs are
+        # also kept apart across the declared host failure domains (rack/zone).
+        # This extends native host anti-affinity without creating a second
+        # scheduler or changing affinity semantics when hosts are unlabeled.
+        if self._failure_domain_spread:
+            domain_hosts: ddict[str, set[int]] = ddict(set)
+            for host_id, host_cap in all_host_caps.items():
+                domain = host_cap.failure_domain or f"host:{host_id}"
+                domain_hosts[domain].add(host_id)
+
+            for vmg_id, vmg in self._anti_affined_vm_groups.items():
+                for domain, candidate_hosts in domain_hosts.items():
+                    terms = []
+                    for vm_id in vmg.vm_ids:
+                        for host_id in candidate_hosts:
+                            var = x_next.get((vm_id, host_id))
+                            if var is not None:
+                                terms.append(var)
+                    if len(terms) > 1:
+                        safe_domain = "".join(
+                            ch if ch.isalnum() else "_" for ch in domain
+                        )
+                        model += (
+                            sum_(terms) <= 1,
+                            f"vm_group_{vmg_id}_failure_domain_{safe_domain}_spread"
+                        )
+
         # Grouping `z`-variables.
         # TODO: Consider using `itertools.groupby`.
         z_req: dict[tuple[int, int], LinExpr] = {}
@@ -847,7 +888,7 @@ class ILPOptimizer(Mapper):
         # Grouping by shared datastores.
         shared_dstore_req: ddict[int, LinExpr] = ddict(LinExpr)
         for (vm_id, req_id, dstore_id), xs_var in xs_next_shared.items():
-            req_size = all_vm_reqs[vm_id].storage[req_id].size
+            req_size = self._shared_storage_increment(vm_id, req_id, dstore_id)
             shared_dstore_req[dstore_id] += xs_var * req_size
 
         # The storage demanded by all VMs allocated to a shared
@@ -1021,6 +1062,26 @@ class ILPOptimizer(Mapper):
                 f"max_number_of_all_migrations_{self._nt_migr_ub}_constraint"
             )
 
+        # Limit simultaneous disruption inside each VM group. This mirrors
+        # production disruption-budget practice: a plan must not migrate many
+        # replicas/quorum members of the same group at once.
+        if self._max_group_migrations is not None:
+            # Apply replica disruption budgets only to anti-affined groups.
+            # Affined groups may need to move as one atomic co-location unit;
+            # limiting them to one VM per plan can make maintenance evacuation
+            # mathematically impossible.
+            for group_id, group in self._anti_affined_vm_groups.items():
+                migrations = [
+                    n_migr[vm_id]
+                    for vm_id in group.vm_ids
+                    if vm_id in n_migr
+                ]
+                if migrations:
+                    model += (
+                        sum_(migrations) <= self._max_group_migrations,
+                        f"vm_group_{group_id}_migration_disruption_budget"
+                    )
+
         # A VM cannot change both host and datastore during one
         # optimization process.
         for (vm_id, req_id), s_migr in self._ns_migr.items():
@@ -1118,6 +1179,16 @@ class ILPOptimizer(Mapper):
             ns_migr[req_idx] += xs_var
             self._max_ns_migr_vms += 1
 
+    def _shared_storage_increment(self, vm_id: int, req_id: int, dstore_id: int):
+        # Narrow native recovery reuses bytes already in datastore usage.
+        # Use one accounting rule for hard capacity and space balancing;
+        # no retained allocation lends free space to another/new workload.
+        vm_req = self._vm_reqs[vm_id]
+        if (self._narrow and vm_req.state is VMState.RESCHED
+                and self._used_shared_dstores.get((vm_id, req_id)) == dstore_id):
+            return 0
+        return vm_req.storage[req_id].size
+
     def _add_dstore_space_variable(self, name: str) -> Var:
         model = self._model
         all_vm_reqs = self._vm_reqs
@@ -1138,7 +1209,7 @@ class ILPOptimizer(Mapper):
         # Grouping by shared datastores.
         shared_dstore_req: ddict[int, LinExpr] = ddict(LinExpr)
         for (vm_id, req_id, dstore_id), xs_var in self._xs_next_shared.items():
-            req_size = all_vm_reqs[vm_id].storage[req_id].size
+            req_size = self._shared_storage_increment(vm_id, req_id, dstore_id)
             shared_dstore_req[dstore_id] += xs_var * req_size
 
         if self._narrow:

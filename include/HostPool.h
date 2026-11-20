@@ -17,8 +17,10 @@
 #ifndef HOST_POOL_H_
 #define HOST_POOL_H_
 
+#include <functional>
 #include "PoolSQL.h"
 #include "Host.h"
+#include "OneDRSAdmission.h"
 #include "HostMonitoringTemplate.h"
 #include "OneDB.h"
 
@@ -148,22 +150,145 @@ public:
      *
      *   @return 0 on success -1 in case of failure
      */
-    int add_capacity(int oid, HostShareCapacity &sr)
+    int add_checked_capacity(int oid, int expected_cluster, HostShareCapacity& sr,
+                             std::string& error, const std::function<int()>& persist_request,
+                             const std::function<bool(Host&, std::string&)>& validate_eligibility,
+                             bool already_on_host = false)
     {
-        int rc = 0;
-
-        if ( auto host = get(oid) )
+        auto host = get(oid);
+        if (!host)
         {
-            host->add_capacity(sr);
-
-            update(host.get());
+            error = "Checked migration target host is unavailable";
+            return -2;
         }
-        else
+        if (host->get_cluster_id() != expected_cluster || host->get_state() != Host::MONITORED)
         {
-            rc = -1;
+            error = "Checked migration target is no longer an enabled monitored host in the approved cluster";
+            return -1;
         }
+        // Current owner/requirements and source token are checked under this
+        // same target lock before either a new or replayed reservation is accepted.
+        if (!validate_eligibility(*host, error)) return -1;
+        // Owner ACL validation above precedes the low admission mutex. The
+        // nested VM allocation write and host ledger commit form one epoch.
+        one_drs_admission::MutationScope admission(db);
+        if (!admission.ready())
+        {
+            error = "Native reserve admission metadata is unavailable or unresolved";
+            admission.finish(-1);
+            return -2;
+        }
+        if (one_drs_admission::require_demand_proof(expected_cluster, sr.vmid, oid,
+                true, true, error) != one_drs_admission::OK)
+        {
+            admission.finish(0);
+            return -1;
+        }
+        const bool accounted = host->get_vm_ids().count(sr.vmid) != 0;
+        if (already_on_host)
+        {
+            if (accounted) return admission.finish(0) == 0 ? 0 : -2;
+            error = "Checked migration source host no longer accounts for the VM";
+            admission.finish(0);
+            return -1;
+        }
+        // The caller holds the VM in durable checked pending state. The API
+        // rejected prior target membership before writing that history, and all
+        // other native lifecycle/capacity mutations reject this state. Membership
+        // here is therefore an idempotent replay of this pending reservation.
+        if (accounted) return admission.finish(0) == 0 ? 0 : -2;
+        if (!host->test_capacity(sr, error, true))
+        {
+            admission.finish(0);
+            return -1;
+        }
+        host->add_capacity(sr);
+        // PCI/NUMA allocation can update the VM template through capacity
+        // pointers. Its pending record must be durable before the host ledger,
+        // so restart can release/reuse the exact committed allocation.
+        if (persist_request() != 0)
+        {
+            error = "Unable to persist checked migration allocation metadata";
+            admission.finish(-1);
+            return -2;
+        }
+        if (update(host.get()) != 0)
+        {
+            error = "Unable to persist checked migration capacity reservation";
+            admission.finish(-1);
+            return -2;
+        }
+        if (admission.finish(0) != 0)
+        {
+            error = "Native checked reservation epoch persistence is unresolved";
+            return -2;
+        }
+        return 0;
+    }
 
-        return rc;
+    int del_checked_capacity(int oid, HostShareCapacity& sr)
+    {
+        auto host = get(oid);
+        if (!host) return -1;
+        if (host->get_vm_ids().count(sr.vmid) == 0) return 0;
+        host->del_capacity(sr);
+        return update(host.get());
+    }
+
+    int add_capacity(int oid, HostShareCapacity &sr, bool enforce = false,
+                     std::string* error = nullptr,
+                     const std::function<int()>& persist_request = {},
+                     bool restore_source = false)
+    {
+        auto host = get(oid);
+        if (!host)
+        {
+            if (error) *error = "Target host is unavailable";
+            return -1;
+        }
+        // The same native ledger is used by checked migration, deploy, migrate
+        // and resize. An explicit native rollback may restore its original
+        // source even while protection is invalid; it never renews old proof.
+        one_drs_admission::MutationScope admission(db);
+        std::string reason;
+        const int authority = restore_source ?
+            one_drs_admission::require_source_restore(sr.vmid, oid, enforce, reason) :
+            one_drs_admission::require_demand_proof(host->get_cluster_id(), sr.vmid,
+                oid, enforce, true, reason);
+        if ((!admission.ready() && enforce && !restore_source) ||
+            authority != one_drs_admission::OK)
+        {
+            if (error) *error = reason.empty() ?
+                "Native capacity admission metadata is unresolved" : reason;
+            admission.finish(0);
+            return -2;
+        }
+        if (host->get_vm_ids().count(sr.vmid) != 0)
+        {
+            const int finished = admission.finish(0);
+            return restore_source || finished == 0 ? 0 : -3;
+        }
+        if (enforce && !host->test_capacity(sr, reason, true))
+        {
+            if (error) *error = "Enforced capacity admission refused: " + reason;
+            admission.finish(0);
+            return -2;
+        }
+        host->add_capacity(sr);
+        if (enforce && persist_request && persist_request() != 0)
+        {
+            if (error) *error = "Enforced capacity admission could not persist VM allocation metadata";
+            admission.finish(-1);
+            return -3;
+        }
+        const int rc = update(host.get());
+        const int committed = admission.finish(rc);
+        if (enforce && (rc != 0 || (!restore_source && committed != 0)))
+        {
+            if (error) *error = "Enforced capacity admission could not persist host accounting";
+            return -3;
+        }
+        return 0;
     }
 
     /**

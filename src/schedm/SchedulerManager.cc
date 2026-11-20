@@ -18,6 +18,8 @@
 #include "PlanManager.h"
 #include "RaftManager.h"
 #include "SchedulerManager.h"
+#include "OneDRSAdmission.h"
+#include "Plan.h"
 #include "VirtualMachinePool.h"
 
 #include <vector>
@@ -178,9 +180,10 @@ void SchedulerManager::trigger_place()
     });
 }
 
-void SchedulerManager::trigger_optimize(int cluster_id)
+void SchedulerManager::trigger_optimize(int cluster_id, const std::string& request_nonce,
+                                        const std::string& expected_template)
 {
-    trigger([this, cluster_id]
+    trigger([this, cluster_id, request_nonce, expected_template]
     {
         RaftManager * raftm = Nebula::instance().get_raftm();
 
@@ -193,10 +196,13 @@ void SchedulerManager::trigger_optimize(int cluster_id)
 
         if (scheduler == nullptr)
         {
+            if (!request_nonce.empty())
+                Nebula::instance().get_planm()->finish_generate(cluster_id, request_nonce, false,
+                    "Native optimizer driver is unavailable");
             return;
         }
 
-        scheduler->optimize(cluster_id);
+        scheduler->optimize(cluster_id, request_nonce, expected_template);
     });
 }
 
@@ -366,6 +372,22 @@ void SchedulerManager::_place(std::unique_ptr<scheduler_msg_t> msg)
         return;
     }
 
+    Plan response;
+    if (response.from_xml(msg->payload()) != 0 || response.cid() != -1)
+    {
+        NebulaLog::error("SCM", "Discarding scheduler response with invalid native resource identity");
+        return;
+    }
+    if (response.admission_proof().present())
+    {
+        std::string error;
+        if (one_drs_admission::accept_response("PLACE", -1, response.admission_proof(),
+                one_drs_admission::outcome_sha256(response), error) != one_drs_admission::OK)
+        {
+            NebulaLog::error("SCM", error);
+            return;
+        }
+    }
     auto planm = Nebula::instance().get_planm();
     planm->add_plan(msg->payload());
 }
@@ -386,6 +408,22 @@ void SchedulerManager::_optimize(std::unique_ptr<scheduler_msg_t> msg)
         return;
     }
 
+    Plan response;
+    if (response.from_xml(msg->payload()) != 0 || response.cid() != msg->oid())
+    {
+        NebulaLog::error("SCM", "Discarding scheduler response with invalid native resource identity");
+        return;
+    }
+    if (response.admission_proof().present())
+    {
+        std::string error;
+        if (one_drs_admission::accept_response("OPTIMIZE", msg->oid(), response.admission_proof(),
+                one_drs_admission::outcome_sha256(response), error) != one_drs_admission::OK)
+        {
+            NebulaLog::error("SCM", error);
+            return;
+        }
+    }
     auto planm = Nebula::instance().get_planm();
     planm->add_plan(msg->payload());
 }

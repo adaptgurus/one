@@ -601,7 +601,7 @@ public:
 
     void trigger_resubmit(int vid);
 
-    static void close_cp_history(VirtualMachinePool *vmpool, VirtualMachine *vm,
+    static int close_cp_history(VirtualMachinePool *vmpool, VirtualMachine *vm,
                                  VMActions::Action action, const RequestAttributes& ra);
 
 private:

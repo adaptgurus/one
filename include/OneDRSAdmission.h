@@ -1,0 +1,128 @@
+#ifndef ONE_DRS_ADMISSION_H_
+#define ONE_DRS_ADMISSION_H_
+
+#include <memory>
+#include <functional>
+#include <sstream>
+#include <string>
+
+class SqlDB;
+class ObjectXML;
+class Plan;
+class PlanAction;
+
+namespace one_drs_admission
+{
+enum Result { OK = 0, BUSY = 1, UNPROTECTED = 2, STALE = -1, STORAGE_ERROR = -2, PROOF_REQUIRED = -3 };
+enum class Transition { PREPARE, RESERVE, DISPATCH, COMPLETE, CLEANUP };
+
+struct InputBinding
+{
+    std::string nonce, epoch, input_sha256, instance, mode;
+    int resource_id = -1;
+    bool present() const { return !nonce.empty(); }
+    std::string to_xml(const std::string& name = "ONE_DRS_ADMISSION") const;
+};
+
+struct Proof
+{
+    InputBinding input;
+    std::string protection, outcome_sha256;
+    int steps = 0;
+    bool present() const { return input.present(); }
+    std::string to_xml() const;
+    bool from_xml(const std::string& xml, std::string& error);
+};
+
+// Only trusted native code constructs this. It is not a request/template field.
+// An old History identity alone never creates or reacquires an active lease.
+struct Context
+{
+    int plan_id = -2, action_id = -1, vm_id = -1;
+    int source_host_id = -1, target_host_id = -1, datastore_id = -1;
+    std::string generation, operation;
+    Transition transition = Transition::PREPARE;
+};
+
+class ContextScope
+{
+public:
+    explicit ContextScope(const Context& context);
+    ~ContextScope();
+    ContextScope(const ContextScope&) = delete;
+    ContextScope& operator=(const ContextScope&) = delete;
+private:
+    const Context* previous;
+    Context context;
+};
+
+// Construct only AFTER all native object locks needed by the contained writes.
+// No get(), object-lock acquisition, driver call or callback that acquires an
+// object lock is allowed while this scope lives. Native allocation persistence
+// callbacks may update their already-held VM. Nested scopes join the outer one.
+class MutationScope
+{
+public:
+    struct Impl; // internal implementation, exposed only for native compilation
+    // Uses the already-enabled native database; unavailable startup is not a
+    // disabled guard. ready() is false until the native admission owner exists.
+    MutationScope();
+    explicit MutationScope(SqlDB* db);
+    ~MutationScope();
+    MutationScope(const MutationScope&) = delete;
+    MutationScope& operator=(const MutationScope&) = delete;
+    bool ready() const;
+    int finish(int canonical_result);
+private:
+    std::unique_ptr<Impl> impl;
+    friend int write(SqlDB*, std::ostringstream&, const std::string&, int,
+                     const std::string&, int);
+};
+
+// Explicit canonical boundaries; the XML is native serialization, never SQL
+// parsing or user-built projection. Empty XML denotes deletion. seq is history
+// sequence only. SystemDB metadata bypasses this entry point by construction.
+int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
+          const std::string& native_xml, int seq = -1);
+int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& writer);
+
+// Activate only after bootstrap and native pools exist, before admitting work.
+void enable(SqlDB* db);
+// Fenced native cluster policy is authoritative. Missing/invalid explicit
+// ENABLED is not an unprotected grant. OK means YES; UNPROTECTED means NO.
+int protection_policy(ObjectXML& cluster, std::string& error);
+int capture_start(std::string& epoch, std::string& error);
+int bind_input(const std::string& mode, int resource_id, const std::string& epoch,
+               const std::string& native_input, InputBinding& binding, std::string& error);
+int accept_response(const std::string& mode, int resource_id, const Proof& proof,
+                    const std::string& outcome_sha256, std::string& error);
+
+std::string outcome_sha256(const Plan& plan);
+// check_plan is read-only apart from mandatory leader-epoch invalidation.
+// check_plan/acquire_plan/begin_action return UNPROTECTED for legacy scope.
+int check_plan(const Plan& plan, std::string& error);
+// Exact ACTIVE matching acquisition is idempotent; INVALID is never renewed.
+int acquire_plan(const Plan& plan, std::string& error);
+int begin_action(const Context& context, std::string& error);
+// Revalidates only an existing exact lease. Never acquire authority from
+// persisted History; a stale result may continue cleanup only.
+int continue_action(const Context& context, std::string& error);
+// Driver-ticket preparation must observe an already durable dispatch grant.
+// This check never authorizes, renews or advances an admission.
+int continue_dispatch(const Context& context, std::string& error);
+int authorize_dispatch(const Context& context, std::string& error);
+int finish_action(const Context& context, bool success, std::string& error);
+int finish_plan(int plan_id, const std::string& generation, bool success, std::string& error);
+void invalidate(const std::string& reason);
+
+// Final native capacity paths call this under their existing locks. Protected
+// positive demand needs the exact active owner context; unprotected demand and
+// explicit native force remain distinct. Safe decreases may invalidate proof.
+int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
+                         bool enforced, bool increase, std::string& error);
+// Only a validated native rollback may restore its exact original source.
+// This is cleanup authority, never a lease or protected dispatch grant.
+int require_source_restore(int vm_id, int target_host_id, bool enforced, std::string& error);
+std::string status_xml();
+}
+#endif

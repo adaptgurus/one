@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" elementFormDefault="qualified"
+  targetNamespace="http://opennebula.org/XMLSchema" xmlns="http://opennebula.org/XMLSchema">
+  <xs:simpleType name="OneDRSAdmissionSHA256">
+    <xs:restriction base="xs:string"><xs:length value="64"/><xs:pattern value="[0-9a-f]{64}"/></xs:restriction>
+  </xs:simpleType>
+  <xs:complexType name="OneDRSAdmissionInput">
+    <xs:sequence>
+      <xs:element name="NONCE" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="EPOCH" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="INPUT_SHA256" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="INSTANCE" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="MODE">
+        <xs:simpleType><xs:restriction base="xs:string">
+          <xs:enumeration value="PLACE"/><xs:enumeration value="OPTIMIZE"/>
+        </xs:restriction></xs:simpleType>
+      </xs:element>
+      <xs:element name="RESOURCE_ID" type="xs:int"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="OneDRSAdmissionProof">
+    <xs:sequence>
+      <xs:element name="INPUT" type="OneDRSAdmissionInput"/>
+      <xs:element name="PROTECTION">
+        <xs:simpleType><xs:restriction base="xs:string">
+          <xs:enumeration value="PROTECTED"/><xs:enumeration value="DEGRADED_RECOVERY"/>
+          <xs:enumeration value="UNPROTECTED"/>
+        </xs:restriction></xs:simpleType>
+      </xs:element>
+      <xs:element name="OUTCOME_SHA256" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="STEPS">
+        <xs:simpleType><xs:restriction base="xs:int">
+          <xs:minInclusive value="0"/><xs:maxInclusive value="4096"/>
+        </xs:restriction></xs:simpleType>
+      </xs:element>
+    </xs:sequence>
+  </xs:complexType>
+</xs:schema>

@@ -102,17 +102,20 @@ void ObjectXML::xpaths(std::vector<std::string>& content, const char * expr)
     std::ostringstream oss;
     xmlNodePtr    cur;
     xmlChar *     str_ptr;
+    const auto initial_size = content.size();
 
     obj = xmlXPathEvalExpression(reinterpret_cast<const xmlChar *>(expr), ctx);
 
     if (obj == 0)
     {
+        trace_xpath_result(nullptr, expr);
         return;
     }
 
     switch (obj->type)
     {
         case XPATH_NUMBER:
+            trace_xpath_result(nullptr, expr);
             oss << obj->floatval;
 
             content.push_back(oss.str());
@@ -139,6 +142,7 @@ void ObjectXML::xpaths(std::vector<std::string>& content, const char * expr)
                 {
                     std::string ncontent = reinterpret_cast<char *>(str_ptr);
 
+                    if (content.size() == initial_size) trace_xpath_result(cur, expr);
                     content.push_back(ncontent);
 
                     xmlFree(str_ptr);
@@ -158,6 +162,7 @@ void ObjectXML::xpaths(std::vector<std::string>& content, const char * expr)
 
     }
 
+    if (content.size() == initial_size) trace_xpath_result(nullptr, expr);
     xmlXPathFreeObject(obj);
 };
 

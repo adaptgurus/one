@@ -23,6 +23,8 @@ lib_name='nebula_schedm'
 # Sources to generate the library
 source_files=[
     'SchedulerManager.cc',
+    'OneDRSMaterial.cc',
+    'OneDRSAdmission.cc',
     'SchedulerManagerDriver.cc',
     'Plan.cc',
     'PlanManager.cc',

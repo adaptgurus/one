@@ -49,6 +49,7 @@ def main():
         curr_placement=optimizer._curr_placement,
         opt_placement=placement
     )
+    scheduler_output.admission_proof = parser.reserve_proof(scheduler_output, optimizer._curr_placement, placement)
     xml_output = serializer.render(scheduler_output)
     sys.stdout.write(xml_output)
 

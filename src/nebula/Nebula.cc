@@ -67,6 +67,7 @@
 #include "RequestLogger.h"
 #include "ScheduledActionManager.h"
 #include "SchedulerManager.h"
+#include "OneDRSAdmission.h"
 #include "TransferManager.h"
 #include "VirtualMachineManager.h"
 
@@ -1252,6 +1253,7 @@ void Nebula::start(bool bootstrap_only)
             goto error_mad;
         }
 
+        one_drs_admission::enable(logdb);
         rc = sm->start();
 
         if ( rc != 0 )
@@ -1360,6 +1362,8 @@ void Nebula::start(bool bootstrap_only)
         dm->init_managers();
 
         lcm->init_managers();
+
+        planm->activate();
 
         marketm->init_managers();
 

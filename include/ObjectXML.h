@@ -52,6 +52,12 @@ public:
 
     virtual ~ObjectXML();
 
+    // Optional per-object observation for protected native scheduling. The
+    // normal evaluator remains authoritative; this records its actual results.
+    void trace_xpath_results(std::vector<std::string>* results)
+    { xpath_trace = results; }
+
+
     /**
      *  Gets elements by xpath.
      *    @param values vector with the element values.
@@ -64,17 +70,20 @@ public:
 
         xmlNodePtr cur;
         xmlChar *  str_ptr;
+        const auto initial_size = values.size();
 
         obj = xmlXPathEvalExpression(reinterpret_cast<const xmlChar *>(expr), ctx);
 
         if (obj == 0)
         {
+            trace_xpath_result(nullptr, expr);
             return;
         }
 
         switch (obj->type)
         {
             case XPATH_NUMBER:
+                trace_xpath_result(nullptr, expr);
                 values.push_back(static_cast<T>(obj->floatval));
                 break;
 
@@ -104,6 +113,7 @@ public:
 
                         if (!iss.fail())
                         {
+                            if (values.size() == initial_size) trace_xpath_result(cur, expr);
                             values.push_back(val);
                         }
 
@@ -117,6 +127,7 @@ public:
 
         }
 
+        if (values.size() == initial_size) trace_xpath_result(nullptr, expr);
         xmlXPathFreeObject(obj);
     };
 
@@ -382,6 +393,23 @@ private:
      *  XPath Context to access Object elements
      */
     xmlXPathContextPtr ctx;
+    std::vector<std::string>* xpath_trace = nullptr;
+    void trace_xpath_result(xmlNodePtr node, const char* expression)
+    {
+        if (!xpath_trace) return;
+        if (!node)
+        {
+            xpath_trace->push_back(std::string("UNRESOLVED:") + expression);
+            return;
+        }
+        xmlChar* path = xmlGetNodePath(node);
+        if (path)
+        {
+            xpath_trace->emplace_back(reinterpret_cast<const char*>(path));
+            xmlFree(path);
+        }
+        else xpath_trace->push_back("UNRESOLVED:node-path");
+    }
 
     /**
      *  Parse a XML documents and initializes XPath contexts

@@ -14,6 +14,7 @@
 /* limitations under the License.                                           */
 /* ------------------------------------------------------------------------ */
 
+#include "OneDRSAdmission.h"
 #include "Image.h"
 #include "ImagePool.h"
 
@@ -347,7 +348,7 @@ int Image::insert_replace(SqlDB *db, bool replace, string& error_str)
             <<          other_u         << ")";
     }
 
-    rc = db->exec_wr(oss);
+    rc = one_drs_admission::write(db, oss, one_db::image_table, oid, xml_body);
 
     db->free_str(sql_name);
     db->free_str(sql_xml);

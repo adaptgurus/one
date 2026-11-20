@@ -34,6 +34,9 @@
 #include "SecurityGroupPool.h"
 #include "ScheduledActionPool.h"
 #include "SchedulerManager.h"
+#include "OneDRSAdmission.h"
+#include <cmath>
+#include <functional>
 
 using namespace std;
 
@@ -63,9 +66,9 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
     {
         vm->set_state(VirtualMachine::ACTIVE);
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && vm->capacity_enforced()) return -2;
 
-        lcm->trigger_deploy(vid);
+        lcm->trigger_deploy(vid, ra.capacity_admission_sequence);
     }
     else
     {
@@ -102,9 +105,15 @@ int DispatchManager::migrate(VirtualMachine * vm, int poff_migrate,
     oss << "Migrating VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
+    const bool checked_pending =
+        vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING &&
+        !ra.checked_plan_generation.empty() &&
+        vm->checked_plan_generation() == ra.checked_plan_generation &&
+        vm->plan_id() == ra.checked_plan_id && vm->action_id() == ra.checked_action_id;
+
     if ((vm->get_state()     == VirtualMachine::ACTIVE &&
          (vm->get_lcm_state() == VirtualMachine::RUNNING ||
-          vm->get_lcm_state() == VirtualMachine::UNKNOWN )) ||
+          vm->get_lcm_state() == VirtualMachine::UNKNOWN || checked_pending)) ||
         vm->get_state() == VirtualMachine::POWEROFF ||
         vm->get_state() == VirtualMachine::SUSPENDED)
     {
@@ -160,8 +169,14 @@ int DispatchManager::live_migrate(VirtualMachine * vm,
     oss << "Live-migrating VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
+    const bool checked_pending =
+        vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING &&
+        !ra.checked_plan_generation.empty() &&
+        vm->checked_plan_generation() == ra.checked_plan_generation &&
+        vm->plan_id() == ra.checked_plan_id && vm->action_id() == ra.checked_action_id;
+
     if (vm->get_state()     == VirtualMachine::ACTIVE &&
-        vm->get_lcm_state() == VirtualMachine::RUNNING )
+        (vm->get_lcm_state() == VirtualMachine::RUNNING || checked_pending))
     {
         lcm->trigger_live_migrate(vid, ra);
     }
@@ -910,6 +925,12 @@ error_state:
 int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
                              const RequestAttributes& ra, string& error_str)
 {
+    if (vm->driver_request_pending())
+    {
+        error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
     int rc = 0;
     int vid = vm->get_oid();
 
@@ -951,6 +972,12 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
                            const RequestAttributes& ra,
                            string& error_str)
 {
+    if (vm->driver_request_pending())
+    {
+        error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
     int rc = 0;
 
     switch (vm->get_state())
@@ -980,6 +1007,12 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
                                const RequestAttributes& ra,
                                string& error)
 {
+    if (vm->driver_request_pending())
+    {
+        error = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
     ostringstream oss;
 
     HostShareCapacity sr;
@@ -1051,6 +1084,12 @@ int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
 int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error)
 {
+    if (vm->driver_request_pending())
+    {
+        error = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
     int rc = 0;
 
     Template vm_quotas_snp;
@@ -1142,6 +1181,12 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
 int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
                                   const RequestAttributes& ra, string& error_str)
 {
+    if (vm->driver_request_pending())
+    {
+        error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
     HostShareCapacity sr;
 
     ostringstream oss;
@@ -1180,7 +1225,7 @@ int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void DispatchManager::close_cp_history(VirtualMachinePool *vmpool,
+int DispatchManager::close_cp_history(VirtualMachinePool *vmpool,
                                        VirtualMachine *vm,
                                        VMActions::Action action,
                                        const RequestAttributes& ra)
@@ -1203,7 +1248,7 @@ void DispatchManager::close_cp_history(VirtualMachinePool *vmpool,
 
     vm->set_action(action, ra.uid, ra.gid, ra.req_id);
 
-    vmpool->update_history(vm);
+    if (vmpool->update_history(vm) != 0) return -1;
 
     vm->cp_history();
 
@@ -1218,7 +1263,7 @@ void DispatchManager::close_cp_history(VirtualMachinePool *vmpool,
         vm->set_running_etime(the_time);
     }
 
-    vmpool->insert_history(vm);
+    return vmpool->insert_history(vm);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2754,74 +2799,93 @@ int DispatchManager::restore(int vid, int img_id, int inc_id, int disk_id,
 /* -------------------------------------------------------------------------- */
 
 static int test_set_capacity(VirtualMachine * vm, float cpu, long mem, int vcpu,
-                             bool enforce, string& error)
+                             bool enforce, bool increase,
+                             const std::function<int()>& persist_vm, string& error)
 {
     HostPool * hpool = Nebula::instance().get_hpool();
 
-    int rc;
-
-    if ( vm->get_state() == VirtualMachine::POWEROFF ||
-         (vm->get_state() == VirtualMachine::ACTIVE &&
-          vm->get_lcm_state() == VirtualMachine::RUNNING))
+    if (vm->get_state() == VirtualMachine::POWEROFF ||
+        (vm->get_state() == VirtualMachine::ACTIVE &&
+         vm->get_lcm_state() == VirtualMachine::RUNNING))
     {
-        HostShareCapacity sr;
-
+        // Lock order is VM -> host -> material guard. The callback writes only
+        // this already-held VM/history; it must not acquire a native object.
         auto host = hpool->get(vm->get_hid());
-
-        if ( host == nullptr )
+        if (!host || host->get_vm_ids().count(vm->get_oid()) != 1 ||
+            host->get_cluster_id() != vm->get_cid())
         {
-            error = "Could not update host";
+            error = "Native resize source ownership or cluster is inconsistent";
             return -1;
         }
 
-        vm->get_capacity(sr);
+        one_drs_admission::MutationScope mutation;
+        if (!mutation.ready())
+        {
+            error = "Native material admission is unavailable for resize";
+            return mutation.finish(-1);
+        }
+        // This path never installs a cleanup Context or restores source
+        // capacity. A resident positive resize requires its own proposed proof.
+        if (one_drs_admission::require_demand_proof(host->get_cluster_id(),
+                vm->get_oid(), host->get_oid(), enforce, increase, error) !=
+            one_drs_admission::OK)
+            return mutation.finish(-1);
 
+        HostShareCapacity sr;
+        vm->get_capacity(sr);
         host->del_capacity(sr);
 
-        rc = vm->resize(cpu, mem, vcpu, error);
-
-        if ( rc == -1 )
-        {
-            return -1;
-        }
-
+        if (vm->resize(cpu, mem, vcpu, error) != 0)
+            return mutation.finish(-1);
         vm->get_capacity(sr);
-
         if (!host->test_capacity(sr, error, enforce))
-        {
-            return -1;
-        }
-
+            return mutation.finish(-1);
         host->add_capacity(sr);
 
-        hpool->update(host.get());
-    }
-    else
-    {
-        rc = vm->resize(cpu, mem, vcpu, error);
+        if (hpool->update(host.get()) != 0)
+        {
+            error = "Cannot persist native resize capacity";
+            return mutation.finish(-1);
+        }
+        const int stored = mutation.finish(persist_vm());
+        if (stored != 0 && error.empty())
+            error = "Cannot persist native resize transaction";
+        return stored;
     }
 
-    return rc;
+    // Unplaced demand changes allocate no host budget. Their canonical VM
+    // write invalidates old proofs; PLACE must prove the new demand later.
+    one_drs_admission::MutationScope mutation;
+    if (!mutation.ready())
+    {
+        error = "Native material admission is unavailable for resize";
+        return mutation.finish(-1);
+    }
+    if (vm->resize(cpu, mem, vcpu, error) != 0)
+        return mutation.finish(-1);
+    const int stored = mutation.finish(persist_vm());
+    if (stored != 0 && error.empty())
+        error = "Cannot persist native resize transaction";
+    return stored;
 }
 
 int DispatchManager::resize(int vid, float cpu, int vcpu, long memory, bool enforce,
                             const RequestAttributes& ra, string& error_str)
 {
-    /* ---------------------------------------------------------------------- */
-    /*  Check & update VM & host capacity                                     */
-    /* ---------------------------------------------------------------------- */
     auto vm = vmpool->get(vid);
-
-    if (vm == nullptr)
+    if (!vm)
     {
         error_str = "Virtual machine does not exist";
-
+        return -1;
+    }
+    if (vm->driver_request_pending() || vm->capacity_admission_pending())
+    {
+        error_str = "Native admission or driver request is unresolved; resizing is refused";
         return -1;
     }
 
-    int rc;
     bool update_history = true;
-
+    bool live_resize = false;
     switch (vm->get_state())
     {
         case VirtualMachine::INIT:
@@ -2831,84 +2895,86 @@ int DispatchManager::resize(int vid, float cpu, int vcpu, long memory, bool enfo
         case VirtualMachine::CLONING:
         case VirtualMachine::CLONING_FAILURE:
             update_history = false;
-            [[fallthrough]];
-
-        case VirtualMachine::POWEROFF: //Only check host capacity in POWEROFF
-            rc = test_set_capacity(vm.get(), cpu, memory, vcpu, enforce, error_str);
             break;
-
+        case VirtualMachine::POWEROFF:
+            break;
         case VirtualMachine::ACTIVE:
-        {
-            if (vm->get_lcm_state() != VirtualMachine::RUNNING)
+            if (vm->get_lcm_state() != VirtualMachine::RUNNING ||
+                (vm->capacity_enforced() && vm->is_previous_history_open()))
             {
-                rc = -1;
-                error_str = "Cannot resize a VM in state " + vm->state_str();
-                break;
+                error_str = vm->capacity_enforced() && vm->is_previous_history_open() ?
+                    "Cannot resize while enforced migration history is open" :
+                    "Cannot resize a VM in state " + vm->state_str();
+                return -1;
             }
-
             if (vm->is_pinned())
             {
-                rc = -1;
                 error_str = "Cannot resize a pinned VM";
-                break;
+                return -1;
             }
-
             if (!vmm->is_live_resize(vm->get_vmm_mad()))
             {
-                rc = -1;
-                error_str = "Hotplug resize not supported by driver "
-                            + vm->get_vmm_mad();
-                break;
+                error_str = "Hotplug resize not supported by driver " + vm->get_vmm_mad();
+                return -1;
             }
-
-            long omemory;
-            float ocpu;
-            int ovcpu;
-
-            vm->get_template_attribute("MEMORY", omemory);
-            vm->get_template_attribute("CPU", ocpu);
-            vm->get_template_attribute("VCPU", ovcpu);
-
-            if (ocpu == cpu && omemory == memory && ovcpu == vcpu)
-            {
-                rc = 0;
-                error_str = "Nothing to resize";
-                break;
-            }
-
-            rc = test_set_capacity(vm.get(), cpu, memory, vcpu, enforce, error_str);
-
-            if (rc == 0)
-            {
-                vm->set_state(VirtualMachine::HOTPLUG_RESIZE);
-
-                vm->store_resize(ocpu, omemory, ovcpu);
-
-                vm->set_resched(false);
-
-                vmm->trigger_resize(vid);
-            }
+            live_resize = true;
             break;
-        }
-
-        case VirtualMachine::STOPPED:
-        case VirtualMachine::DONE:
-        case VirtualMachine::SUSPENDED:
-            rc = -1;
+        default:
             error_str = "Cannot resize a VM in state " + vm->state_str();
-            break;
+            return -1;
     }
 
-    if (rc == 0)
+    long old_memory = 0;
+    float old_cpu = 0;
+    int old_vcpu = 0;
+    vm->get_template_attribute("MEMORY", old_memory);
+    vm->get_template_attribute("CPU", old_cpu);
+    vm->get_template_attribute("VCPU", old_vcpu);
+    if (!std::isfinite(cpu) || !std::isfinite(old_cpu) ||
+        cpu < 0 || memory < 0 || vcpu < 0 || old_cpu <= 0 ||
+        old_memory <= 0 || old_vcpu < 0)
     {
-        if (vm->hasHistory() && update_history)
-        {
-            close_cp_history(vmpool, vm.get(), VMActions::RESIZE_ACTION, ra);
-        }
-
-        vmpool->update(vm.get());
+        error_str = "Native resize requires finite valid current and requested resources";
+        return -1;
     }
+    if (cpu == 0) cpu = old_cpu;
+    if (memory == 0) memory = old_memory;
+    if (vcpu == 0) vcpu = old_vcpu;
+    if (cpu == old_cpu && memory == old_memory && vcpu == old_vcpu)
+    {
+        error_str = "Nothing to resize";
+        return 0;
+    }
+    const bool increase = cpu > old_cpu || memory > old_memory || vcpu > old_vcpu;
 
+    const auto persist_vm = [&]() -> int
+    {
+        if (live_resize)
+        {
+            vm->set_state(VirtualMachine::HOTPLUG_RESIZE);
+            vm->store_resize(old_cpu, old_memory, old_vcpu);
+            vm->set_resched(false);
+        }
+        if (vm->hasHistory() && update_history &&
+            close_cp_history(vmpool, vm.get(), VMActions::RESIZE_ACTION, ra) != 0)
+        {
+            error_str = "Cannot persist native resize history";
+            return -1;
+        }
+        if (vmpool->update(vm.get()) != 0)
+        {
+            error_str = "Cannot persist native resize VM";
+            return -1;
+        }
+        return 0;
+    };
+
+    const int rc = test_set_capacity(vm.get(), cpu, memory, vcpu, enforce,
+                                     increase, persist_vm, error_str);
+    // The VM lock remains held. The low material guard has been released and
+    // all native records acknowledged before any asynchronous driver request.
+    if (rc == 0 && live_resize)
+        vmm->trigger_resize(vid);
     return rc;
 }
 

@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSAdmission.h"
 #include "VirtualMachineNic.h"
 #include "VirtualNetwork.h"
 #include "VirtualNetworkPool.h"
@@ -698,7 +699,7 @@ int VirtualNetwork::insert_replace(SqlDB *db, bool replace, string& error_str)
             <<          parent_vid  << ")";
     }
 
-    rc = db->exec_wr(oss);
+    rc = one_drs_admission::write(db, oss, one_db::vn_table, oid, xml_body);
 
     db->free_str(sql_name);
     db->free_str(sql_xml);
