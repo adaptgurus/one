@@ -30,6 +30,7 @@
 #include "OneDRSEligibility.h"
 #include "VMGroupPool.h"
 #include "OneDRSNativeContext.h"
+#include "OneDRSFencedRecovery.h"
 
 using namespace std;
 
@@ -440,10 +441,12 @@ bool LifeCycleManager::cancel_enforced_admission(
                           vm->previous_is_canceled_initial_admission());
     const bool source_running = origin_state == VirtualMachine::ACTIVE &&
                                 origin_lcm == VirtualMachine::RUNNING;
+    const bool source_unknown = origin_state == VirtualMachine::ACTIVE &&
+                                origin_lcm == VirtualMachine::UNKNOWN;
     const bool source_offline = (origin_state == VirtualMachine::POWEROFF ||
                                 origin_state == VirtualMachine::SUSPENDED) &&
                                origin_lcm == VirtualMachine::LCM_INIT;
-    const bool migration = (source_running || source_offline) &&
+    const bool migration = (source_running || source_unknown || source_offline) &&
                             vm->hasPreviousHistory() &&
                             vm->get_hid() != vm->get_previous_hid() &&
                             vm->get_ds_id() == vm->get_previous_ds_id() &&
@@ -861,6 +864,22 @@ void LifeCycleManager::trigger_migrate(int vid, const RequestAttributes& ra,
                 if (vm->checked_capacity_pending()) cancel_checked_migration(vm, error);
                 else if (vm->capacity_admission_pending()) cancel_enforced_admission(vm, error);
                 return;
+            }
+            if (vm->capacity_enforced() && vm->get_state() == VirtualMachine::ACTIVE &&
+                vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+            {
+                int source_hid = -1;
+                std::string fence_error;
+                if (one_drs_fenced_recovery::known_admitted_source(*vm, source_hid, fence_error) !=
+                        one_drs_fenced_recovery::KNOWN || source_hid != vm->get_previous_hid())
+                {
+                    admission.close();
+                    vm->log("LCM", Log::ERROR, fence_error);
+                    // This exact API-to-LCM gap has no guest driver request.
+                    // Restore UNKNOWN source bookkeeping, never boot it.
+                    if (vm->capacity_admission_pending()) cancel_enforced_admission(vm, fence_error);
+                    return;
+                }
             }
             std::unique_ptr<VMGroup> placement_group;
             if (!prepare_group_placement(vm, placement_group, true)) return;
@@ -1607,7 +1626,7 @@ void LifeCycleManager::trigger_delete(int vid, const RequestAttributes& ra)
 
         if ( auto vm = vmpool->get(vid) )
         {
-            if (vm->driver_request_pending() || vm->capacity_admission_pending() ||
+            if (vm->driver_request_pending() || vm->cleanup_pending() || vm->capacity_admission_pending() ||
                 vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
             {
                 vm->log("LCM", Log::ERROR, "Refusing cleanup during checked migration admission");
@@ -1683,7 +1702,7 @@ void LifeCycleManager::trigger_delete_recreate(int vid,
 
         if ( auto vm = vmpool->get(vid) )
         {
-            if (vm->driver_request_pending() || vm->capacity_admission_pending() ||
+            if (vm->driver_request_pending() || vm->cleanup_pending() || vm->capacity_admission_pending() ||
                 vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
             {
                 vm->log("LCM", Log::ERROR, "Refusing cleanup during checked migration admission");
@@ -2056,7 +2075,7 @@ void LifeCycleManager::clean_up_vm(VirtualMachine * vm, bool dispose,
 void LifeCycleManager::recover(VirtualMachine * vm, bool success,
                                const RequestAttributes& ra)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         vm->log("LCM", Log::WARNING, "Recovery cannot supersede an unresolved native driver request");
         return;
@@ -2373,6 +2392,53 @@ void LifeCycleManager::retry(VirtualMachine * vm)
     }
 
     VirtualMachine::LcmState state = vm->get_lcm_state();
+
+    if (vm->cleanup_pending())
+    {
+        one_drs_admission::Context cleanup;
+        one_drs_admission::CleanupIdentity identity;
+        std::string error;
+        if (!one_drs_admission::cleanup_context_from_history(*vm, cleanup, identity, error) ||
+            one_drs_admission::continue_cleanup(cleanup, identity, error, true) != one_drs_admission::OK)
+        {
+            vm->log("LCM", Log::ERROR, "Refusing source cleanup retry: " + error);
+            return;
+        }
+        std::unique_ptr<VMGroup> placement_group;
+        if (Nebula::instance().get_vmgrouppool()->placement_guard(*vm, vm->get_hid(),
+                false, placement_group, error) != 0)
+        {
+            vm->log("LCM", Log::ERROR, error);
+            return;
+        }
+        auto source_owner = std::make_unique<one_drs_admission::ContextScope>(cleanup);
+        if (state == VirtualMachine::PROLOG_MIGRATE)
+        {
+            // Source history publication succeeded before enqueueing its next
+            // callback. No transfer to the failed destination is replayed.
+            source_owner.reset();
+            trigger_prolog_success(vid);
+            return;
+        }
+        if (state == VirtualMachine::BOOT_FAILURE || state == VirtualMachine::BOOT)
+        {
+            vm->set_state(VirtualMachine::BOOT);
+            if (vmpool->update(vm) != 0) return;
+            source_owner.reset();
+            vmm->trigger_deploy(vid);
+            return;
+        }
+        if (state == VirtualMachine::BOOT_MIGRATE_FAILURE || state == VirtualMachine::BOOT_MIGRATE)
+        {
+            vm->set_state(VirtualMachine::BOOT_MIGRATE);
+            if (vmpool->update(vm) != 0) return;
+            source_owner.reset();
+            vmm->trigger_restore(vid);
+            return;
+        }
+        vm->log("LCM", Log::ERROR, "Source cleanup retry is outside its authorized native state");
+        return;
+    }
 
     if (vm->capacity_enforced() && vm->capacity_admission_state())
     {

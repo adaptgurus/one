@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "HostAPI.h"
+#include "OneDRSFencedRecovery.h"
 #include "InformationManager.h"
 #include "VdcPool.h"
 #include "VirtualMachinePool.h"
@@ -220,4 +221,32 @@ Request::ErrorCode HostMonitoringAPI::monitoring(int oid,
     }
 
     return Request::SUCCESS;
+}
+
+// Native HOST ADMIN remains mandatory even for a correctly signed witness.
+Request::ErrorCode HostAPI::fenced_recovery_register(int oid, const std::string& proof,
+                                                    std::string& receipt, RequestAttributes& att)
+{
+    if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
+    return one_drs_fenced_recovery::register_context(oid, proof, receipt, att.resp_msg) == 0 ?
+        Request::SUCCESS : Request::ACTION;
+}
+Request::ErrorCode HostAPI::fenced_recovery_refresh(int oid, const std::string& proof,
+                                                   std::string& receipt, RequestAttributes& att)
+{
+    if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
+    return one_drs_fenced_recovery::refresh_context(oid, proof, receipt, att.resp_msg) == 0 ?
+        Request::SUCCESS : Request::ACTION;
+}
+Request::ErrorCode HostAPI::fenced_recovery_revoke(int oid, const std::string& proof,
+                                                  std::string& receipt, RequestAttributes& att)
+{
+    if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
+    return one_drs_fenced_recovery::revoke_context(oid, proof, receipt, att.resp_msg) == 0 ?
+        Request::SUCCESS : Request::ACTION;
+}
+Request::ErrorCode HostAPI::fenced_recovery_info(int oid, std::string& receipt, RequestAttributes& att)
+{
+    if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
+    return one_drs_fenced_recovery::info(oid, receipt, att.resp_msg) == 0 ? Request::SUCCESS : Request::ACTION;
 }

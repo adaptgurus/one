@@ -2211,6 +2211,7 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
                                                  int target_ds, std::string& error) const
 {
     if (!hasHistory() || get_state() != ACTIVE || get_lcm_state() != RUNNING ||
+        capacity_admission_pending() || driver_request_pending() || cleanup_pending() ||
         is_previous_history_open() || get_cid() != target_cid)
     {
         error = "Checked migration requires a stable RUNNING VM in the approved cluster";
@@ -2221,11 +2222,9 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
         error = "Checked migration supports only cross-host moves within the same datastore";
         return false;
     }
-    if (get_template_attribute("VMGROUP") != nullptr)
-    {
-        error = "VMGroup checked migration requires separate admission qualification";
-        return false;
-    }
+    // Native VMGroup identity is bound by the checked plan. The API and LCM
+    // both hold its placement guard through durable history and reservation;
+    // peers with unresolved transitions remain unavailable to concurrent moves.
     HostShareCapacity capacity;
     get_capacity(capacity);
     if (is_pinned() || !capacity.nodes.empty() || !capacity.pci.empty())

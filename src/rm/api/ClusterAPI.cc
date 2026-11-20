@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "ClusterAPI.h"
+#include "OneDRSCompliance.h"
 
 #include "DatastorePool.h"
 #include "HostPool.h"
@@ -384,7 +385,8 @@ Request::ErrorCode ClusterAPI::PlanExecuteChecked(int oid,
 Request::ErrorCode ClusterAPI::UpdateDrsChecked(int oid,
                                                 const std::string& policy,
                                                 const std::string& expected_template_sha256,
-                                                RequestAttributes& att)
+                                                RequestAttributes& att,
+                                                const std::string& expected_qualification_sha256)
 {
     if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
     if (!valid_checked_sha256(expected_template_sha256))
@@ -415,7 +417,8 @@ Request::ErrorCode ClusterAPI::UpdateDrsChecked(int oid,
         att.resp_msg = "Cannot change checked policy while a plan is applying or generating";
         return Request::ACTION;
     }
-    if (cluster->replace_one_drs(policy, !att.is_admin(), att.resp_msg) != 0)
+    if (cluster->replace_one_drs(policy, !att.is_admin(), att.resp_msg,
+                                 expected_qualification_sha256) != 0)
     {
         return Request::RPC_API;
     }
@@ -425,6 +428,20 @@ Request::ErrorCode ClusterAPI::UpdateDrsChecked(int oid,
         return Request::INTERNAL;
     }
     return Request::SUCCESS;
+}
+
+Request::ErrorCode ClusterAPI::UpdateDrsQualified(int oid, const std::string& policy,
+                                                  const std::string& expected_template_sha256,
+                                                  const std::string& expected_qualification_sha256,
+                                                  RequestAttributes& att)
+{
+    if (!valid_checked_sha256(expected_qualification_sha256))
+    {
+        att.resp_msg = "Expected automation qualification must be a lowercase SHA-256 digest";
+        return Request::RPC_API;
+    }
+    return UpdateDrsChecked(oid, policy, expected_template_sha256, att,
+                            expected_qualification_sha256);
 }
 
 Request::ErrorCode ClusterAPI::OptimizeChecked(int oid,
@@ -454,10 +471,10 @@ Request::ErrorCode ClusterAPI::OptimizeChecked(int oid,
             att.resp_obj = PoolObjectSQL::CLUSTER; att.resp_id = oid;
             return Request::NO_EXISTS;
         }
-        if (cluster->automation() != Cluster::DrsAutomation::MANUAL ||
+        if (!cluster->recommendations_qualified(att.resp_msg) ||
             cluster->template_sha256() != expected_template_sha256)
         {
-            att.resp_msg = "Checked generation requires the approved current manual policy";
+            att.resp_msg = "Checked generation requires the approved current Manual or qualified Partial policy";
             return Request::ACTION;
         }
         auto pool = Nebula::instance().get_planpool();
@@ -504,10 +521,10 @@ Request::ErrorCode ClusterAPI::PlanRejectChecked(int oid,
         att.resp_obj = PoolObjectSQL::CLUSTER; att.resp_id = oid;
         return Request::NO_EXISTS;
     }
-    if (cluster->automation() != Cluster::DrsAutomation::MANUAL ||
+    if (!cluster->recommendations_qualified(att.resp_msg) ||
         cluster->template_sha256() != expected_template_sha256)
     {
-        att.resp_msg = "Checked rejection requires the approved current manual policy";
+        att.resp_msg = "Checked rejection requires the approved current Manual or qualified Partial policy";
         return Request::ACTION;
     }
     auto pool = Nebula::instance().get_planpool();
@@ -859,4 +876,16 @@ void ClusterRenameAPI::batch_rename(int oid)
             }
         }
     }
+}
+Request::ErrorCode ClusterAPI::OneDRSCompliance(int oid, std::string& xml,
+                                               RequestAttributes& att)
+{
+    if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
+    if (!one_drs_compliance::observe(oid, xml))
+    {
+        att.resp_obj = PoolObjectSQL::CLUSTER;
+        att.resp_id = oid;
+        return Request::NO_EXISTS;
+    }
+    return Request::SUCCESS;
 }

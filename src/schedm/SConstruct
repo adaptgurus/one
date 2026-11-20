@@ -24,7 +24,10 @@ lib_name='nebula_schedm'
 source_files=[
     'SchedulerManager.cc',
     'OneDRSMaterial.cc',
+    'OneDRSCompliance.cc',
     'OneDRSAdmission.cc',
+    'OneDRSFenceProof.cc',
+    'OneDRSFencedRecovery.cc',
     'SchedulerManagerDriver.cc',
     'Plan.cc',
     'PlanManager.cc',

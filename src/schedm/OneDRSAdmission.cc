@@ -6,6 +6,9 @@
 #include "NebulaUtil.h"
 #include "Plan.h"
 #include "RaftManager.h"
+#include "NativeDriverRequest.h"
+#include "VirtualMachine.h"
+#include "Host.h"
 #include "SqlDB.h"
 #include <openssl/rand.h>
 #include <algorithm>
@@ -74,9 +77,13 @@ struct State
     std::string action_state = "NONE", operation;
     int action_id = -1, vm_id = -1, source_host_id = -1, target_host_id = -1, datastore_id = -1;
     long long cpu = 0, memory = 0;
+    int source_sequence = -1, target_sequence = -1;
+    bool cleanup_forbidden = false;
+    std::string cleanup_state = "NONE", cleanup_nonce, cleanup_owner, cleanup_operation;
+    int cleanup_sequence = -1;
     std::string to_xml() const
     {
-        return "<ONE_DRS_ADMISSION_STATE><VERSION>1</VERSION>" + tag("INSTANCE", process) +
+        return "<ONE_DRS_ADMISSION_STATE><VERSION>2</VERSION>" + tag("INSTANCE", process) +
             tag("TERM", term) + tag("EPOCH", epoch) + tag("PHASE", phase) + tag("CAUSE", cause) + tag("UNCERTAINTY", uncertainty) +
             "<LEASE>" + tag("STATE", lease_state) + tag("PLAN_ID", plan_id) +
             tag("GENERATION", generation) + tag("INPUT_SHA256", input_sha) +
@@ -86,6 +93,11 @@ struct State
             tag("SOURCE_HOST_ID", source_host_id) + tag("TARGET_HOST_ID", target_host_id) +
             tag("DATASTORE_ID", datastore_id) + tag("OPERATION", operation) +
             tag("CPU", cpu) + tag("MEMORY", memory) +
+            tag("SOURCE_SEQUENCE", source_sequence) + tag("TARGET_SEQUENCE", target_sequence) +
+            tag("CLEANUP_FORBIDDEN", cleanup_forbidden ? 1 : 0) +
+            "<CLEANUP>" + tag("STATE", cleanup_state) + tag("NONCE", cleanup_nonce) +
+            tag("OWNER", cleanup_owner) + tag("SEQUENCE", cleanup_sequence) +
+            tag("OPERATION", cleanup_operation) + "</CLEANUP>" +
             "</ACTION></LEASE></ONE_DRS_ADMISSION_STATE>";
     }
     bool from_xml(const std::string& body)
@@ -117,11 +129,26 @@ struct State
         xml.xpath(operation, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/OPERATION", "");
         rc += xml.xpath(cpu, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CPU", -1LL);
         rc += xml.xpath(memory, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/MEMORY", -1LL);
+        rc += xml.xpath(source_sequence, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/SOURCE_SEQUENCE", -1);
+        rc += xml.xpath(target_sequence, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/TARGET_SEQUENCE", -1);
+        int forbidden = -1;
+        rc += xml.xpath(forbidden, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP_FORBIDDEN", -1);
+        cleanup_forbidden = forbidden == 1;
+        rc += xml.xpath(cleanup_state, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/STATE", "");
+        rc += xml.xpath(cleanup_nonce, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/NONCE", "");
+        rc += xml.xpath(cleanup_owner, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/OWNER", "");
+        rc += xml.xpath(cleanup_sequence, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/SEQUENCE", -1);
+        rc += xml.xpath(cleanup_operation, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/OPERATION", "");
         const std::set<std::string> phases = {"STABLE", "UPDATING", "UNKNOWN"};
         const std::set<std::string> leases = {"NONE", "ACTIVE", "INVALID", "COMPLETE"};
         const std::set<std::string> uncertainty_states = {"NONE", "OWNED", "UNRELATED"};
         const std::set<std::string> actions = {"NONE", "ADMITTING", "DISPATCH_AUTHORIZED", "RECOVERY_REQUIRED"};
-        if (rc || version != 1 || !sha(process) || !sha(epoch) || !phases.count(phase) ||
+        const std::set<std::string> cleanup_states = {"NONE", "AUTHORIZED", "DISPATCHED", "FAILED", "INVALID", "COMPLETE"};
+        if (rc || version != 2 || !cleanup_states.count(cleanup_state) || forbidden < 0 || forbidden > 1 ||
+            source_sequence < -1 || target_sequence < -1 ||
+            (cleanup_state != "NONE" && (!sha(cleanup_nonce) || !sha(cleanup_owner) ||
+             cleanup_sequence < 0 || (cleanup_operation != "DEPLOY" && cleanup_operation != "RESTORE"))) ||
+            !sha(process) || !sha(epoch) || !phases.count(phase) ||
             !leases.count(lease_state) || !actions.count(action_state) || !uncertainty_states.count(uncertainty) ||
             (phase == "STABLE" && uncertainty != "NONE") ||
             next_action < 0 || steps < 0 || next_action > steps || steps > MAX_ACTIONS || cpu < 0 || memory < 0) return false;
@@ -202,6 +229,8 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
         if (state.phase != "STABLE") state.phase = "UNKNOWN";
         if (state.lease_state != "NONE") state.lease_state = "INVALID";
         if (state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
+        state.cleanup_forbidden = true;
+        if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
         if (!sha(state.epoch) || !save_state(state))
         { error = "Unable to invalidate prior native admission authority"; return STORAGE_ERROR; }
         poisoned = false;
@@ -302,8 +331,9 @@ bool owner_change(const State& state, const std::string& table,
                   "/HISTORY/CHECKED_ELIGIBILITY_SHA256", "/HISTORY/CHECKED_PLAN_TERM",
                   "/HISTORY/CHECKED_CAPACITY_PENDING", "/HISTORY/ENFORCE_CAPACITY",
                   "/HISTORY/DRIVER_REQUEST_TOKEN", "/HISTORY/DRIVER_REQUEST_OWNER",
-                  "/HISTORY/DRIVER_REQUEST_OPERATION", "/HISTORY/DRIVER_REQUEST_STATE",
+                  "/HISTORY/DRIVER_REQUEST_OPERATION", "/HISTORY/DRIVER_REQUEST_RESULT", "/HISTORY/DRIVER_REQUEST_STATE",
                   "/HISTORY/DRIVER_REQUEST_LCM_STATE", "/HISTORY/DRIVER_REQUEST_PENDING"};
+        if (!one_drs_material::history_default_upgrade(old_xml, new_xml, remove)) return false;
     }
     else if (table == "host_pool")
     {
@@ -438,6 +468,11 @@ bool material_begin(const std::string& table, int oid, bool owned, bool cleanup_
     if (!tx || !tx->active) return true;
     if (!tx->usable) return false;
     if (!owned && tx->state.lease_state != "NONE") tx->state.lease_state = "INVALID";
+    if (!owned && !cleanup_owned && tx->state.lease_state != "NONE")
+    {
+        tx->state.cleanup_forbidden = true;
+        if (tx->state.cleanup_state != "NONE") tx->state.cleanup_state = "INVALID";
+    }
     if ((!owned && !cleanup_owned) || !tx->material)
         tx->state.uncertainty = (owned || cleanup_owned) ? "OWNED" : "UNRELATED";
     if (!tx->material)
@@ -729,6 +764,10 @@ int acquire_plan(const Plan& plan, std::string& error)
     state.action_state = "NONE"; state.action_id = -1; state.vm_id = -1;
     state.source_host_id = -1; state.target_host_id = -1; state.datastore_id = -1; state.operation.clear();
     state.cpu = 0; state.memory = 0;
+    state.source_sequence = -1; state.target_sequence = -1;
+    state.cleanup_forbidden = false; state.cleanup_state = "NONE";
+    state.cleanup_nonce.clear(); state.cleanup_owner.clear(); state.cleanup_operation.clear();
+    state.cleanup_sequence = -1;
     state.cause = "NATIVE_PLAN_LEASE_ACQUIRED";
     if (!save_state(state)) { error = "Unable to persist native plan lease"; return STORAGE_ERROR; }
     return OK;
@@ -782,6 +821,10 @@ int begin_action(const Context& ctx, std::string& error)
         ObjectXML history(body);
         history.xpath(current_host, "/HISTORY/HID", -1);
     }
+    if (seq == INT_MAX)
+    { error = "Native history sequence is exhausted"; return STALE; }
+    state.source_sequence = seq;
+    state.target_sequence = seq + 1;
     if (ctx.operation == "deploy") current_host = -1;
     if (ctx.source_host_id != current_host)
     { error = "Native action source placement changed"; return STALE; }
@@ -910,6 +953,416 @@ int finish_action(const Context& ctx, bool success, std::string& error)
     return OK;
 }
 
+namespace
+{
+bool cleanup_identity_matches(const State& state, const Context& ctx,
+                              const CleanupIdentity& identity)
+{
+    return same_action(state, ctx) && sha(identity.nonce) && sha(identity.owner) &&
+        state.cleanup_nonce == identity.nonce && state.cleanup_owner == identity.owner &&
+        identity.owner == instance && state.cleanup_sequence == identity.sequence;
+}
+
+// The low guard is held. Read canonical rows only; never acquire a native
+// object here. The caller retains its VM and group locks throughout recovery.
+bool cleanup_rows(const State& state, bool restored, std::string& vm_body,
+                  std::string& history_body, std::string& error)
+{
+    const auto refuse = [&](const std::string& why)
+    { error = "Native source cleanup refused: " + why; return false; };
+    if (state.operation != "migrate" || state.source_host_id < 0 || state.target_host_id < 0 ||
+        state.source_host_id == state.target_host_id || state.source_sequence < 0 ||
+        state.target_sequence != state.source_sequence + 1 || state.target_sequence == INT_MAX ||
+        state.datastore_id < 0)
+        return refuse("original placement identity is incomplete");
+    if (!row(database, "vm_pool", state.vm_id, -1, vm_body) || vm_body.empty())
+        return refuse("VM row is unavailable");
+    ObjectXML vm(vm_body);
+    std::vector<int> sequences;
+    vm.xpaths(sequences, "/VM/HISTORY_RECORDS/HISTORY/SEQ");
+    int sequence = -1;
+    for (int item : sequences) sequence = std::max(sequence, item);
+    const int expected_sequence = restored ? state.cleanup_sequence : state.target_sequence;
+    if (sequence != expected_sequence ||
+        !row(database, "history", state.vm_id, sequence, history_body) || history_body.empty())
+        return refuse("current canonical history sequence changed");
+    ObjectXML history(history_body);
+    int current_hid = -1, current_ds = -1, pending = -1;
+    history.xpath(current_hid, "/HISTORY/HID", -1);
+    history.xpath(current_ds, "/HISTORY/DS_ID", -1);
+    history.xpath(pending, "/HISTORY/DRIVER_REQUEST_PENDING", -1);
+    if (current_hid != (restored ? state.source_host_id : state.target_host_id) ||
+        current_ds != state.datastore_id || pending != 0)
+        return refuse("source/destination, datastore or outstanding driver request changed");
+
+    std::string failed_body, source_body;
+    if (!row(database, "history", state.vm_id, state.target_sequence, failed_body) || failed_body.empty() ||
+        !row(database, "history", state.vm_id, state.source_sequence, source_body) || source_body.empty())
+        return refuse("original source or failed target history is unavailable");
+    ObjectXML failed(failed_body), source(source_body);
+    int pid = -2, aid = -1, target_hid = -1, target_ds = -1, source_hid = -1, source_ds = -1;
+    int failed_pending = -1, closed = 0, origin = -1, origin_lcm = -1;
+    std::string generation, token, owner, result, operation;
+    failed.xpath(pid, "/HISTORY/PLAN_ID", -2); failed.xpath(aid, "/HISTORY/ACTION_ID", -1);
+    failed.xpath(generation, "/HISTORY/PLAN_ACTION_GENERATION", "");
+    failed.xpath(target_hid, "/HISTORY/HID", -1); failed.xpath(target_ds, "/HISTORY/DS_ID", -1);
+    failed.xpath(token, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
+    failed.xpath(owner, "/HISTORY/DRIVER_REQUEST_OWNER", "");
+    failed.xpath(operation, "/HISTORY/DRIVER_REQUEST_OPERATION", "");
+    failed.xpath(result, "/HISTORY/DRIVER_REQUEST_RESULT", "");
+    failed.xpath(failed_pending, "/HISTORY/DRIVER_REQUEST_PENDING", -1);
+    failed.xpath(closed, "/HISTORY/ETIME", 0);
+    failed.xpath(origin, "/HISTORY/ENFORCED_ADMISSION_STATE", -1);
+    failed.xpath(origin_lcm, "/HISTORY/ENFORCED_ADMISSION_LCM_STATE", -1);
+    source.xpath(source_hid, "/HISTORY/HID", -1); source.xpath(source_ds, "/HISTORY/DS_ID", -1);
+    if (pid != state.plan_id || aid != state.action_id || generation != state.generation ||
+        target_hid != state.target_host_id || target_ds != state.datastore_id ||
+        source_hid != state.source_host_id || source_ds != state.datastore_id ||
+        !sha(token) || owner != one_drs_driver::instance() || result != "FAILURE" ||
+        operation != "TRANSFER" || failed_pending != 0 || closed <= 0 ||
+        origin != VirtualMachine::ACTIVE || origin_lcm != VirtualMachine::RUNNING)
+        return refuse("the exact original transfer failure was not acknowledged in this process");
+
+    float requested_cpu = 0;
+    long long requested_memory = 0;
+    if (vm.xpath(requested_cpu, "/VM/TEMPLATE/CPU", 0.0F) != 0 ||
+        vm.xpath(requested_memory, "/VM/TEMPLATE/MEMORY", 0LL) != 0 ||
+        !std::isfinite(requested_cpu) || requested_cpu <= 0 ||
+        static_cast<double>(requested_cpu * 100.0F) > INT_MAX ||
+        requested_memory <= 0 || requested_memory > LLONG_MAX / 1024 ||
+        static_cast<int>(requested_cpu * 100) != state.cpu ||
+        requested_memory * 1024 != state.memory)
+        return refuse("native VM demand changed");
+    for (const auto host_id : {state.source_host_id, state.target_host_id})
+    {
+        std::string body;
+        if (!row(database, "host_pool", host_id, -1, body) || body.empty())
+            return refuse("source or target host is unavailable");
+        ObjectXML host(body);
+        std::vector<int> ids;
+        host.xpaths(ids, "/HOST/VMS/ID");
+        std::set<int> distinct(ids.begin(), ids.end());
+        if (distinct.size() != ids.size()) return refuse("host membership is inconsistent");
+        const bool source_host = host_id == state.source_host_id;
+        if ((distinct.count(state.vm_id) != 0) != source_host)
+            return refuse("original source accounting is not owned or target accounting remains");
+        if (source_host)
+        {
+            int health = -1;
+            long long cpu = -1, memory = -1;
+            host.xpath(health, "/HOST/STATE", -1);
+            host.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
+            host.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
+            if (health != Host::MONITORED || cpu < state.cpu || memory < state.memory)
+                return refuse("original source health or reserved capacity is uncertain");
+        }
+    }
+    if (restored)
+    {
+        std::string nonce_value, owner_value;
+        history.xpath(nonce_value, "/HISTORY/ONE_DRS_CLEANUP_NONCE", "");
+        history.xpath(owner_value, "/HISTORY/ONE_DRS_CLEANUP_OWNER", "");
+        if (nonce_value != state.cleanup_nonce || owner_value != state.cleanup_owner)
+            return refuse("restored source history has a different cleanup identity");
+    }
+    error.clear();
+    return true;
+}
+
+bool cleanup_plan_current(const State& state)
+{
+    Plan plan;
+    return read_plan(state.plan_id, plan) && plan.generation() == state.generation &&
+        state.action_id >= 0 && state.action_id < static_cast<int>(plan.actions().size()) &&
+        plan.actions()[state.action_id].id() == state.action_id &&
+        plan.actions()[state.action_id].vm_id() == state.vm_id &&
+        plan.actions()[state.action_id].host_id() == state.target_host_id &&
+        plan.actions()[state.action_id].ds_id() == state.datastore_id &&
+        plan.actions()[state.action_id].operation() == "migrate";
+}
+}
+
+int begin_cleanup(const Context& ctx, int restored_sequence,
+                  CleanupIdentity& identity, std::string& error)
+{
+    identity = {};
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    int rc = current(state, error, true);
+    if (rc != OK) return rc;
+    if (!same_action(state, ctx) || ctx.transition != Transition::CLEANUP ||
+        ((state.phase != "STABLE" || poisoned) && state.uncertainty != "OWNED") ||
+        state.lease_state != "INVALID" || state.action_state != "DISPATCH_AUTHORIZED" ||
+        state.cleanup_forbidden || !cleanup_plan_current(state) ||
+        state.target_sequence < 0 || state.target_sequence == INT_MAX ||
+        restored_sequence != state.target_sequence + 1 ||
+        (state.cleanup_state != "NONE" && state.cleanup_state != "AUTHORIZED" && state.cleanup_state != "FAILED"))
+    { error = "Original failed native action cannot mint source cleanup authority"; return STALE; }
+    bool restored = state.cleanup_state == "FAILED";
+    if (state.cleanup_state == "AUTHORIZED")
+    {
+        std::string body;
+        if (!row(database, "vm_pool", state.vm_id, -1, body) || body.empty())
+        { error = "Source cleanup VM publication is unavailable"; return STORAGE_ERROR; }
+        ObjectXML current_vm(body);
+        std::vector<int> sequences;
+        current_vm.xpaths(sequences, "/VM/HISTORY_RECORDS/HISTORY/SEQ");
+        int sequence = -1;
+        for (int item : sequences) sequence = std::max(sequence, item);
+        restored = sequence == state.cleanup_sequence;
+    }
+    std::string vm_body, history_body;
+    if (!cleanup_rows(state, restored, vm_body, history_body, error)) return STALE;
+    ObjectXML vm(vm_body), history(history_body);
+    int state_vm = -1, lcm = -1, action = -1;
+    vm.xpath(state_vm, "/VM/STATE", -1); vm.xpath(lcm, "/VM/LCM_STATE", -1);
+    if (state_vm != VirtualMachine::ACTIVE)
+    { error = "Source cleanup requires an active native recovery state"; return STALE; }
+    if (state.cleanup_state == "FAILED")
+    {
+        std::string result, owner;
+        history.xpath(result, "/HISTORY/DRIVER_REQUEST_RESULT", "");
+        history.xpath(owner, "/HISTORY/DRIVER_REQUEST_OWNER", "");
+        if (result != "FAILURE" || owner != one_drs_driver::instance() ||
+            (lcm != VirtualMachine::BOOT_FAILURE && lcm != VirtualMachine::BOOT_MIGRATE_FAILURE))
+        { error = "A source cleanup retry needs its own acknowledged prior failure"; return STALE; }
+    }
+    else if (restored)
+    {
+        if (lcm != VirtualMachine::PROLOG_MIGRATE && lcm != VirtualMachine::BOOT &&
+            lcm != VirtualMachine::BOOT_MIGRATE && lcm != VirtualMachine::BOOT_FAILURE &&
+            lcm != VirtualMachine::BOOT_MIGRATE_FAILURE)
+        { error = "Unused source cleanup publication is outside its exact native state"; return STALE; }
+    }
+    else if (lcm != VirtualMachine::PROLOG_MIGRATE_FAILURE)
+    { error = "Source cleanup is restricted to the failed native cold-transfer state"; return STALE; }
+    history.xpath(action, "/HISTORY/ACTION", -1);
+    if (state.cleanup_state == "NONE")
+    {
+        state.cleanup_nonce = nonce();
+        state.cleanup_owner = instance;
+        state.cleanup_sequence = restored_sequence;
+        state.cleanup_operation = (action == VMActions::POFF_MIGRATE_ACTION ||
+                                   action == VMActions::POFF_HARD_MIGRATE_ACTION) ? "DEPLOY" : "RESTORE";
+    }
+    // The cleanup lifecycle keeps its identity across an explicitly requested
+    // retry. Each actual driver attempt receives a new independently correlated
+    // ticket, and a missing reply can never enter FAILED or be retried here.
+    state.cleanup_state = "AUTHORIZED";
+    state.phase = "STABLE"; state.uncertainty = "NONE"; state.epoch = nonce();
+    state.cause = "NATIVE_ORIGINAL_SOURCE_CLEANUP_AUTHORIZED";
+    if (!sha(state.cleanup_nonce) || !sha(state.epoch) || !save_state(state))
+    { error = "Unable to persist source-only cleanup authority"; return STORAGE_ERROR; }
+    poisoned = false;
+    identity = {state.cleanup_nonce, state.cleanup_owner, state.cleanup_sequence};
+    return OK;
+}
+
+int continue_cleanup(const Context& ctx, const CleanupIdentity& identity, std::string& error,
+                     bool unused_only)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    int rc = current(state, error);
+    if (rc != OK) return rc;
+    if (!cleanup_identity_matches(state, ctx, identity) || state.cleanup_forbidden ||
+        state.phase != "STABLE" || state.lease_state != "INVALID" ||
+        state.action_state != "DISPATCH_AUTHORIZED" || !cleanup_plan_current(state) ||
+        (state.cleanup_state != "AUTHORIZED" &&
+         (unused_only || state.cleanup_state != "DISPATCHED")))
+    { error = "Original-source cleanup authority is no longer current"; return STALE; }
+    std::string vm_body, history_body;
+    return cleanup_rows(state, true, vm_body, history_body, error) ? OK : STALE;
+}
+
+int authorize_cleanup_dispatch(const Context& ctx, const CleanupIdentity& identity,
+                               const std::string& operation, std::string& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    int rc = current(state, error);
+    if (rc != OK) return rc;
+    if (!cleanup_identity_matches(state, ctx, identity) || state.cleanup_forbidden ||
+        state.phase != "STABLE" || state.lease_state != "INVALID" ||
+        state.action_state != "DISPATCH_AUTHORIZED" || !cleanup_plan_current(state) ||
+        state.cleanup_state != "AUTHORIZED" || operation != state.cleanup_operation)
+    { error = "Source cleanup dispatch does not match its unused native authority"; return STALE; }
+    std::string vm_body, history_body;
+    if (!cleanup_rows(state, true, vm_body, history_body, error)) return STALE;
+    ObjectXML vm(vm_body);
+    int state_vm = -1, lcm = -1;
+    vm.xpath(state_vm, "/VM/STATE", -1); vm.xpath(lcm, "/VM/LCM_STATE", -1);
+    if (state_vm != VirtualMachine::ACTIVE ||
+        (operation == "RESTORE" ? lcm != VirtualMachine::BOOT_MIGRATE :
+         operation == "DEPLOY" ? lcm != VirtualMachine::BOOT : true))
+    { error = "Source cleanup dispatch is outside its exact native boot state"; return STALE; }
+    state.cleanup_state = "DISPATCHED";
+    state.cause = "SOURCE_CLEANUP_DISPATCH_AUTHORIZED_NOT_OBSERVED";
+    if (!save_state(state))
+    { error = "Source cleanup dispatch authority could not be persisted"; return STORAGE_ERROR; }
+    return OK;
+}
+
+int finish_cleanup(const Context& ctx, const CleanupIdentity& identity, bool success,
+                   const std::function<int()>& persist_terminal, std::string& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    int rc = current(state, error, true);
+    if (rc != OK) return rc;
+    if (!cleanup_identity_matches(state, ctx, identity) || state.cleanup_forbidden ||
+        state.lease_state != "INVALID" ||
+        !((state.action_state == "DISPATCH_AUTHORIZED" && state.cleanup_state == "DISPATCHED") ||
+          (success && state.action_state == "NONE" && state.cleanup_state == "COMPLETE")) ||
+        ((state.phase != "STABLE" || poisoned) && state.uncertainty != "OWNED"))
+    { error = "Source cleanup terminal authority is stale or has unrelated uncertainty"; return STALE; }
+    std::string vm_body, history_body;
+    if (!cleanup_rows(state, true, vm_body, history_body, error)) return STALE;
+    ObjectXML vm(vm_body), history(history_body);
+    int state_vm = -1, lcm = -1;
+    std::string result, owner, operation, token;
+    vm.xpath(state_vm, "/VM/STATE", -1); vm.xpath(lcm, "/VM/LCM_STATE", -1);
+    history.xpath(result, "/HISTORY/DRIVER_REQUEST_RESULT", "");
+    history.xpath(owner, "/HISTORY/DRIVER_REQUEST_OWNER", "");
+    history.xpath(operation, "/HISTORY/DRIVER_REQUEST_OPERATION", "");
+    history.xpath(token, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
+    if (result != (success ? "SUCCESS" : "FAILURE") || owner != one_drs_driver::instance() ||
+        operation != state.cleanup_operation || !sha(token) || state_vm != VirtualMachine::ACTIVE ||
+        (success ? lcm != VirtualMachine::RUNNING :
+         (lcm != VirtualMachine::BOOT_FAILURE && lcm != VirtualMachine::BOOT_MIGRATE_FAILURE)))
+    { error = "Source cleanup lacks its exact acknowledged terminal driver outcome"; return STALE; }
+    if (success)
+    {
+        if (!persist_terminal)
+        { error = "Source cleanup requires durable marker retirement"; return STORAGE_ERROR; }
+        auto cleanup = ctx;
+        cleanup.transition = Transition::CLEANUP;
+        ContextScope owner_scope(cleanup);
+        MutationScope mutation;
+        const int canonical_rc = persist_terminal(); // Already locked VM/history only.
+        const int scope_rc = mutation.finish(canonical_rc);
+        if (canonical_rc != 0)
+        { error = "Source cleanup marker retirement remains unresolved"; return STORAGE_ERROR; }
+        bool present = false;
+        if (!load_state(state, present) || !present ||
+            !cleanup_identity_matches(state, ctx, identity) || state.cleanup_forbidden ||
+            (scope_rc != 0 && state.uncertainty != "OWNED"))
+        { error = "Source cleanup metadata retirement remains unresolved"; return STORAGE_ERROR; }
+    }
+    state.cleanup_state = success ? "COMPLETE" : "FAILED";
+    if (success) state.action_state = "NONE";
+    state.lease_state = "INVALID";
+    state.phase = "STABLE";
+    state.uncertainty = "NONE";
+    state.epoch = nonce();
+    state.cause = success ? "ORIGINAL_SOURCE_RESTORED_RESERVE_INVALID" :
+                            "ORIGINAL_SOURCE_CLEANUP_FAILED_RETRY_REQUIRED";
+    if (!sha(state.epoch) || !save_state(state))
+    { error = "Source cleanup terminal acknowledgement could not be persisted"; return STORAGE_ERROR; }
+    poisoned = false;
+    return OK;
+}
+
+
+int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error)
+{
+    // Metadata retirement only. No driver is dispatched, no canonical resource
+    // is repaired here, and an old generation can never regain reserve proof.
+    if (!locked_vm.hasHistory() || locked_vm.driver_request_pending() ||
+        locked_vm.cleanup_pending() || locked_vm.capacity_admission_pending() ||
+        locked_vm.is_previous_history_open()) return UNPROTECTED;
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    int rc = current(state, error, true);
+    if (rc != OK) return rc;
+    if (state.vm_id != locked_vm.get_oid() || state.action_state == "NONE" ||
+        state.lease_state == "NONE") return UNPROTECTED;
+    const auto refuse = [&](const std::string& reason)
+    { error = "Native canceled-action retirement refused: " + reason; return STALE; };
+    if (state.lease_state != "INVALID" || state.cleanup_state != "NONE" ||
+        state.target_sequence < 0 || state.target_sequence == INT_MAX)
+        return refuse("the exact action has not reached verified pre-driver cancellation");
+    std::string body, failed_body, current_body;
+    if (!row(database, "vm_pool", state.vm_id, -1, body) || body.empty() ||
+        !row(database, "history", state.vm_id, state.target_sequence, failed_body) || failed_body.empty())
+        return refuse("canonical VM or canceled target history is unavailable");
+    ObjectXML vm(body), failed(failed_body);
+    std::vector<int> sequences;
+    vm.xpaths(sequences, "/VM/HISTORY_RECORDS/HISTORY/SEQ");
+    int sequence = -1;
+    for (int item : sequences) sequence = std::max(sequence, item);
+    const bool deploy = state.operation == "deploy";
+    if (sequence != (deploy ? state.target_sequence : state.target_sequence + 1) ||
+        sequence != locked_vm.history_sequence() ||
+        !row(database, "history", state.vm_id, sequence, current_body) || current_body.empty())
+        return refuse("source publication sequence changed");
+    ObjectXML history(current_body);
+    int pid = -2, aid = -1, target = -1, ds = -1, current_hid = -1, current_ds = -1;
+    int origin = -1, origin_lcm = -1, vstate = -1, lcm = -1, pending = -1;
+    long long closed = 0;
+    std::string generation, ticket, current_ticket, cleanup_nonce;
+    failed.xpath(pid, "/HISTORY/PLAN_ID", -2); failed.xpath(aid, "/HISTORY/ACTION_ID", -1);
+    failed.xpath(generation, "/HISTORY/PLAN_ACTION_GENERATION", "");
+    if (generation.empty()) failed.xpath(generation, "/HISTORY/CHECKED_PLAN_GENERATION", "");
+    failed.xpath(target, "/HISTORY/HID", -1); failed.xpath(ds, "/HISTORY/DS_ID", -1);
+    failed.xpath(origin, "/HISTORY/ENFORCED_ADMISSION_STATE", -1);
+    failed.xpath(origin_lcm, "/HISTORY/ENFORCED_ADMISSION_LCM_STATE", -1);
+    failed.xpath(closed, "/HISTORY/ETIME", 0LL);
+    failed.xpath(ticket, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
+    failed.xpath(pending, "/HISTORY/DRIVER_REQUEST_PENDING", 0);
+    history.xpath(current_hid, "/HISTORY/HID", -1); history.xpath(current_ds, "/HISTORY/DS_ID", -1);
+    history.xpath(current_ticket, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
+    history.xpath(cleanup_nonce, "/HISTORY/ONE_DRS_CLEANUP_NONCE", "");
+    vm.xpath(vstate, "/VM/STATE", -1); vm.xpath(lcm, "/VM/LCM_STATE", -1);
+    const bool unplaced = (origin == VirtualMachine::HOLD || origin == VirtualMachine::PENDING) &&
+                          origin_lcm == VirtualMachine::LCM_INIT;
+    const bool running = origin == VirtualMachine::ACTIVE &&
+                         (origin_lcm == VirtualMachine::RUNNING || origin_lcm == VirtualMachine::UNKNOWN);
+    const bool offline = (origin == VirtualMachine::POWEROFF || origin == VirtualMachine::SUSPENDED) &&
+                         origin_lcm == VirtualMachine::LCM_INIT;
+    if (pid != state.plan_id || aid != state.action_id || generation != state.generation ||
+        target != state.target_host_id || ds != state.datastore_id || current_ds != ds ||
+        closed <= 0 || !ticket.empty() || pending != 0 || !current_ticket.empty() || !cleanup_nonce.empty() ||
+        vstate != origin || lcm != origin_lcm ||
+        (deploy ? (!unplaced || state.source_host_id != -1) :
+         ((!running && !offline) || state.source_host_id < 0 ||
+          state.source_host_id == state.target_host_id || current_hid != state.source_host_id)))
+        return refuse("original action/source identity or proof of no driver dispatch changed");
+    HostShareCapacity capacity;
+    locked_vm.get_capacity(capacity);
+    if (locked_vm.is_pinned() || !capacity.pci.empty() || !capacity.nodes.empty() ||
+        capacity.cpu != state.cpu || capacity.mem != state.memory)
+        return refuse("native source demand is not the original simple admission");
+    for (int host_id : {state.source_host_id, state.target_host_id})
+    {
+        if (host_id < 0) continue;
+        if (!row(database, "host_pool", host_id, -1, body) || body.empty())
+            return refuse("source or target accounting is unavailable");
+        ObjectXML host(body);
+        std::vector<int> ids;
+        host.xpaths(ids, "/HOST/VMS/ID");
+        std::set<int> unique(ids.begin(), ids.end());
+        if (unique.size() != ids.size() ||
+            (unique.count(state.vm_id) != 0) != (host_id == state.source_host_id))
+            return refuse("source accounting or released target membership is unresolved");
+        if (host_id == state.source_host_id)
+        {
+            long long cpu = -1, memory = -1;
+            host.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
+            host.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
+            if (cpu < state.cpu || memory < state.memory)
+                return refuse("source accounting does not contain the original demand");
+        }
+    }
+    Context cleanup;
+    cleanup.plan_id = state.plan_id; cleanup.action_id = state.action_id;
+    cleanup.generation = state.generation; cleanup.vm_id = state.vm_id;
+    cleanup.source_host_id = state.source_host_id; cleanup.target_host_id = state.target_host_id;
+    cleanup.datastore_id = state.datastore_id; cleanup.operation = state.operation;
+    cleanup.transition = Transition::CLEANUP;
+    return finish_action(cleanup, false, error);
+}
+
 int finish_plan(int plan_id, const std::string& generation, bool success, std::string& error)
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
@@ -927,7 +1380,7 @@ int finish_plan(int plan_id, const std::string& generation, bool success, std::s
     return OK;
 }
 
-void invalidate(const std::string& reason)
+void invalidate(const std::string& reason, bool unrelated)
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
     State state;
@@ -935,6 +1388,11 @@ void invalidate(const std::string& reason)
     if (current(state, error) != OK) { poisoned = true; return; }
     state.epoch = nonce();
     if (state.lease_state != "NONE") state.lease_state = "INVALID";
+    if (unrelated)
+    {
+        state.cleanup_forbidden = true;
+        if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
+    }
     state.cause = reason.substr(0, 256);
     if (!sha(state.epoch) || !save_state(state)) poisoned = true;
 }
@@ -981,6 +1439,41 @@ int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
         return PROOF_REQUIRED;
     }
     return OK;
+}
+
+bool read_only_ready()
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    auto raft = Nebula::instance().get_raftm();
+    if (!enabled.load() || !database || poisoned || !sha(instance) || !raft ||
+        (!raft->is_leader() && !raft->is_solo())) return false;
+    const auto term = static_cast<unsigned long long>(raft->get_term());
+    State state;
+    bool present = false;
+    return load_state(state, present) && present && state.process == instance &&
+        state.term == term && state.phase == "STABLE" && state.uncertainty == "NONE" &&
+        term == static_cast<unsigned long long>(raft->get_term()) &&
+        (raft->is_leader() || raft->is_solo());
+}
+
+bool read_only_snapshot_token(std::string& token)
+{
+    token.clear();
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    auto raft = Nebula::instance().get_raftm();
+    if (!enabled.load() || !database || poisoned || !sha(instance) || !raft ||
+        (!raft->is_leader() && !raft->is_solo())) return false;
+    const auto term = static_cast<unsigned long long>(raft->get_term());
+    State state;
+    bool present = false;
+    if (!load_state(state, present) || !present || state.process != instance ||
+        state.term != term || state.phase != "STABLE" || state.uncertainty != "NONE" ||
+        term != static_cast<unsigned long long>(raft->get_term()) ||
+        (!raft->is_leader() && !raft->is_solo())) return false;
+    // Every material mutation, including an owned transition, advances epoch.
+    // State also binds action/lease changes that need not change pool material.
+    token = one_util::sha256_digest(state.to_xml());
+    return sha(token);
 }
 
 std::string status_xml()

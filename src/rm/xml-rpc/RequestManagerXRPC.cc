@@ -37,6 +37,7 @@
 #include "VirtualNetworkXRPC.h"
 #include "VirtualRouterXRPC.h"
 #include "VMGroupXRPC.h"
+#include "OneDRSOperatorXRPC.h"
 #include "VNTemplateXRPC.h"
 #include "ZoneXRPC.h"
 
@@ -352,6 +353,11 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.hostpool.info", hostpool_info);
     RequestManagerRegistry.addMethod("one.hostpool.monitoring", host_pool_monitoring);
 
+    RequestManagerRegistry.addMethod("one.host.fencedrecovery.register", xmlrpc_c::methodPtr(new HostFencedRecoveryRegisterXRPC()));
+    RequestManagerRegistry.addMethod("one.host.fencedrecovery.refresh", xmlrpc_c::methodPtr(new HostFencedRecoveryRefreshXRPC()));
+    RequestManagerRegistry.addMethod("one.host.fencedrecovery.revoke", xmlrpc_c::methodPtr(new HostFencedRecoveryRevokeXRPC()));
+    RequestManagerRegistry.addMethod("one.host.fencedrecovery.info", xmlrpc_c::methodPtr(new HostFencedRecoveryInfoXRPC()));
+
     // Cluster related methods
     xmlrpc_c::methodPtr cluster_allocate(new ClusterAllocateXRPC());
     xmlrpc_c::methodPtr cluster_delete(new ClusterDeleteXRPC());
@@ -369,6 +375,7 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr cluster_plandelete(new ClusterPlanDeleteXRPC());
     xmlrpc_c::methodPtr cluster_planexecutechecked(new ClusterPlanExecuteCheckedXRPC());
     xmlrpc_c::methodPtr cluster_updatedrschecked(new ClusterUpdateDrsCheckedXRPC());
+    xmlrpc_c::methodPtr cluster_updatedrsqualified(new ClusterUpdateDrsQualifiedXRPC());
     xmlrpc_c::methodPtr cluster_optimizechecked(new ClusterOptimizeCheckedXRPC());
     xmlrpc_c::methodPtr cluster_planrejectchecked(new ClusterPlanRejectCheckedXRPC());
     xmlrpc_c::methodPtr clusterpool_info(new ClusterPoolInfoXRPC());
@@ -391,8 +398,10 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.cluster.plandelete", cluster_plandelete);
     RequestManagerRegistry.addMethod("one.cluster.planexecutechecked", cluster_planexecutechecked);
     RequestManagerRegistry.addMethod("one.cluster.updatedrschecked", cluster_updatedrschecked);
+    RequestManagerRegistry.addMethod("one.cluster.updatedrsqualified", cluster_updatedrsqualified);
     RequestManagerRegistry.addMethod("one.cluster.optimizechecked", cluster_optimizechecked);
     RequestManagerRegistry.addMethod("one.cluster.planrejectchecked", cluster_planrejectchecked);
+    RequestManagerRegistry.addMethod("one.cluster.onedrscompliance", xmlrpc_c::methodPtr(new ClusterOneDRSComplianceXRPC()));
 
     RequestManagerRegistry.addMethod("one.clusterpool.info", clusterpool_info);
 
@@ -909,6 +918,11 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.secgroup.commit",  secg_commit);
 
     RequestManagerRegistry.addMethod("one.secgrouppool.info", secgpool_info);
+
+    register_onedrs_operator_methods([this](const std::string& name, const xmlrpc_c::methodPtr& method)
+    {
+        RequestManagerRegistry.addMethod(name, method);
+    });
 
     // VM Group objects related methods
     xmlrpc_c::methodPtr vmg_allocate(new VMGroupAllocateXRPC());

@@ -19,6 +19,7 @@
 #include "OneDRSEligibility.h"
 #include "OneDRSAdmission.h"
 #include "OneDRSMaterial.h"
+#include "OneDRSFencedRecovery.h"
 #include "PlanManager.h"
 #include "PlanPool.h"
 #include "SchedulerManagerMatch.h"
@@ -303,6 +304,19 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
     for (int vid : sr.reserve_background) oss << "<ID>" << vid << "</ID>";
     oss << "</BACKGROUND_VMS></ONE_DRS_CONTEXT>";
 
+    std::vector<const VirtualMachine*> fence_vms;
+    for (int vid : sr.match.vms)
+    {
+        auto vm = sr.vmpool.get(vid);
+        if (!vm) return -1;
+        fence_vms.push_back(vm);
+    }
+    std::string fence_xml, fence_error;
+    if (one_drs_fenced_recovery::snapshot(fence_vms, fence_xml, fence_error) != one_drs_fenced_recovery::KNOWN)
+    { NebulaLog::error("SCM", fence_error); return -1; }
+    // This is inside the exact native message before bind_input hashes it.
+    oss << fence_xml;
+
     oss << "</SCHEDULER_DRIVER_ACTION>";
 
     return 0;
@@ -366,20 +380,33 @@ int SchedulerManagerDriver::setup_place_pools(SchedRequest &sr) const
         return -1;
     }
 
-    std::vector<int> recovery;
+    std::vector<int> recovery, ordinary;
     for (int vid : sr.vmpool.ids)
     {
         auto vm = sr.vmpool.get(vid);
-        if (!vm || vm->get_state() != VirtualMachine::ACTIVE ||
-            vm->get_lcm_state() != VirtualMachine::UNKNOWN || !vm->is_resched() || !vm->hasHistory()) continue;
-        auto source = sr.hpool.get(vm->get_hid());
-        if (source && (source->get_state() == Host::ERROR || source->get_state() == Host::OFFLINE)) recovery.push_back(vid);
+        if (!vm) return -1;
+        if (vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+        {
+            int source_hid = -1;
+            std::string fence_error;
+            if (!vm->is_resched() || one_drs_fenced_recovery::known_source(*vm, source_hid, fence_error) != one_drs_fenced_recovery::KNOWN)
+            {
+                log_vm(vid, "Fenced recovery is not admitted: " + fence_error);
+                continue; // Never put an unverified UNKNOWN VM in ordinary PLACE.
+            }
+            auto source = sr.hpool.get(source_hid);
+            if (!source || source->get_state() != Host::ERROR) return -1;
+            recovery.push_back(vid);
+        }
+        else ordinary.push_back(vid);
     }
     if (!recovery.empty())
     {
         sr.vmpool.ids = std::move(recovery);
         sr.reserve_recovery_only = true;
     }
+    else sr.vmpool.ids = std::move(ordinary);
+    if (sr.vmpool.ids.empty()) return -1;
     sr.merge_cluster_to_host();
 
     // -------------------------------------------------------------------------

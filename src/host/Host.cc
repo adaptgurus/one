@@ -15,6 +15,7 @@
 /* ------------------------------------------------------------------------ */
 
 #include "OneDRSAdmission.h"
+#include "OneDRSFenceProof.h"
 #include "Host.h"
 #include "HostPool.h"
 #include "Nebula.h"
@@ -71,6 +72,13 @@ Host::Host(
 
 int Host::insert_replace(SqlDB *db, bool replace, string& error_str)
 {
+    if (fence_incarnation.empty())
+        fence_incarnation = one_drs_fence_proof::random_identity();
+    if (state == ERROR && fence_error_epoch.empty())
+        fence_error_epoch = one_drs_fence_proof::random_identity();
+    if (state != ERROR) fence_error_epoch.clear();
+    // Entropy failure must not suppress native health publication. An empty
+    // identity remains unpinnable and cannot grant fenced recovery authority.
     ostringstream   oss;
 
     int    rc;
@@ -411,6 +419,8 @@ string& Host::to_xml(string& xml) const
         "<HOST>"
         "<ID>"            << oid              << "</ID>"              <<
         "<NAME>"          << name             << "</NAME>"            <<
+        "<FENCE_INCARNATION>" << fence_incarnation << "</FENCE_INCARNATION>" <<
+        "<FENCE_ERROR_EPOCH>" << fence_error_epoch << "</FENCE_ERROR_EPOCH>" <<
         "<STATE>"         << state            << "</STATE>"           <<
         "<PREV_STATE>"    << prev_state       << "</PREV_STATE>"      <<
         "<IM_MAD>"        << one_util::escape_xml(im_mad_name)  << "</IM_MAD>" <<
@@ -462,6 +472,12 @@ int Host::from_xml(const string& xml)
 
     state = static_cast<HostState>( int_state );
     prev_state = static_cast<HostState>( int_prev_state );
+    xpath(fence_incarnation, "/HOST/FENCE_INCARNATION", "");
+    xpath(fence_error_epoch, "/HOST/FENCE_ERROR_EPOCH", "");
+    if (count_nodes("/HOST/FENCE_INCARNATION") > 1 || count_nodes("/HOST/FENCE_ERROR_EPOCH") > 1 ||
+        (!fence_incarnation.empty() && !one_drs_fence_proof::hex64(fence_incarnation)) ||
+        (!fence_error_epoch.empty() && (!one_drs_fence_proof::hex64(fence_error_epoch) || state != ERROR)))
+        return -1;
 
     // Set the owner and group to oneadmin
     set_user(0, "");

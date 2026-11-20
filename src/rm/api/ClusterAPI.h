@@ -77,7 +77,12 @@ protected:
     Request::ErrorCode UpdateDrsChecked(int oid,
                                         const std::string& policy,
                                         const std::string& expected_template_sha256,
-                                        RequestAttributes& att);
+                                        RequestAttributes& att,
+                                        const std::string& expected_qualification_sha256 = "");
+    Request::ErrorCode UpdateDrsQualified(int oid, const std::string& policy,
+                                          const std::string& expected_template_sha256,
+                                          const std::string& expected_qualification_sha256,
+                                          RequestAttributes& att);
 
     Request::ErrorCode OptimizeChecked(int oid,
                                        const std::string& expected_template_sha256,
@@ -89,6 +94,8 @@ protected:
                                          const std::string& expected_template_sha256,
                                          const std::string& request_nonce,
                                          RequestAttributes& att);
+
+    Request::ErrorCode OneDRSCompliance(int oid, std::string& xml, RequestAttributes& att);
 
     Request::ErrorCode PlanDelete(int oid,
                                   RequestAttributes& att);

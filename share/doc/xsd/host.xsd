@@ -6,6 +6,8 @@
       <xs:sequence>
         <xs:element name="ID" type="xs:integer"/>
         <xs:element name="NAME" type="xs:string"/>
+        <xs:element name="FENCE_INCARNATION" type="xs:string" minOccurs="0"/>
+        <xs:element name="FENCE_ERROR_EPOCH" type="xs:string" minOccurs="0"/>
         <!-- STATE values
           INIT                 = 0  Initial state for enabled hosts
           MONITORING_MONITORED = 1  Monitoring the host (from monitored)

@@ -1,0 +1,42 @@
+#ifndef ONE_DRS_FENCED_RECOVERY_H
+#define ONE_DRS_FENCED_RECOVERY_H
+#include <string>
+#include <vector>
+class VirtualMachine;
+
+// Authentication and native metadata only. This authority never powers a host,
+// moves a VM, supplies an alternate placement database, or retries an action.
+namespace one_drs_fenced_recovery
+{
+enum Result { KNOWN = 0, ABSENT = 1, INVALID = -1 };
+
+// A power fence does not prove durable firmware or TPM state. Current recovery
+// supports only explicit plain BIOS domains; check both source and target driver
+// defaults. target_hid=-1 validates source eligibility for scheduler input.
+bool security_supported(const VirtualMachine& vm, int target_hid, std::string& error);
+
+// Read-only native snapshots, safe while the caller holds VM -> VMGroup. No
+// mutable peer VM/host lock is acquired. KNOWN is a source placement fact only;
+// it does not authorize membership/policy edits or bypass pending transitions.
+Result known_source(const VirtualMachine& vm, int& source_hid, std::string& error);
+
+// Final LCM check of the immediate canonical predecessor after the API has
+// published an enforced UNKNOWN-origin target History. No synthesized VM/XML.
+Result known_admitted_source(const VirtualMachine& vm, int& source_hid, std::string& error);
+
+// Serialize exact verified authority before the scheduler's material input is
+// hashed. UNKNOWN candidates without a current context are always refused.
+Result snapshot(const std::vector<const VirtualMachine*>& vms,
+                std::string& xml, std::string& error);
+
+// Call only after native HOST ADMIN authorization. Only normal SystemDB writes
+// are used; they invalidate native material admission through LogDB.
+int register_context(int host_id, const std::string& envelope,
+                     std::string& receipt, std::string& error);
+int refresh_context(int host_id, const std::string& envelope,
+                    std::string& receipt, std::string& error);
+int revoke_context(int host_id, const std::string& envelope,
+                   std::string& receipt, std::string& error);
+int info(int host_id, std::string& receipt, std::string& error);
+}
+#endif

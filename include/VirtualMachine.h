@@ -983,6 +983,72 @@ public:
     bool capacity_enforced() const { return history && history->enforce_capacity; }
     void capacity_enforced(bool value) { if (history) history->enforce_capacity = value; }
 
+    // Fenced recovery's final native admission may inspect only the immediate
+    // predecessor of this server-published target history. User templates cannot
+    // manufacture the original enforced state or these history cursor fields.
+    bool fenced_admission_source(int& sequence, time_t& source_stime) const
+    {
+        if (!history || !previous_history || state != ACTIVE || lcm_state != UNKNOWN ||
+            !history->enforce_capacity || history->enforced_admission_state != ACTIVE ||
+            history->enforced_admission_lcm_state != UNKNOWN || history->stime != 0 || history->etime != 0 ||
+            history->enforced_admission_canceling || history->checked_capacity_pending || history->driver_request.pending ||
+            history->cleanup_pending || previous_history->cleanup_pending ||
+            previous_history->stime <= 0 || previous_history->etime != 0 || previous_history->seq < 0 ||
+            static_cast<long long>(history->seq) != static_cast<long long>(previous_history->seq) + 1 ||
+            previous_history->checked_capacity_pending || previous_history->enforced_admission_canceling ||
+            previous_history->driver_request.pending || history->hid == previous_history->hid ||
+            history->ds_id != previous_history->ds_id)
+            return false;
+        sequence = previous_history->seq;
+        source_stime = previous_history->stime;
+        return true;
+    }
+
+    void enforced_source_identity(int sequence, time_t history_stime, time_t vm_stime,
+                                  int hid, int cid, int ds_id, const std::string& source_deploy_id)
+    {
+        if (!history) return;
+        history->enforced_source_sequence = sequence;
+        history->enforced_source_history_stime = history_stime;
+        history->enforced_source_vm_stime = vm_stime;
+        history->enforced_source_hid = hid;
+        history->enforced_source_cid = cid;
+        history->enforced_source_ds_id = ds_id;
+        history->enforced_source_deploy_id = source_deploy_id;
+    }
+
+    // Exactly one canceled, never-dispatched UNKNOWN admission. The caller
+    // also compares current source identity to the old authenticated claim.
+    // This is lineage evidence only, never authority to resume or dispatch.
+    bool fenced_canceled_source(int claimed_sequence, time_t claimed_stime) const
+    {
+        if (!history || !previous_history || state != ACTIVE || lcm_state != UNKNOWN ||
+            claimed_sequence < 0 || claimed_stime <= 0 ||
+            static_cast<long long>(history->seq) != static_cast<long long>(claimed_sequence) + 2 ||
+            static_cast<long long>(previous_history->seq) != static_cast<long long>(claimed_sequence) + 1 ||
+            history->stime <= 0 || history->etime != 0 ||
+            history->checked_capacity_pending || history->enforced_admission_canceling ||
+            history->cleanup_pending || history->driver_request.pending || !history->driver_request.token.empty() ||
+            !previous_history->enforce_capacity || !previous_history->enforced_admission_canceling ||
+            previous_history->enforced_admission_state != ACTIVE ||
+            previous_history->enforced_admission_lcm_state != UNKNOWN ||
+            previous_history->stime != 0 || previous_history->prolog_stime != 0 ||
+            previous_history->etime <= 0 || previous_history->checked_capacity_pending ||
+            previous_history->cleanup_pending || previous_history->driver_request.pending ||
+            !previous_history->driver_request.token.empty() ||
+            previous_history->hid == history->hid || previous_history->cid != history->cid ||
+            previous_history->ds_id != history->ds_id)
+            return false;
+        return previous_history->enforced_source_sequence == claimed_sequence &&
+            previous_history->enforced_source_history_stime == claimed_stime &&
+            previous_history->enforced_source_vm_stime == get_stime() &&
+            previous_history->enforced_source_hid == history->hid &&
+            previous_history->enforced_source_cid == history->cid &&
+            previous_history->enforced_source_ds_id == history->ds_id &&
+            previous_history->enforced_source_deploy_id == get_deploy_id() &&
+            !previous_history->enforced_source_deploy_id.empty();
+    }
+
     int history_sequence() const { return history ? history->seq : -1; }
     int enforced_admission_state() const { return history ? history->enforced_admission_state : -1; }
     int enforced_admission_lcm_state() const { return history ? history->enforced_admission_lcm_state : -1; }
@@ -1019,9 +1085,34 @@ public:
         const bool stable = (get_state() == ACTIVE && get_lcm_state() == RUNNING) ||
                              ((get_state() == POWEROFF || get_state() == SUSPENDED) &&
                               get_lcm_state() == LCM_INIT);
+        if (history->cleanup_pending && stable) return true;
         return history->enforce_capacity &&
             ((history->stime == 0 && history->etime == 0) ||
              (stable && is_previous_history_open()));
+    }
+
+    bool cleanup_pending() const { return history && history->cleanup_pending; }
+    bool has_cleanup_identity() const { return history && !history->cleanup_nonce.empty(); }
+    std::string cleanup_nonce() const { return history ? history->cleanup_nonce : ""; }
+    std::string cleanup_owner() const { return history ? history->cleanup_owner : ""; }
+    void cleanup_identity(const std::string& nonce, const std::string& owner, bool pending)
+    {
+        if (history)
+        {
+            history->cleanup_nonce = nonce;
+            history->cleanup_owner = owner;
+            history->cleanup_pending = pending;
+        }
+    }
+    void cleanup_pending(bool pending) { if (history) history->cleanup_pending = pending; }
+
+    // Canonical objects already selected with the VM; no database or peer lock.
+    std::string& native_history_xml(std::string& xml, bool previous = false) const
+    {
+        auto record = previous ? previous_history.get() : history.get();
+        if (record) return record->to_xml(xml);
+        xml.clear();
+        return xml;
     }
 
     bool driver_request_pending() const

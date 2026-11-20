@@ -16,6 +16,7 @@
 
 #include "OneDRSAdmission.h"
 #include "VMGroup.h"
+#include "OneDRSFencedRecovery.h"
 #include "VMGroupRole.h"
 #include "VMGroupRule.h"
 #include "OneDB.h"
@@ -776,11 +777,11 @@ namespace
 // may close its source history before a failure can restore that source.
 // Therefore history openness alone is insufficient: all nonstable ACTIVE
 // states remain unresolved. Genuine unplaced peers do not block initial boot.
-int settled_group_host(const VirtualMachine& vm, int& hid)
+int settled_group_host(const VirtualMachine& vm, int& hid, bool allow_fenced_source = false)
 {
     hid = -1;
-    if (vm.capacity_admission_pending() || vm.is_previous_history_open() ||
-        vm.get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
+    if (vm.capacity_admission_pending() || vm.driver_request_pending() || vm.cleanup_pending() ||
+        vm.is_previous_history_open() || vm.get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
     {
         return VMGroup::PLACEMENT_BUSY;
     }
@@ -788,6 +789,17 @@ int settled_group_host(const VirtualMachine& vm, int& hid)
     switch (vm.get_state())
     {
         case VirtualMachine::ACTIVE:
+            if (allow_fenced_source && vm.get_lcm_state() == VirtualMachine::UNKNOWN)
+            {
+                std::string error;
+                // UNKNOWN is not fencing evidence. Only a native registered
+                // exact source fact may be used for peer occupancy, never for
+                // membership or policy mutations.
+                if (one_drs_fenced_recovery::known_source(vm, hid, error) ==
+                        one_drs_fenced_recovery::KNOWN && hid == vm.get_hid())
+                    return 0;
+                return VMGroup::PLACEMENT_BUSY;
+            }
             if (vm.get_lcm_state() != VirtualMachine::RUNNING)
                 return VMGroup::PLACEMENT_BUSY;
             break;
@@ -825,7 +837,7 @@ int VMGroup::placement_host(const VirtualMachine& vm, int& hid, string& error)
 }
 
 int VMGroup::peer_placements(int excluding_vmid, map<int, int>& placements,
-                              string& error)
+                              string& error, bool allow_fenced_source)
 {
     auto vmpool = Nebula::instance().get_vmpool();
     set<int> seen;
@@ -861,7 +873,7 @@ int VMGroup::peer_placements(int excluding_vmid, map<int, int>& placements,
                 return PLACEMENT_INVALID;
             }
             int hid = -1;
-            const int rc = settled_group_host(*vm, hid);
+            const int rc = settled_group_host(*vm, hid, allow_fenced_source);
             if (rc != 0)
             {
                 error = "Native VMGroup member " + to_string(vmid) +
@@ -982,7 +994,7 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
     }
 
     map<int, int> placements;
-    const int rc = peer_placements(vmid, placements, error);
+    const int rc = peer_placements(vmid, placements, error, true);
     if (rc != 0) return rc;
 
     // Prefix substitutions follow validated native action order, only after
@@ -1037,6 +1049,122 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
             }
         }
     }
+    error.clear();
+    return 0;
+}
+
+int VMGroup::observe_placement(map<int, int>& placements,
+                                vector<PlacementViolation>& violations,
+                                string& error,
+                                const map<int, const VirtualMachine*>& snapshot,
+                                const map<int, string>* host_domains)
+{
+    violations.clear();
+    placements.clear();
+    if (check_consistency(error) != 0) return PLACEMENT_INVALID;
+    std::set<int> seen;
+    for (auto role : _roles)
+    {
+        if (role->id() < 0 || role->id() >= VMGroupRoles::MAX_ROLES)
+            return PLACEMENT_INVALID;
+        for (int vid : role->get_vms())
+        {
+            if (vid < 0 || !seen.insert(vid).second) return PLACEMENT_INVALID;
+            const auto entry = snapshot.find(vid);
+            if (entry == snapshot.end() || !entry->second) return PLACEMENT_UNAVAILABLE;
+            const auto& vm = *entry->second;
+            const auto membership = vm.get_template_attribute("VMGROUP");
+            int gid = -1;
+            if (!membership || membership->vector_value("VMGROUP_ID", gid) != 0 ||
+                gid != get_oid() || membership->vector_value("ROLE") != role->name())
+                return PLACEMENT_INVALID;
+            int hid = -1;
+            const int rc = settled_group_host(vm, hid);
+            if (rc != 0) return rc;
+            placements.emplace(vid, hid);
+        }
+    }
+    // The native observer passes one complete, material-token-bound reverse
+    // inventory, avoiding a full global SQL rescan for every reported group.
+    for (const auto& entry : snapshot)
+    {
+        const auto membership = entry.second->get_template_attribute("VMGROUP");
+        if (!membership) continue;
+        int gid = -1;
+        if (membership->vector_value("VMGROUP_ID", gid) != 0 || gid < 0)
+            return PLACEMENT_INVALID;
+        if (gid != get_oid()) continue;
+        const auto role = _roles.get(membership->vector_value("ROLE"));
+        if (!role || !seen.count(entry.first) || !role->get_vms().count(entry.first))
+            return PLACEMENT_INVALID;
+    }
+    VMGroupRule::rule_set affined, anti, reduced;
+    if (get_rules(VMGroupPolicy::AFFINED, affined, error) != 0 ||
+        get_rules(VMGroupPolicy::ANTI_AFFINED, anti, error) != 0)
+        return PLACEMENT_INVALID;
+    VMGroupRule::reduce(affined, reduced);
+
+    // One concrete peer per violated relation bounds the response while still
+    // identifying every violating member. All membership remains in the digest.
+    map<pair<int, string>, int> findings;
+    const auto compare = [&](int a, int b, VMGroupPolicy policy, const string& code)
+    {
+        if (a == b || policy == VMGroupPolicy::NONE) return;
+        const int ha = placements.at(a), hb = placements.at(b);
+        if (ha < 0 || hb < 0) return;
+        if ((policy == VMGroupPolicy::AFFINED && ha != hb) ||
+            (policy == VMGroupPolicy::ANTI_AFFINED && ha == hb))
+        {
+            findings.emplace(make_pair(a, code), b);
+            findings.emplace(make_pair(b, code), a);
+        }
+        if (policy == VMGroupPolicy::ANTI_AFFINED && host_domains &&
+            host_domains->count(ha) && host_domains->count(hb) &&
+            host_domains->at(ha) == host_domains->at(hb))
+        {
+            findings.emplace(make_pair(a, "FAILURE_DOMAIN_ANTI_AFFINITY"), b);
+            findings.emplace(make_pair(b, "FAILURE_DOMAIN_ANTI_AFFINITY"), a);
+        }
+    };
+    for (auto role : _roles)
+    {
+        const auto policy = role->policy();
+        for (int vid : role->get_vms())
+        {
+            const int hid = placements.at(vid);
+            if (hid >= 0 && !role->check_host_affinity(hid))
+                findings.emplace(make_pair(vid, "HOST_AFFINITY"), -1);
+            for (int peer : role->get_vms())
+                if (vid < peer) compare(vid, peer, policy,
+                    policy == VMGroupPolicy::AFFINED ? "ROLE_AFFINITY" : "ROLE_ANTI_AFFINITY");
+        }
+    }
+    for (const auto* rules : {&reduced, &anti})
+    {
+        for (const auto& rule : *rules)
+        {
+            const auto& ids = rule.get_roles();
+            for (int a = 0; a < VMGroupRoles::MAX_ROLES; ++a)
+            {
+                if (!ids.test(a)) continue;
+                auto left = _roles.get(a);
+                if (!left) return PLACEMENT_INVALID;
+                for (int b = a + 1; b < VMGroupRoles::MAX_ROLES; ++b)
+                {
+                    if (!ids.test(b)) continue;
+                    auto right = _roles.get(b);
+                    if (!right) return PLACEMENT_INVALID;
+                    for (int va : left->get_vms())
+                        for (int vb : right->get_vms())
+                            compare(va, vb, rule.get_policy(),
+                                rule.get_policy() == VMGroupPolicy::AFFINED ?
+                                "GROUP_AFFINITY" : "GROUP_ANTI_AFFINITY");
+                }
+            }
+        }
+    }
+    for (const auto& item : findings)
+        violations.push_back({item.first.first, item.second, item.first.second});
     error.clear();
     return 0;
 }

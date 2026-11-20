@@ -51,6 +51,14 @@ protected:
                               int status,
                               RequestAttributes& att);
 
+    Request::ErrorCode fenced_recovery_register(int oid, const std::string& proof,
+                                                 std::string& receipt, RequestAttributes& att);
+    Request::ErrorCode fenced_recovery_refresh(int oid, const std::string& proof,
+                                                std::string& receipt, RequestAttributes& att);
+    Request::ErrorCode fenced_recovery_revoke(int oid, const std::string& proof,
+                                               std::string& receipt, RequestAttributes& att);
+    Request::ErrorCode fenced_recovery_info(int oid, std::string& receipt, RequestAttributes& att);
+
     /* Helpers */
     std::set<int> get_cluster_ids(PoolObjectSQL * object) const override
     {

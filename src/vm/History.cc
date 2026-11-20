@@ -320,12 +320,23 @@ string& History::to_xml(string& xml, bool database) const
         "<ENFORCED_ADMISSION_STATE>" << enforced_admission_state << "</ENFORCED_ADMISSION_STATE>" <<
         "<ENFORCED_ADMISSION_LCM_STATE>" << enforced_admission_lcm_state << "</ENFORCED_ADMISSION_LCM_STATE>" <<
         "<ENFORCED_ADMISSION_CANCELING>" << enforced_admission_canceling << "</ENFORCED_ADMISSION_CANCELING>" <<
+        "<ENFORCED_SOURCE_SEQUENCE>" << enforced_source_sequence << "</ENFORCED_SOURCE_SEQUENCE>" <<
+        "<ENFORCED_SOURCE_HISTORY_STIME>" << enforced_source_history_stime << "</ENFORCED_SOURCE_HISTORY_STIME>" <<
+        "<ENFORCED_SOURCE_VM_STIME>" << enforced_source_vm_stime << "</ENFORCED_SOURCE_VM_STIME>" <<
+        "<ENFORCED_SOURCE_HID>" << enforced_source_hid << "</ENFORCED_SOURCE_HID>" <<
+        "<ENFORCED_SOURCE_CID>" << enforced_source_cid << "</ENFORCED_SOURCE_CID>" <<
+        "<ENFORCED_SOURCE_DS_ID>" << enforced_source_ds_id << "</ENFORCED_SOURCE_DS_ID>" <<
+        "<ENFORCED_SOURCE_DEPLOY_ID>" << one_util::escape_xml(enforced_source_deploy_id) << "</ENFORCED_SOURCE_DEPLOY_ID>" <<
         "<DRIVER_REQUEST_TOKEN>" << driver_request.token << "</DRIVER_REQUEST_TOKEN>" <<
         "<DRIVER_REQUEST_OWNER>" << driver_request.owner << "</DRIVER_REQUEST_OWNER>" <<
         "<DRIVER_REQUEST_OPERATION>" << driver_request.operation << "</DRIVER_REQUEST_OPERATION>" <<
+        "<DRIVER_REQUEST_RESULT>" << driver_request.result << "</DRIVER_REQUEST_RESULT>" <<
         "<DRIVER_REQUEST_STATE>" << driver_request.state << "</DRIVER_REQUEST_STATE>" <<
         "<DRIVER_REQUEST_LCM_STATE>" << driver_request.lcm_state << "</DRIVER_REQUEST_LCM_STATE>" <<
         "<DRIVER_REQUEST_PENDING>" << driver_request.pending << "</DRIVER_REQUEST_PENDING>" <<
+        "<ONE_DRS_CLEANUP_NONCE>" << cleanup_nonce << "</ONE_DRS_CLEANUP_NONCE>" <<
+        "<ONE_DRS_CLEANUP_OWNER>" << cleanup_owner << "</ONE_DRS_CLEANUP_OWNER>" <<
+        "<ONE_DRS_CLEANUP_PENDING>" << cleanup_pending << "</ONE_DRS_CLEANUP_PENDING>" <<
         "<PSTIME>"     << prolog_stime  << "</PSTIME>"<<
         "<PETIME>"     << prolog_etime  << "</PETIME>"<<
         "<RSTIME>"     << running_stime << "</RSTIME>"<<
@@ -461,9 +472,48 @@ int History::rebuild_attributes()
     xpath(canceling, "/HISTORY/ENFORCED_ADMISSION_CANCELING", "");
     if (!canceling.empty() && canceling != "0" && canceling != "1") return -1;
     enforced_admission_canceling = canceling == "1";
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_SEQUENCE") > 1) return -1;
+    xpath(enforced_source_sequence, "/HISTORY/ENFORCED_SOURCE_SEQUENCE", -1);
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_HISTORY_STIME") > 1) return -1;
+    xpath(enforced_source_history_stime, "/HISTORY/ENFORCED_SOURCE_HISTORY_STIME", static_cast<time_t>(0));
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_VM_STIME") > 1) return -1;
+    xpath(enforced_source_vm_stime, "/HISTORY/ENFORCED_SOURCE_VM_STIME", static_cast<time_t>(0));
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_HID") > 1) return -1;
+    xpath(enforced_source_hid, "/HISTORY/ENFORCED_SOURCE_HID", -1);
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_CID") > 1) return -1;
+    xpath(enforced_source_cid, "/HISTORY/ENFORCED_SOURCE_CID", -1);
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_DS_ID") > 1) return -1;
+    xpath(enforced_source_ds_id, "/HISTORY/ENFORCED_SOURCE_DS_ID", -1);
+    if (count_nodes("/HISTORY/ENFORCED_SOURCE_DEPLOY_ID") > 1) return -1;
+    xpath(enforced_source_deploy_id, "/HISTORY/ENFORCED_SOURCE_DEPLOY_ID", "");
+    if (enforced_source_sequence < -1) return -1;
+    if (enforced_source_sequence >= 0)
+    {
+        if (!enforce_capacity || enforced_admission_state != 3 || enforced_admission_lcm_state != 16 ||
+            enforced_source_history_stime <= 0 || enforced_source_vm_stime <= 0 ||
+            enforced_source_hid < 0 || enforced_source_cid < 0 || enforced_source_ds_id < 0 ||
+            enforced_source_deploy_id.empty()) return -1;
+    }
+    else if (enforced_source_history_stime != 0 || enforced_source_vm_stime != 0 ||
+             enforced_source_hid != -1 || enforced_source_cid != -1 || enforced_source_ds_id != -1 ||
+             !enforced_source_deploy_id.empty()) return -1;
     xpath(driver_request.token, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
     xpath(driver_request.owner, "/HISTORY/DRIVER_REQUEST_OWNER", "");
     xpath(driver_request.operation, "/HISTORY/DRIVER_REQUEST_OPERATION", "");
+    xpath(driver_request.result, "/HISTORY/DRIVER_REQUEST_RESULT", "");
+    if (!driver_request.result.empty() && driver_request.result != "SUCCESS" &&
+        driver_request.result != "FAILURE") return -1;
+    xpath(cleanup_nonce, "/HISTORY/ONE_DRS_CLEANUP_NONCE", "");
+    xpath(cleanup_owner, "/HISTORY/ONE_DRS_CLEANUP_OWNER", "");
+    std::string cleanup_flag;
+    xpath(cleanup_flag, "/HISTORY/ONE_DRS_CLEANUP_PENDING", "");
+    cleanup_pending = cleanup_flag == "1" || cleanup_flag == "true";
+    const auto valid_identity = [](const std::string& value)
+    { return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == std::string::npos; };
+    if ((!cleanup_flag.empty() && cleanup_flag != "0" && cleanup_flag != "1" &&
+         cleanup_flag != "false" && cleanup_flag != "true") ||
+        ((!cleanup_nonce.empty() || !cleanup_owner.empty() || cleanup_pending) &&
+         (!valid_identity(cleanup_nonce) || !valid_identity(cleanup_owner)))) return -1;
     xpath(driver_request.state, "/HISTORY/DRIVER_REQUEST_STATE", -1);
     xpath(driver_request.lcm_state, "/HISTORY/DRIVER_REQUEST_LCM_STATE", -1);
     std::string driver_pending;

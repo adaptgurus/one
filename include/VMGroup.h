@@ -167,6 +167,21 @@ public:
     /** Refuse membership/policy edits while any other member is unresolved. */
     int check_membership_change(int excluding_vmid, std::string& error);
 
+    struct PlacementViolation
+    {
+        int vm_id, peer_vm_id;
+        std::string code;
+    };
+
+    // Observe current placement with the same native role/rule definitions used
+    // for admission. This neither proposes targets nor enforces migration budgets.
+    // Caller brackets all RO pool reads with the native material snapshot token.
+    int observe_placement(std::map<int, int>& placements,
+                          std::vector<PlacementViolation>& violations,
+                          std::string& error,
+                          const std::map<int, const VirtualMachine*>& snapshot,
+                          const std::map<int, std::string>* host_domains = nullptr);
+
     /** Bind native membership and constraints to the exact serialized input. */
     std::string placement_sha256() const;
 
@@ -267,7 +282,7 @@ private:
      *  The role set
      */
     int peer_placements(int excluding_vmid, std::map<int, int>& placements,
-                        std::string& error);
+                        std::string& error, bool allow_fenced_source = false);
 
     VMGroupRoles _roles;
 };

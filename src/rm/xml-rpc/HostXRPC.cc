@@ -160,3 +160,31 @@ void HostPoolMonitoringXRPC::request_execute(
 
     response(ec, xml, att);
 }
+
+void HostFencedRecoveryRegisterXRPC::request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att)
+{
+    std::string receipt;
+    auto ec = fenced_recovery_register(params.getInt(1), params.getString(2), receipt, att);
+    response(ec, receipt, att);
+}
+
+void HostFencedRecoveryRefreshXRPC::request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att)
+{
+    std::string receipt;
+    auto ec = fenced_recovery_refresh(params.getInt(1), params.getString(2), receipt, att);
+    response(ec, receipt, att);
+}
+
+void HostFencedRecoveryRevokeXRPC::request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att)
+{
+    std::string receipt;
+    auto ec = fenced_recovery_revoke(params.getInt(1), params.getString(2), receipt, att);
+    response(ec, receipt, att);
+}
+
+void HostFencedRecoveryInfoXRPC::request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att)
+{
+    std::string receipt;
+    auto ec = fenced_recovery_info(params.getInt(1), receipt, att);
+    response(ec, receipt, att);
+}

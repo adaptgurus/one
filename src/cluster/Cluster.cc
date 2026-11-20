@@ -16,6 +16,7 @@
 
 #include "OneDRSAdmission.h"
 #include "Cluster.h"
+#include "OneDRSAutomation.h"
 #include "GroupPool.h"
 #include "Nebula.h"
 #include "OneDB.h"
@@ -173,6 +174,18 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
     if (!validate_field("AUTOMATION", std::regex("^(manual|partial|full)$")))
     {
         return -1;
+    }
+    const auto mode = one_drs->vector_value("AUTOMATION");
+    if (mode != "manual")
+    {
+        std::string enabled = one_util::trim(one_drs->vector_value("ENABLED"));
+        one_util::toupper(enabled);
+        if (enabled != "YES")
+        {
+            error = "Qualified automation requires an explicitly enabled native reserve policy";
+            return -1;
+        }
+        if (!one_drs_automation::allowed(oid, mode, error)) return -1;
     }
 
     if (!validate_field("MIGRATION_THRESHOLD", std::regex(R"(^(-1||\d+)$)")))
@@ -445,13 +458,27 @@ string& Cluster::to_xml(string& xml) const
         vnets.to_xml(vnet_collection_xml)    <<
         obj_template->to_xml(template_xml)   <<
         "<TEMPLATE_SHA256>" << template_sha256() << "</TEMPLATE_SHA256>" <<
-        "<ONE_DRS_CHECKED_CAPABILITIES><VERSION>3</VERSION>"
-        "<MIGRATION>RUNNING_UNPINNED_NO_PCI_NO_VMGROUP_SAME_DATASTORE_CROSS_HOST</MIGRATION>"
+        "<ONE_DRS_CHECKED_CAPABILITIES><VERSION>4</VERSION>"
+        "<MIGRATION>RUNNING_UNPINNED_NO_PCI_NATIVE_VMGROUP_SAME_DATASTORE_CROSS_HOST</MIGRATION>"
         "<CAPACITY>ATOMIC</CAPACITY><RECOVERY>PENDING_CANCEL</RECOVERY>"
         "<ELIGIBILITY>SOURCE_BOUND_CURRENT_OWNER_REQUIREMENTS</ELIGIBILITY>"
         "<GENERATE>REQUEST_NONCE_POLICY_PLAN_CAS</GENERATE>"
         "<REJECT>READY_GENERATION_POLICY_PLAN_CAS</REJECT>"
-        "</ONE_DRS_CHECKED_CAPABILITIES>" <<
+        "<VMGROUP>NATIVE_SERIALIZED_SINGLE_TRANSITION</VMGROUP>"
+        "<RESERVE>NATIVE_EPOCH_OUTCOME_BOUND_SERIAL_ADMISSION</RESERVE>"
+        "<DRIVER_CORRELATION>NATIVE_PERSISTED_REQUEST_TOKEN</DRIVER_CORRELATION>"
+        "<FENCING>NATIVE_SIGNED_FENCED_RECOVERY</FENCING>"
+        "<AUTOMATION>BINARY_BOUND_QUALIFICATION</AUTOMATION>"
+        "</ONE_DRS_CHECKED_CAPABILITIES>"
+        "<ONE_DRS_FENCED_RECOVERY_CAPABILITIES><VERSION>1</VERSION>"
+        "<SECURITY_STATE>EXPLICIT_BIOS_NO_TPM_NO_RAW_ONLY</SECURITY_STATE>"
+        "<DURABLE_SECURITY_STATE_RECOVERY>UNSUPPORTED</DURABLE_SECURITY_STATE_RECOVERY>"
+        "</ONE_DRS_FENCED_RECOVERY_CAPABILITIES>"
+        "<ONE_DRS_COMPLIANCE_CAPABILITIES><VERSION>1</VERSION>"
+        "<SCOPE>NATIVE_VMGROUP_CURRENT_PLACEMENT</SCOPE>"
+        "<HEALING>NATIVE_CHECKED_GENERATE_REVIEW_APPLY</HEALING>"
+        "</ONE_DRS_COMPLIANCE_CAPABILITIES>" <<
+        one_drs_automation::status_xml(oid) <<
         plan_xml                             <<
         "</CLUSTER>";
 
@@ -485,7 +512,8 @@ std::string Cluster::template_sha256() const
     return one_util::sha256_digest(template_xml(xml));
 }
 
-int Cluster::replace_one_drs(const std::string& text, bool restricted, std::string& error)
+int Cluster::replace_one_drs(const std::string& text, bool restricted, std::string& error,
+                             const std::string& expected_qualification_sha256)
 {
     Template incoming;
     if (incoming.parse_str_or_xml(text, error) != 0) return -1;
@@ -499,10 +527,10 @@ int Cluster::replace_one_drs(const std::string& text, bool restricted, std::stri
     }
     std::string automation = one_util::trim(policy->vector_value("AUTOMATION"));
     one_util::tolower(automation);
-    if (automation != "manual")
+    if (automation != "manual" || !expected_qualification_sha256.empty())
     {
-        error = "Checked policy update requires manual automation";
-        return -1;
+        if (!one_drs_automation::authorize_change(oid, automation,
+                expected_qualification_sha256, error)) return -1;
     }
     Template replacement(*obj_template);
     replacement.erase("ONE_DRS");
@@ -594,8 +622,9 @@ void Cluster::load_plan()
         {
             plan_xml = plan->to_xml() + "<PLAN_SHA256>" + plan->sha256() + "</PLAN_SHA256>";
         }
+        std::string automation_error;
         if (plan->state() == PlanState::READY && !plan->actions().empty() &&
-            automation() == Cluster::DrsAutomation::MANUAL)
+            recommendations_qualified(automation_error))
         {
             eligibility_state = "ELIGIBLE";
             eligibility_reason.clear();
@@ -681,4 +710,29 @@ int Cluster::drop(SqlDB *db)
     }
 
     return PoolObjectSQL::drop(db);
+}
+
+bool Cluster::automation_qualified(std::string& error) const
+{
+    const auto mode = automation();
+    if (mode == MANUAL) { error.clear(); return true; }
+    const auto* policy = obj_template->get("ONE_DRS");
+    std::string enabled = policy ? one_util::trim(policy->vector_value("ENABLED")) : "";
+    one_util::toupper(enabled);
+    if (enabled != "YES")
+    {
+        error = "Qualified automation requires an explicitly enabled native reserve policy";
+        return false;
+    }
+    return one_drs_automation::allowed(oid, mode == PARTIAL ? "partial" : "full", error);
+}
+
+bool Cluster::recommendations_qualified(std::string& error) const
+{
+    if (automation() == FULL)
+    {
+        error = "Full automation owns native execution; manual plan mutation is unavailable";
+        return false;
+    }
+    return automation_qualified(error);
 }

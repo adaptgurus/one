@@ -9,6 +9,11 @@
 // material. Only the fixed, documented non-feasibility paths are removed.
 namespace one_drs_material
 {
+// Pure comparison support, not an admission grant. Call only inside an already
+// authenticated owner delta. Preserve every present value; allow only absent
+// optional History fields to serialize as their exact native constructor default.
+bool history_default_upgrade(ObjectXML& before, ObjectXML& after,
+                             std::vector<const char*>& remove);
 bool supported_table(const std::string& table);
 bool project(const std::string& table, const std::string& xml,
              std::string& canonical, std::string& error);

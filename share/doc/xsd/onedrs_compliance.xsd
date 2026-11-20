@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" elementFormDefault="qualified">
+  <xs:simpleType name="sha256"><xs:restriction base="xs:string"><xs:pattern value="[0-9a-f]{64}"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="status"><xs:restriction base="xs:string"><xs:enumeration value="COMPLIANT"/><xs:enumeration value="VIOLATING"/><xs:enumeration value="UNKNOWN"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="reason"><xs:restriction base="xs:string"><xs:maxLength value="128"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="nativeId"><xs:restriction base="xs:int"><xs:minInclusive value="0"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="optionalId"><xs:restriction base="xs:int"><xs:minInclusive value="-1"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="flag"><xs:restriction base="xs:int"><xs:minInclusive value="0"/><xs:maxInclusive value="1"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="placement"><xs:restriction base="xs:string"><xs:enumeration value="SETTLED"/><xs:enumeration value="UNPLACED"/><xs:enumeration value="UNKNOWN"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="policy"><xs:restriction base="xs:string"><xs:enumeration value="NONE"/><xs:enumeration value="AFFINED"/><xs:enumeration value="ANTI_AFFINED"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="domain"><xs:restriction base="xs:string"><xs:maxLength value="256"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="domainSource"><xs:restriction base="xs:string"><xs:enumeration value=""/><xs:enumeration value="EXPLICIT"/><xs:enumeration value="HOST_FALLBACK"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="violationCode"><xs:restriction base="xs:string"><xs:enumeration value="HOST_AFFINITY"/><xs:enumeration value="ROLE_AFFINITY"/><xs:enumeration value="ROLE_ANTI_AFFINITY"/><xs:enumeration value="GROUP_AFFINITY"/><xs:enumeration value="GROUP_ANTI_AFFINITY"/><xs:enumeration value="FAILURE_DOMAIN_ANTI_AFFINITY"/></xs:restriction></xs:simpleType>
+  <xs:simpleType name="relation"><xs:restriction base="xs:string"><xs:enumeration value="HOST_ALLOWED_BY_ROLE"/><xs:enumeration value="SAME_HOST"/><xs:enumeration value="DIFFERENT_HOST"/><xs:enumeration value="DIFFERENT_FAILURE_DOMAIN"/></xs:restriction></xs:simpleType>
+  <xs:complexType name="violation"><xs:sequence>
+    <xs:element name="CODE" type="violationCode"/>
+    <xs:element name="EXPECTED_RELATION" type="relation"/>
+    <xs:element name="PEER_VM_ID" type="nativeId" minOccurs="0"/>
+  </xs:sequence></xs:complexType>
+  <xs:complexType name="member"><xs:sequence>
+    <xs:element name="VM_ID" type="nativeId"/>
+    <xs:element name="STATE" type="status"/>
+    <xs:element name="UNKNOWN_REASON" type="reason"/>
+    <xs:element name="PLACEMENT_STATE" type="placement"/>
+    <xs:element name="ACTUAL_HOST_ID" type="optionalId"/>
+    <xs:element name="HISTORY_HOST_ID" type="optionalId"/>
+    <xs:element name="PREVIOUS_HOST_ID" type="optionalId"/>
+    <xs:element name="HISTORY_SEQUENCE" type="optionalId"/>
+    <xs:element name="VM_STATE" type="nativeId"/>
+    <xs:element name="LCM_STATE" type="nativeId"/>
+    <xs:element name="OWNER_UID" type="nativeId"/>
+    <xs:element name="OWNER_GID" type="nativeId"/>
+    <xs:element name="DRIVER_PENDING" type="flag"/>
+    <xs:element name="CAPACITY_PENDING" type="flag"/>
+    <xs:element name="CLEANUP_PENDING" type="flag"/>
+    <!-- Missing digests are permitted only for UNKNOWN, enforced by the consumer. -->
+    <xs:element name="MATERIAL_SHA256" type="sha256" minOccurs="0"/>
+    <xs:element name="HOST_SHA256" type="sha256" minOccurs="0"/>
+    <xs:element name="FAILURE_DOMAIN" type="domain"/>
+    <xs:element name="FAILURE_DOMAIN_SOURCE" type="domainSource"/>
+    <xs:element name="VIOLATIONS"><xs:complexType><xs:sequence><xs:element name="VIOLATION" type="violation" minOccurs="0" maxOccurs="6"/></xs:sequence></xs:complexType></xs:element>
+  </xs:sequence></xs:complexType>
+  <xs:complexType name="role"><xs:sequence>
+    <xs:element name="ID"><xs:simpleType><xs:restriction base="nativeId"><xs:maxInclusive value="31"/></xs:restriction></xs:simpleType></xs:element>
+    <xs:element name="NAME"><xs:simpleType><xs:restriction base="xs:string"><xs:minLength value="1"/><xs:maxLength value="128"/></xs:restriction></xs:simpleType></xs:element>
+    <xs:element name="POLICY" type="policy"/>
+    <xs:element name="MEMBERS"><xs:complexType><xs:sequence><xs:element name="MEMBER" type="member" minOccurs="1" maxOccurs="512"/></xs:sequence></xs:complexType></xs:element>
+  </xs:sequence></xs:complexType>
+  <xs:complexType name="group"><xs:sequence>
+    <xs:element name="ID" type="nativeId"/>
+    <xs:element name="DEFINITION_SHA256" type="sha256" minOccurs="0"/>
+    <xs:element name="STATE" type="status"/>
+    <xs:element name="UNKNOWN_REASON" type="reason"/>
+    <xs:element name="ROLES"><xs:complexType><xs:sequence><xs:element name="ROLE" type="role" minOccurs="0" maxOccurs="32"/></xs:sequence></xs:complexType></xs:element>
+  </xs:sequence></xs:complexType>
+  <xs:element name="ONE_DRS_COMPLIANCE"><xs:complexType><xs:sequence>
+    <xs:element name="SNAPSHOT_SHA256" type="sha256"/>
+    <xs:element name="VERSION"><xs:simpleType><xs:restriction base="xs:int"><xs:enumeration value="1"/></xs:restriction></xs:simpleType></xs:element>
+    <xs:element name="CLUSTER_ID" type="nativeId"/>
+    <xs:element name="TEMPLATE_SHA256" type="sha256"/>
+    <xs:element name="OBSERVED_AT" type="xs:positiveInteger"/>
+    <xs:element name="STATE" type="status"/>
+    <xs:element name="UNKNOWN_REASON" type="reason"/>
+    <xs:element name="SCOPE" type="xs:string" fixed="NATIVE_VMGROUP_CURRENT_PLACEMENT"/>
+    <xs:element name="HEALING" type="xs:string" fixed="NATIVE_CHECKED_GENERATE_REVIEW_APPLY"/>
+    <xs:element name="OBSERVED_VM_COUNT" type="xs:nonNegativeInteger"/>
+    <xs:element name="GROUP_COUNT" type="xs:nonNegativeInteger"/>
+    <xs:element name="EVALUATED_MEMBER_COUNT" type="xs:nonNegativeInteger"/>
+    <xs:element name="UNKNOWN_MEMBER_COUNT" type="xs:nonNegativeInteger"/>
+    <xs:element name="VIOLATION_COUNT" type="xs:nonNegativeInteger"/>
+    <xs:element name="GROUPS"><xs:complexType><xs:sequence><xs:element name="GROUP" type="group" minOccurs="0" maxOccurs="256"/></xs:sequence></xs:complexType></xs:element>
+  </xs:sequence></xs:complexType></xs:element>
+</xs:schema>

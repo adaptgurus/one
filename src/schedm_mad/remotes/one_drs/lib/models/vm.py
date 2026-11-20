@@ -1058,6 +1058,27 @@ class Vm:
             enforced_admission_canceling: Optional[bool] = field(
                 default=None, metadata={"name": "ENFORCED_ADMISSION_CANCELING", "type": "Element"},
             )
+            enforced_source_sequence: Optional[int] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_SEQUENCE", "type": "Element"},
+            )
+            enforced_source_history_stime: Optional[int] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_HISTORY_STIME", "type": "Element"},
+            )
+            enforced_source_vm_stime: Optional[int] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_VM_STIME", "type": "Element"},
+            )
+            enforced_source_hid: Optional[int] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_HID", "type": "Element"},
+            )
+            enforced_source_cid: Optional[int] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_CID", "type": "Element"},
+            )
+            enforced_source_ds_id: Optional[int] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_DS_ID", "type": "Element"},
+            )
+            enforced_source_deploy_id: Optional[str] = field(
+                default=None, metadata={"name": "ENFORCED_SOURCE_DEPLOY_ID", "type": "Element"},
+            )
             driver_request_token: Optional[str] = field(
                 default=None,
                 metadata={"name": "DRIVER_REQUEST_TOKEN", "type": "Element"},
@@ -1069,6 +1090,9 @@ class Vm:
             driver_request_operation: Optional[str] = field(
                 default=None,
                 metadata={"name": "DRIVER_REQUEST_OPERATION", "type": "Element"},
+            )
+            driver_request_result: Optional[str] = field(
+                default=None, metadata={"name": "DRIVER_REQUEST_RESULT", "type": "Element"},
             )
             driver_request_state: Optional[int] = field(
                 default=None,
@@ -1082,6 +1106,16 @@ class Vm:
                 default=None,
                 metadata={"name": "DRIVER_REQUEST_PENDING", "type": "Element"},
             )
+            one_drs_cleanup_nonce: Optional[str] = field(
+                default=None, metadata={"name": "ONE_DRS_CLEANUP_NONCE", "type": "Element"},
+            )
+            one_drs_cleanup_owner: Optional[str] = field(
+                default=None, metadata={"name": "ONE_DRS_CLEANUP_OWNER", "type": "Element"},
+            )
+            one_drs_cleanup_pending: Optional[bool] = field(
+                default=None, metadata={"name": "ONE_DRS_CLEANUP_PENDING", "type": "Element"},
+            )
+
             pstime: Optional[int] = field(
                 default=None,
                 metadata={

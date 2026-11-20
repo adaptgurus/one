@@ -10,6 +10,7 @@ class SqlDB;
 class ObjectXML;
 class Plan;
 class PlanAction;
+class VirtualMachine;
 
 namespace one_drs_admission
 {
@@ -36,6 +37,12 @@ struct Proof
 
 // Only trusted native code constructs this. It is not a request/template field.
 // An old History identity alone never creates or reacquires an active lease.
+struct CleanupIdentity
+{
+    std::string nonce, owner;
+    int sequence = -1;
+};
+
 struct Context
 {
     int plan_id = -2, action_id = -1, vm_id = -1;
@@ -112,8 +119,23 @@ int continue_action(const Context& context, std::string& error);
 int continue_dispatch(const Context& context, std::string& error);
 int authorize_dispatch(const Context& context, std::string& error);
 int finish_action(const Context& context, bool success, std::string& error);
+// Read canonical no-driver cancellation evidence; retire only its busy marker.
+// UNPROTECTED here means no matching retained action, not a dispatch grant.
+int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error);
 int finish_plan(int plan_id, const std::string& generation, bool success, std::string& error);
-void invalidate(const std::string& reason);
+void invalidate(const std::string& reason, bool unrelated = true);
+
+// Source-only native recovery of a retained failed action. These never create
+// or renew a placement lease. Callers hold the canonical VM lock and all
+// needed group/host locks before any low mutation scope.
+int begin_cleanup(const Context& context, int restored_sequence,
+                  CleanupIdentity& identity, std::string& error);
+int continue_cleanup(const Context& context, const CleanupIdentity& identity,
+                     std::string& error, bool unused_only = false);
+int authorize_cleanup_dispatch(const Context& context, const CleanupIdentity& identity,
+                               const std::string& operation, std::string& error);
+int finish_cleanup(const Context& context, const CleanupIdentity& identity, bool success,
+                   const std::function<int()>& persist_terminal, std::string& error);
 
 // Final native capacity paths call this under their existing locks. Protected
 // positive demand needs the exact active owner context; unprotected demand and
@@ -123,6 +145,14 @@ int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
 // Only a validated native rollback may restore its exact original source.
 // This is cleanup authority, never a lease or protected dispatch grant.
 int require_source_restore(int vm_id, int target_host_id, bool enforced, std::string& error);
+// Read-only readiness for reconciliation endpoints. Never initializes or
+// invalidates metadata, changes poison state, or writes a native record.
+bool read_only_ready();
+// Coherent observation only: read the current leader/process/material identity
+// without initialization, invalidation, lease acquisition or any metadata write.
+// Compare two tokens around all native RO reads; changed/unavailable is UNKNOWN.
+bool read_only_snapshot_token(std::string& token);
+
 std::string status_xml();
 }
 #endif

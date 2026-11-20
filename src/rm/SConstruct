@@ -236,6 +236,8 @@ source_files=[
     'xml-rpc/VirtualNetworkXRPC.cc',
     'xml-rpc/VirtualRouterXRPC.cc',
     'xml-rpc/VMGroupXRPC.cc',
+    'xml-rpc/OneDRSOperatorXRPC.cc',
+    'xml-rpc/OneDRSOperatorJournal.cc',
     'xml-rpc/VNTemplateXRPC.cc',
     'xml-rpc/ZoneXRPC.cc'
 ]

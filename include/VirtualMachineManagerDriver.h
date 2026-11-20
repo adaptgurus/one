@@ -112,6 +112,11 @@ public:
         return support_shareable_;
     }
 
+    // Plain recovery is limited to an explicit BIOS VM with no effective TPM
+    // or custom domain state. Power fencing alone proves no NVRAM/TPM custody.
+    bool fenced_recovery_security_supported(const VirtualMachine* vm,
+            const Host* host, const Cluster* cluster, std::string& error) const;
+
 protected:
     /**
      *  Gets a configuration attr from driver configuration file (single

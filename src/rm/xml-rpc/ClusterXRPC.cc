@@ -232,6 +232,21 @@ void ClusterUpdateDrsCheckedXRPC::request_execute(xmlrpc_c::paramList const& par
     response(ec, oid, att);
 }
 
+void ClusterUpdateDrsQualifiedXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                    RequestAttributesXRPC& att)
+{
+    if (paramList.size() != 5)
+    {
+        att.resp_msg = "Expected session, cluster ID, ONE_DRS vector, template and qualification SHA-256";
+        response(Request::RPC_API, -1, att);
+        return;
+    }
+    const int oid = paramList.getInt(1);
+    const auto ec = UpdateDrsQualified(oid, paramList.getString(2), paramList.getString(3),
+                                       paramList.getString(4), att);
+    response(ec, oid, att);
+}
+
 void ClusterOptimizeCheckedXRPC::request_execute(xmlrpc_c::paramList const& paramList,
                                                    RequestAttributesXRPC& att)
 {
@@ -281,5 +296,19 @@ void ClusterPoolInfoXRPC::request_execute(
 
     auto ec = info(PoolSQL::ALL, -1, -1, xml, att);
 
+    response(ec, xml, att);
+}
+
+void ClusterOneDRSComplianceXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                  RequestAttributesXRPC& att)
+{
+    if (paramList.size() != 2 || paramList.getInt(1) < 0)
+    {
+        att.resp_msg = "Expected session and one nonnegative native cluster ID";
+        response(Request::RPC_API, std::string(), att);
+        return;
+    }
+    std::string xml;
+    const auto ec = OneDRSCompliance(paramList.getInt(1), xml, att);
     response(ec, xml, att);
 }

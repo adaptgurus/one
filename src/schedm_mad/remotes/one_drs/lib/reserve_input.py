@@ -111,7 +111,11 @@ def _native_policy(root) -> dict[str, object]:
                 continue
             if child.tag in values or child.attrib or len(child):
                 raise ValueError("Duplicate or malformed native resilience policy field")
-            values[child.tag] = (child.text or "").strip()
+            # Native templates retain caller case; their YES/NO boolean
+            # semantics are case insensitive. Preserve the exact input digest
+            # while interpreting these values exactly as the native authority.
+            value = (child.text or "").strip()
+            values[child.tag] = value.upper() if child.tag in _POLICY_BOOL else value
         if values.get("ENABLED") not in {"YES", "NO"}:
             raise ValueError("Explicit native cluster ONE_DRS/ENABLED=YES or NO is required")
         if values["ENABLED"] == "NO":

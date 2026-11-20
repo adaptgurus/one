@@ -13,6 +13,9 @@ struct NativeDriverRequestState
     std::string token;
     std::string owner;
     std::string operation;
+    // Written only by exact terminal response consumption. Manual retirement
+    // deliberately leaves this empty and cannot mint source cleanup authority.
+    std::string result;
     int state = -1;
     int lcm_state = -1;
     bool pending = false;

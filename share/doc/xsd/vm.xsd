@@ -228,12 +228,23 @@
                     <xs:element name="ENFORCED_ADMISSION_STATE" type="xs:int" minOccurs="0"/>
                     <xs:element name="ENFORCED_ADMISSION_LCM_STATE" type="xs:int" minOccurs="0"/>
                     <xs:element name="ENFORCED_ADMISSION_CANCELING" type="xs:boolean" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_SEQUENCE" type="xs:integer" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_HISTORY_STIME" type="xs:integer" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_VM_STIME" type="xs:integer" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_HID" type="xs:integer" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_CID" type="xs:integer" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_DS_ID" type="xs:integer" minOccurs="0"/>
+                    <xs:element name="ENFORCED_SOURCE_DEPLOY_ID" type="xs:string" minOccurs="0"/>
                     <xs:element name="DRIVER_REQUEST_TOKEN" type="xs:string" minOccurs="0"/>
                     <xs:element name="DRIVER_REQUEST_OWNER" type="xs:string" minOccurs="0"/>
                     <xs:element name="DRIVER_REQUEST_OPERATION" type="xs:string" minOccurs="0"/>
+                    <xs:element name="DRIVER_REQUEST_RESULT" type="xs:string" minOccurs="0"/>
                     <xs:element name="DRIVER_REQUEST_STATE" type="xs:int" minOccurs="0"/>
                     <xs:element name="DRIVER_REQUEST_LCM_STATE" type="xs:int" minOccurs="0"/>
                     <xs:element name="DRIVER_REQUEST_PENDING" type="xs:boolean" minOccurs="0"/>
+                    <xs:element name="ONE_DRS_CLEANUP_NONCE" type="xs:string" minOccurs="0"/>
+                    <xs:element name="ONE_DRS_CLEANUP_OWNER" type="xs:string" minOccurs="0"/>
+                    <xs:element name="ONE_DRS_CLEANUP_PENDING" type="xs:boolean" minOccurs="0"/>
                     <xs:element name="PSTIME" type="xs:integer"/>
                     <xs:element name="PETIME" type="xs:integer"/>
                     <xs:element name="RSTIME" type="xs:integer"/>

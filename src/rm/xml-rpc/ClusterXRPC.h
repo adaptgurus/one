@@ -281,6 +281,29 @@ public:
                          RequestAttributesXRPC& att) override;
 };
 
+class ClusterUpdateDrsQualifiedXRPC : public RequestXRPC, public ClusterAPI
+{
+public:
+    ClusterUpdateDrsQualifiedXRPC()
+        : RequestXRPC("one.cluster.updatedrsqualified",
+                      "Replace ONE_DRS only for the reviewed template and automation qualification",
+                      "A:sisss")
+        , ClusterAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
+class ClusterOneDRSComplianceXRPC : public RequestXRPC, public ClusterAPI
+{
+public:
+    ClusterOneDRSComplianceXRPC()
+        : RequestXRPC("one.cluster.onedrscompliance",
+                      "Observe native VMGroup placement compliance for one authorized cluster",
+                      "A:si"), ClusterAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class ClusterOptimizeCheckedXRPC : public RequestXRPC, public ClusterAPI
 {
 public:

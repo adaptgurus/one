@@ -123,7 +123,20 @@ bool prepare(VirtualMachine* vm, VirtualMachinePool* pool,
     }
     one_drs_admission::Context context;
     std::unique_ptr<one_drs_admission::ContextScope> owner;
-    if (vm->capacity_enforced() && !vm->plan_action_generation().empty())
+    if (vm->cleanup_pending())
+    {
+        std::string error;
+        one_drs_admission::CleanupIdentity identity;
+        if (!one_drs_admission::cleanup_context_from_history(*vm, context, identity, error) ||
+            one_drs_admission::authorize_cleanup_dispatch(context, identity, operation, error) !=
+                one_drs_admission::OK)
+        {
+            vm->log("VMM", Log::ERROR, "Refusing source cleanup driver dispatch: " + error);
+            return false;
+        }
+        owner.reset(new one_drs_admission::ContextScope(context));
+    }
+    else if (vm->capacity_enforced() && !vm->plan_action_generation().empty())
     {
         std::string error;
         if (!one_drs_admission::context_from_history(*vm,
@@ -235,6 +248,7 @@ bool consume(VirtualMachine* vm, VirtualMachinePool* pool,
         one_drs_admission::Transition::DISPATCH, true);
     auto request = vm->driver_request();
     request.pending = false;
+    request.result = reply.status;
     vm->driver_request(request);
     // The canonical history row is the consume point. Keep the token as a
     // tombstone. Never re-derive a reply identity from the current VM history.
@@ -270,6 +284,11 @@ bool consume(VirtualMachine* vm, VirtualMachinePool* pool,
 bool manual_recovery(VirtualMachine* vm, VirtualMachinePool* pool,
                      std::string& error)
 {
+    if (vm->cleanup_pending() && vm->driver_request_pending())
+    {
+        error = "Source cleanup driver outcome is unresolved; recovery cannot replace its authority";
+        return false;
+    }
     if (!vm->driver_request_pending()) return true;
     auto request = vm->driver_request();
     if (request.owner == instance())

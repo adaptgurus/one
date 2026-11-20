@@ -490,8 +490,14 @@ void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& 
         }
 
         std::string reserve_error;
-        const bool protected_success = admission.finish(true, reserve_error);
-        if (!protected_success) vm->log("LCM", Log::ERROR, reserve_error);
+        const bool completed = admission.finish(true, reserve_error, [&]()
+        {
+            vm->cleanup_pending(false);
+            if (vmpool->update_history(vm.get()) != 0) return -1;
+            return vmpool->update(vm.get());
+        });
+        const bool protected_success = completed && !admission.cleanup_action();
+        if (!completed) vm->log("LCM", Log::ERROR, reserve_error);
         vm.reset();
 
         if (!quota_tmpl.empty())
@@ -593,9 +599,18 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
 
         if (vmpool->update_history(vm.get()) != 0 && enforced) return;
         if (vmpool->update(vm.get()) != 0 && enforced) return;
-        admission.close();
-        if (admission.protected_action())
-            one_drs_admission::invalidate("NATIVE_DEPLOY_FAILURE_REQUIRES_RECOVERY");
+        if (admission.cleanup_action())
+        {
+            std::string cleanup_error;
+            if (!admission.finish(false, cleanup_error))
+                vm->log("LCM", Log::ERROR, cleanup_error);
+        }
+        else
+        {
+            admission.close();
+            if (admission.protected_action())
+                one_drs_admission::invalidate("NATIVE_DEPLOY_FAILURE_REQUIRES_RECOVERY", false);
+        }
         vm.reset();
 
         if (plan_id >= -1)
@@ -834,7 +849,7 @@ void LifeCycleManager::trigger_prolog_success(int vid, const NativeDriverReply& 
         if (!has_enforced_capacity(vm.get())) return;
         if (!one_drs_driver::consume(vm.get(), vmpool, reply, "PROLOG")) return;
         one_drs_admission::LifecycleContext admission(*vm, one_drs_admission::Transition::COMPLETE, true);
-        if (!prepare_enforced_prolog_transfer(vm.get())) return;
+        if (!admission.cleanup_action() && !prepare_enforced_prolog_transfer(vm.get())) return;
         const bool enforced = vm->capacity_enforced() || !vm->checked_plan_generation().empty();
         const auto persisted = [&vm, enforced](int rc, const char* step)
         {
@@ -1056,6 +1071,64 @@ void LifeCycleManager::trigger_prolog_failure(int vid, const NativeDriverReply& 
                     return;
                 }
 
+                std::unique_ptr<VMGroup> placement_group;
+                std::string group_error;
+                if (Nebula::instance().get_vmgrouppool()->placement_guard(*vm,
+                        vm->get_previous_hid(), false, placement_group, group_error) != 0)
+                {
+                    vm->log("LCM", Log::ERROR, group_error);
+                    return;
+                }
+
+                if (admission.protected_action())
+                {
+                    // Recovery of this exact source is separate from placement.
+                    const auto original = admission.identity();
+                    const auto original_action = vm->get_action();
+                    if (same_host || vm->get_lcm_state() != VirtualMachine::PROLOG_MIGRATE_FAILURE ||
+                        vm->enforced_admission_state() != VirtualMachine::ACTIVE ||
+                        vm->enforced_admission_lcm_state() != VirtualMachine::RUNNING)
+                    {
+                        vm->log("LCM", Log::ERROR, "Protected source cleanup requires the original running cold-migration failure");
+                        return;
+                    }
+                    vm->set_prolog_etime(t);
+                    vm->set_etime(t);
+                    if (!persisted(vmpool->update_history(vm.get()), "failed target history")) return;
+                    if (!persisted(hpool->del_checked_capacity(vm->get_hid(), sr),
+                                   "failed target capacity release")) return;
+                    std::string cleanup_error;
+                    if (!persisted(hpool->add_capacity(vm->get_previous_hid(), sr, true,
+                                   &cleanup_error, {}, true), "original source capacity reservation")) return;
+                    one_drs_admission::CleanupIdentity cleanup;
+                    if (one_drs_admission::begin_cleanup(original, vm->history_sequence() + 1,
+                                                        cleanup, cleanup_error) != one_drs_admission::OK)
+                    {
+                        vm->log("LCM", Log::ERROR, cleanup_error);
+                        return;
+                    }
+                    vm->cp_previous_history();
+                    vm->plan_id(original.plan_id);
+                    vm->action_id(original.action_id);
+                    vm->plan_action_generation(original.generation);
+                    vm->checked_plan_generation("");
+                    vm->checked_eligibility_sha256("");
+                    vm->checked_capacity_pending(false);
+                    vm->enforced_admission_canceling(false);
+                    vm->capacity_enforced(true);
+                    vm->cleanup_identity(cleanup.nonce, cleanup.owner, true);
+                    vm->set_action(original_action, -1, -1, -1);
+                    vm->set_state(VirtualMachine::PROLOG_MIGRATE);
+                    vm->set_stime(t);
+                    vm->set_prolog_stime(t);
+                    vm->set_vm_info();
+                    if (!persisted(vmpool->upsert_checked_history(vm.get()), "source cleanup history") ||
+                        !persisted(vmpool->update(vm.get()), "source cleanup VM publication")) return;
+                    admission.close();
+                    trigger_prolog_success(vm->get_oid());
+                    break;
+                }
+
                 // Close current history record
                 vm->set_prolog_etime(t);
                 vm->set_etime(t);
@@ -1109,7 +1182,7 @@ void LifeCycleManager::trigger_prolog_failure(int vid, const NativeDriverReply& 
                         // target until source accounting has committed; a retry
                         // can then adopt an ambiguous committed reservation.
                         const int rc = hpool->add_capacity(vm->get_hid(), sr, true,
-                                                           &capacity_error, {}, true);
+                                                           &capacity_error);
                         if (!persisted(rc, "source capacity reservation")) return;
                     }
                     else hpool->add_capacity(vm->get_hid(), sr);
@@ -1140,7 +1213,7 @@ void LifeCycleManager::trigger_prolog_failure(int vid, const NativeDriverReply& 
 
         admission.close();
         if (admission.protected_action())
-            one_drs_admission::invalidate("NATIVE_PROLOG_FAILURE_REQUIRES_RECOVERY");
+            one_drs_admission::invalidate("NATIVE_PROLOG_FAILURE_REQUIRES_RECOVERY", false);
         vm.reset();
 
         if (plan_id >= -1)
@@ -1337,7 +1410,7 @@ void LifeCycleManager::trigger_monitor_suspend(int vid)
         {
             return;
         }
-        if (vm->driver_request_pending()) return;
+        if (vm->driver_request_pending() || vm->cleanup_pending()) return;
 
         Template quota_tmpl;
         int uid = vm->get_uid();
@@ -1399,7 +1472,7 @@ void LifeCycleManager::trigger_monitor_done(int vid)
         {
             return;
         }
-        if (vm->driver_request_pending()) return;
+        if (vm->driver_request_pending() || vm->cleanup_pending()) return;
 
         if ( vm->get_lcm_state() == VirtualMachine::RUNNING )
         {
@@ -1432,7 +1505,7 @@ void LifeCycleManager::trigger_monitor_poweroff(int vid)
         {
             return;
         }
-        if (vm->driver_request_pending()) return;
+        if (vm->driver_request_pending() || vm->cleanup_pending()) return;
 
         Template quota_tmpl;
         int uid = vm->get_uid();
@@ -1498,7 +1571,7 @@ void LifeCycleManager::trigger_monitor_poweron(int vid)
         {
             return;
         }
-        if (vm->driver_request_pending()) return;
+        if (vm->driver_request_pending() || vm->cleanup_pending()) return;
 
         if ( vm->get_state() == VirtualMachine::POWEROFF ||
              vm->get_state() == VirtualMachine::SUSPENDED )

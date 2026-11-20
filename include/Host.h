@@ -366,6 +366,12 @@ public:
     }
 
     bool is_pinned() const;
+
+    // Server-owned identities, outside the editable host TEMPLATE. A read of
+    // a legacy object never creates an identity; only an acknowledged native
+    // write may establish the incarnation and current ERROR event.
+    const std::string& get_fence_incarnation() const { return fence_incarnation; }
+    const std::string& get_fence_error_epoch() const { return fence_error_epoch; }
 private:
     friend class HostPool;
 
@@ -374,6 +380,8 @@ private:
      */
     HostState state;
     HostState prev_state;
+    std::string fence_incarnation;
+    std::string fence_error_epoch;
 
     /**
      *  Name of the IM and VMM drivers

@@ -22,6 +22,8 @@
 #include "HostPool.h"
 #include "OneDRSEligibility.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSNativeContext.h"
+#include "OneDRSFencedRecovery.h"
 #include "ImagePool.h"
 #include "ScheduledActionPool.h"
 #include "VirtualNetworkPool.h"
@@ -1016,6 +1018,20 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_msg = "Migrate action is not available for state " + vm->state_str();
 
         return Request::ACTION;
+    }
+
+    if (enforce && vm->get_state() == VirtualMachine::ACTIVE &&
+        vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+    {
+        if (!one_drs_fenced_recovery::security_supported(*vm, hid, att.resp_msg))
+            return Request::ACTION;
+        int source_hid = -1;
+        if (one_drs_fenced_recovery::known_source(*vm, source_hid, att.resp_msg) !=
+                one_drs_fenced_recovery::KNOWN || source_hid != vm->get_hid())
+        {
+            if (att.resp_msg.empty()) att.resp_msg = "Enforced UNKNOWN recovery requires an exact native fenced source";
+            return Request::ACTION;
+        }
     }
 
     if (live)
@@ -3386,6 +3402,51 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
         return Request::ACTION;
     }
 
+    if (op == 0 && !vm->has_cleanup_identity() && vm->hasHistory() &&
+        !vm->capacity_admission_pending() && !vm->is_previous_history_open())
+    {
+        const int retired = one_drs_admission::retire_canceled_action(*vm, att.resp_msg);
+        if (retired != one_drs_admission::UNPROTECTED)
+            return retired == one_drs_admission::OK ? Request::SUCCESS : Request::ACTION;
+    }
+
+    if (vm->cleanup_pending() || (op == 0 && vm->has_cleanup_identity() &&
+        vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::RUNNING))
+    {
+        one_drs_admission::Context cleanup;
+        one_drs_admission::CleanupIdentity identity;
+        if (!one_drs_admission::cleanup_context_from_history(*vm, cleanup, identity, att.resp_msg))
+            return Request::ACTION;
+        if (op == 0 && vm->get_state() == VirtualMachine::ACTIVE &&
+            vm->get_lcm_state() == VirtualMachine::RUNNING)
+        {
+            // Retire only an already acknowledged source restoration. This
+            // cannot invent a driver outcome or recover the failed plan.
+            const int ack = one_drs_admission::finish_cleanup(cleanup, identity, true, [&]()
+            {
+                vm->cleanup_pending(false);
+                if (vmpool->update_history(vm.get()) != 0) return -1;
+                return vmpool->update(vm.get());
+            }, att.resp_msg);
+            return ack == one_drs_admission::OK ? Request::SUCCESS : Request::ACTION;
+        }
+        if (op != 2)
+        {
+            att.resp_msg = "Source-only cleanup permits explicit retry after acknowledged failure; an unresolved driver outcome cannot be overridden";
+            return Request::ACTION;
+        }
+        if (one_drs_admission::begin_cleanup(cleanup, vm->history_sequence(),
+                identity, att.resp_msg) != one_drs_admission::OK)
+            return Request::ACTION;
+        if (identity.nonce != vm->cleanup_nonce() || identity.owner != vm->cleanup_owner())
+        {
+            att.resp_msg = "Source cleanup history does not match its durable retry authority";
+            return Request::ACTION;
+        }
+        // The lifecycle retry below accepts only this existing unused source
+        // authority, and the actual driver attempt creates a new ticket.
+    }
+
     if (vm->checked_capacity_pending() ||
         vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
     {
@@ -4695,7 +4756,19 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
         return -1;
     }
     const int origin_state = vm->get_state(), origin_lcm = vm->get_lcm_state();
+    const bool fenced_origin = enforce && origin_state == VirtualMachine::ACTIVE &&
+                               origin_lcm == VirtualMachine::UNKNOWN && vm->hasHistory();
+    const int source_sequence = fenced_origin ? vm->history_sequence() : -1;
+    const time_t source_history_stime = fenced_origin ? vm->get_history_stime() : 0;
+    const time_t source_vm_stime = fenced_origin ? vm->get_stime() : 0;
+    const int source_hid = fenced_origin ? vm->get_hid() : -1;
+    const int source_cid = fenced_origin ? vm->get_cid() : -1;
+    const int source_ds = fenced_origin ? vm->get_ds_id() : -1;
+    const std::string source_deploy_id = fenced_origin ? vm->get_deploy_id() : "";
     vm->add_history(hid, cid, hostname, vmm_mad, tm_mad, ds_id);
+    if (fenced_origin)
+        vm->enforced_source_identity(source_sequence, source_history_stime, source_vm_stime,
+                                     source_hid, source_cid, source_ds, source_deploy_id);
     vm->capacity_enforced(enforce);
     if (enforce) vm->enforced_admission_origin(origin_state, origin_lcm);
     att.capacity_admission_sequence = vm->history_sequence();

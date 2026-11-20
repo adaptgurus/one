@@ -149,3 +149,38 @@ bool requirement_inputs_supported(const std::vector<std::string>& paths,
     return true;
 }
 }
+
+namespace one_drs_material
+{
+bool history_default_upgrade(ObjectXML& before, ObjectXML& after,
+                             std::vector<const char*>& remove)
+{
+    const std::pair<const char*, const char*> defaults[] = {
+        {"/HISTORY/ENFORCED_ADMISSION_STATE", "-1"},
+        {"/HISTORY/ENFORCED_ADMISSION_LCM_STATE", "-1"},
+        {"/HISTORY/ENFORCED_ADMISSION_CANCELING", "0"},
+        {"/HISTORY/ONE_DRS_CLEANUP_NONCE", ""},
+        {"/HISTORY/ONE_DRS_CLEANUP_OWNER", ""},
+        {"/HISTORY/ONE_DRS_CLEANUP_PENDING", "0"},
+        {"/HISTORY/ENFORCED_SOURCE_SEQUENCE", "-1"},
+        {"/HISTORY/ENFORCED_SOURCE_HISTORY_STIME", "0"},
+        {"/HISTORY/ENFORCED_SOURCE_VM_STIME", "0"},
+        {"/HISTORY/ENFORCED_SOURCE_HID", "-1"},
+        {"/HISTORY/ENFORCED_SOURCE_CID", "-1"},
+        {"/HISTORY/ENFORCED_SOURCE_DS_ID", "-1"},
+        {"/HISTORY/ENFORCED_SOURCE_DEPLOY_ID", ""}
+    };
+    for (const auto& entry : defaults)
+    {
+        const int old_count = before.count_nodes(entry.first), new_count = after.count_nodes(entry.first);
+        if (old_count == 0 && new_count == 1)
+        {
+            std::string value;
+            if (after.xpath(value, entry.first, "") != 0 || value != entry.second) return false;
+            remove.push_back(entry.first);
+        }
+        else if (old_count != new_count || old_count > 1) return false;
+    }
+    return true;
+}
+}

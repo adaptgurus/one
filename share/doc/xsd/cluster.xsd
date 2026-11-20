@@ -21,6 +21,37 @@
             <xs:element name="ELIGIBILITY" type="xs:string" minOccurs="0"/>
             <xs:element name="GENERATE" type="xs:string" minOccurs="0"/>
             <xs:element name="REJECT" type="xs:string" minOccurs="0"/>
+            <xs:element name="VMGROUP" type="xs:string" minOccurs="0"/>
+            <xs:element name="RESERVE" type="xs:string" minOccurs="0"/>
+            <xs:element name="DRIVER_CORRELATION" type="xs:string" minOccurs="0"/>
+            <xs:element name="FENCING" type="xs:string" minOccurs="0"/>
+            <xs:element name="AUTOMATION" type="xs:string" minOccurs="0"/>
+          </xs:sequence></xs:complexType>
+        </xs:element>
+        <xs:element name="ONE_DRS_FENCED_RECOVERY_CAPABILITIES" minOccurs="0">
+          <xs:complexType><xs:sequence>
+            <xs:element name="VERSION" type="xs:integer"/>
+            <xs:element name="SECURITY_STATE" type="xs:string"/>
+            <xs:element name="DURABLE_SECURITY_STATE_RECOVERY" type="xs:string"/>
+          </xs:sequence></xs:complexType>
+        </xs:element>
+        <xs:element name="ONE_DRS_COMPLIANCE_CAPABILITIES" minOccurs="0">
+          <xs:complexType><xs:sequence>
+            <xs:element name="VERSION" type="xs:integer"/>
+            <xs:element name="SCOPE" type="xs:string"/>
+            <xs:element name="HEALING" type="xs:string"/>
+          </xs:sequence></xs:complexType>
+        </xs:element>
+        <xs:element name="ONE_DRS_AUTOMATION_QUALIFICATION" minOccurs="0">
+          <xs:complexType><xs:sequence>
+            <xs:element name="VERSION" type="xs:integer"/>
+            <xs:element name="STATE" type="xs:string"/>
+            <xs:element name="BINARY_SHA256" type="xs:string"/>
+            <xs:element name="QUALIFICATION_SHA256" type="xs:string"/>
+            <xs:element name="EVIDENCE_SHA256" type="xs:string"/>
+            <xs:element name="MODES" type="xs:string"/>
+            <xs:element name="REASON" type="xs:string"/>
+            <xs:element name="PHYSICAL_QUALIFICATION" type="xs:string"/>
           </xs:sequence></xs:complexType>
         </xs:element>
         <xs:element name="PLAN" minOccurs="0" maxOccurs="1">

@@ -257,7 +257,8 @@ void PlanManager::add_plan(const string& xml)
                 NebulaLog::info("PLM", "Discarding unbound or stale checked optimizer response");
                 return;
             }
-            if (!cluster || cluster->automation() != Cluster::DrsAutomation::MANUAL ||
+            std::string automation_error;
+            if (!cluster || !cluster->recommendations_qualified(automation_error) ||
                 cluster->template_sha256() != cplan->request().template_sha256 ||
                 plan.template_sha256() != cplan->request().template_sha256)
                 cplan->generation_error("Cluster policy changed while generating recommendations");
@@ -268,6 +269,12 @@ void PlanManager::add_plan(const string& xml)
             if (plan_pool->update(cplan.get()) != 0)
                 NebulaLog::error("PLM", "Unable to persist checked generation result");
             // Checked Generate only publishes a result. It never dispatches actions.
+            return;
+        }
+        std::string automation_error;
+        if (cluster && !cluster->automation_qualified(automation_error))
+        {
+            NebulaLog::error("PLM", automation_error);
             return;
         }
         if (cluster && !plan.template_sha256().empty() &&
@@ -352,6 +359,15 @@ static int start_check_plan(Plan& p, std::string& error)
 
 int PlanManager::start_plan(int cid, std::string& error)
 {
+    if (cid >= 0)
+    {
+        auto cluster = cluster_pool->get_ro(cid);
+        if (!cluster || !cluster->automation_qualified(error))
+        {
+            if (error.empty()) error = "Native cluster automation authority is unavailable";
+            return -1;
+        }
+    }
     if (auto plan = plan_pool->get(cid))
     {
         if (start_check_plan(*plan, error) == -1)
@@ -407,11 +423,7 @@ int PlanManager::start_plan_checked(int cid, const std::string& expected_plan_sh
             error = "Cluster template changed; refresh and approve the current policy";
             return -1;
         }
-        if (cluster->automation() != Cluster::DrsAutomation::MANUAL)
-        {
-            error = "Checked plan execution requires manual automation";
-            return -1;
-        }
+        if (!cluster->recommendations_qualified(error)) return -1;
         auto plan = plan_pool->get(cid);
         if (!plan)
         {
@@ -491,7 +503,8 @@ void PlanManager::finish_generate(int cid, const std::string& nonce, bool noop,
     if (!cluster) return;
     auto plan = plan_pool->get(cid);
     if (!plan || !plan->generating() || plan->request().nonce != nonce) return;
-    if (noop && cluster->automation() == Cluster::DrsAutomation::MANUAL &&
+    std::string automation_error;
+    if (noop && cluster->recommendations_qualified(automation_error) &&
         cluster->template_sha256() == plan->request().template_sha256)
     {
         Plan response;
@@ -551,7 +564,9 @@ void PlanManager::timer_action()
         {
             if (auto cluster = cluster_pool->get_ro(cid))
             {
-                if (cluster->automation() == Cluster::DrsAutomation::MANUAL)
+                std::string automation_error;
+                if (cluster->automation() == Cluster::DrsAutomation::MANUAL ||
+                    !cluster->automation_qualified(automation_error))
                 {
                     continue;
                 }
@@ -576,6 +591,21 @@ void PlanManager::timer_action()
 bool PlanManager::start_action(Plan& plan, PlanAction& action)
 {
     const int plan_id = plan.cid();
+    // A restarted native process must not resume unqualified legacy automatic
+    // work, even if its old plan was already APPLYING. Global PLACE remains the
+    // native initial-placement/recovery path with its separate reserve proof.
+    if (plan_id >= 0)
+    {
+        auto cluster = cluster_pool->get_ro(plan_id);
+        std::string error;
+        if (!cluster || !cluster->automation_qualified(error))
+        {
+            action.state(PlanState::ERROR);
+            plan_pool->update(&plan);
+            NebulaLog::error("PLM", error.empty() ? "Native automation authority is unavailable" : error);
+            return false;
+        }
+    }
     const string& aname = action.operation();
     VMActions::Action vm_action = VMActions::NONE_ACTION;
     VMActions::action_from_str(aname, vm_action);
@@ -699,7 +729,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
                 string ignored;
                 one_drs_admission::finish_action(context, false, ignored);
             }
-            else one_drs_admission::invalidate("NATIVE_API_ADMISSION_REQUIRES_RECONCILIATION");
+            else one_drs_admission::invalidate("NATIVE_API_ADMISSION_REQUIRES_RECONCILIATION", false);
         }
         if (ra.group_placement_busy && admission == one_drs_admission::UNPROTECTED)
         {
@@ -799,7 +829,7 @@ void PlanManager::execute_plan(Plan& plan)
         {
             if (action.state() == PlanState::TIMEOUT)
             {
-                one_drs_admission::invalidate("NATIVE_PROTECTED_ACTION_TIMED_OUT");
+                one_drs_admission::invalidate("NATIVE_PROTECTED_ACTION_TIMED_OUT", false);
                 fail_ready_actions(plan, "Protected native action timed out; no later action is admitted");
                 finish_native_plan(plan);
                 return;

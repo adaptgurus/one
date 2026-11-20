@@ -37,6 +37,7 @@
 #include "OneDRSAdmission.h"
 #include <cmath>
 #include <functional>
+#include <limits>
 
 using namespace std;
 
@@ -925,7 +926,7 @@ error_state:
 int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
                              const RequestAttributes& ra, string& error_str)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
         return -2;
@@ -1007,7 +1008,7 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
                                const RequestAttributes& ra,
                                string& error)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         error = "Native driver request is still outstanding; operation cannot supersede its reply";
         return -2;
@@ -1084,7 +1085,7 @@ int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
 int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         error = "Native driver request is still outstanding; operation cannot supersede its reply";
         return -2;
@@ -1181,7 +1182,7 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
 int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
                                   const RequestAttributes& ra, string& error_str)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
         return -2;
@@ -2930,11 +2931,18 @@ int DispatchManager::resize(int vid, float cpu, int vcpu, long memory, bool enfo
     vm->get_template_attribute("MEMORY", old_memory);
     vm->get_template_attribute("CPU", old_cpu);
     vm->get_template_attribute("VCPU", old_vcpu);
+    // HostShareCapacity stores CPU as integer percent and memory as KiB.
+    // Check the actual float multiplication before its integer conversion, so
+    // rounding just below INT_MAX cannot cross into an undefined conversion.
+    const long long max_memory = std::numeric_limits<long long>::max() / 1024;
     if (!std::isfinite(cpu) || !std::isfinite(old_cpu) ||
         cpu < 0 || memory < 0 || vcpu < 0 || old_cpu <= 0 ||
-        old_memory <= 0 || old_vcpu < 0)
+        old_memory <= 0 || old_vcpu < 0 ||
+        static_cast<double>(cpu * 100.0f) > std::numeric_limits<int>::max() ||
+        static_cast<double>(old_cpu * 100.0f) > std::numeric_limits<int>::max() ||
+        memory > max_memory || old_memory > max_memory)
     {
-        error_str = "Native resize requires finite valid current and requested resources";
+        error_str = "Native resize requires finite representable current and requested resources";
         return -1;
     }
     if (cpu == 0) cpu = old_cpu;

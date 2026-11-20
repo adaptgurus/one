@@ -173,4 +173,40 @@ public:
                          RequestAttributesXRPC& att) override;
 };
 
+class HostFencedRecoveryRegisterXRPC : public RequestXRPC, public HostAPI
+{
+public:
+    HostFencedRecoveryRegisterXRPC() :
+        RequestXRPC("one.host.fencedrecovery.register", "Native authenticated fenced recovery register", "A:sis"),
+        HostAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
+};
+
+class HostFencedRecoveryRefreshXRPC : public RequestXRPC, public HostAPI
+{
+public:
+    HostFencedRecoveryRefreshXRPC() :
+        RequestXRPC("one.host.fencedrecovery.refresh", "Native authenticated canceled-admission refresh", "A:sis"),
+        HostAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
+};
+
+class HostFencedRecoveryRevokeXRPC : public RequestXRPC, public HostAPI
+{
+public:
+    HostFencedRecoveryRevokeXRPC() :
+        RequestXRPC("one.host.fencedrecovery.revoke", "Native authenticated fenced recovery revoke", "A:sis"),
+        HostAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
+};
+
+class HostFencedRecoveryInfoXRPC : public RequestXRPC, public HostAPI
+{
+public:
+    HostFencedRecoveryInfoXRPC() :
+        RequestXRPC("one.host.fencedrecovery.info", "Native authenticated fenced recovery info", "A:si"),
+        HostAPI(static_cast<Request&>(*this)) { request.leader_only(false); }
+    void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
+};
+
 #endif

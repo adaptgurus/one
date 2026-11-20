@@ -17,6 +17,7 @@
 
 from collections import defaultdict
 import io
+import math
 import platform
 import sys
 import time
@@ -352,9 +353,9 @@ class OptimizerParser:
         sched_config["DIFFERENT_VNETS"] = config_data.get(
             "DIFFERENT_VNETS", cls.DEFAULT_CONFIG["DIFFERENT_VNETS"]
         )
-        sched_config["PREDICTIVE"] = config_data.get(
+        sched_config["PREDICTIVE"] = cls._predictive_weight(config_data.get(
             "PREDICTIVE", cls.DEFAULT_CONFIG["PREDICTIVE"]
-        )
+        ))
         resilience = cls.DEFAULT_CONFIG["RESILIENCE"].copy()
         resilience.update(config_data.get("RESILIENCE", {}) or {})
         sched_config["RESILIENCE"] = resilience
@@ -823,8 +824,13 @@ class OptimizerParser:
                 elif ids and policy == "ANTI_AFFINED":
                     anti_sets.add(frozenset(ids))
 
-            if group.template is None:
+            # xsdata represents the native empty <TEMPLATE/> as an empty
+            # string. Role policies remain effective without group-level rules.
+            if group.template is None or (
+                    isinstance(group.template, str) and not group.template.strip()):
                 continue
+            if not hasattr(group.template, "children"):
+                raise ValueError("Invalid native VMGroup template")
             for attribute in group.template.children:
                 policy = attribute.qname.upper()
                 if policy not in ("AFFINED", "ANTI_AFFINED"):
@@ -1125,7 +1131,7 @@ class OptimizerParser:
         )
         predictive = next(
             (
-                OptimizerParser._sanity_check(float(child.text))
+                OptimizerParser._predictive_weight(child.text)
                 for child in one_drs.children
                 if child.qname.upper() == "PREDICTIVE"
             ),
@@ -1301,9 +1307,21 @@ class OptimizerParser:
         return curr_placement
 
     @staticmethod
+    def _predictive_weight(value):
+        try:
+            weight = float(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("PREDICTIVE must be a finite weight from 0 to 1") from error
+        if not math.isfinite(weight) or not 0 <= weight <= 1:
+            raise ValueError("PREDICTIVE must be a finite weight from 0 to 1")
+        return weight
+
+    @staticmethod
     def _effective_predictive(cluster_config, default):
         predictive = cluster_config.get("PREDICTIVE")
-        return default if predictive is None else predictive
+        return OptimizerParser._predictive_weight(
+            default if predictive is None else predictive
+        )
 
     @staticmethod
     def _host_drs_healthy(state, drs_ready, *, qualified=False):
@@ -1549,10 +1567,24 @@ class OptimizerParser:
     def _apply_predictive_adjustment(
         self, current: float, forecast: float = None
     ) -> float:
-        predictive = self.config.get("PREDICTIVE", 0)
-        if predictive > 0 and forecast > 0:
-            return current * (1 - predictive) + forecast * predictive
-        return current
+        # A forecast is optional advice. A malformed forecast must never
+        # contaminate capacity arithmetic, and cannot repair a bad measurement.
+        try:
+            current = float(current)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Invalid measured resource usage") from error
+        if not math.isfinite(current) or current < 0:
+            raise ValueError("Invalid measured resource usage")
+        predictive = self._predictive_weight(self.config.get("PREDICTIVE", 0))
+        if predictive == 0:
+            return current
+        try:
+            forecast = float(forecast)
+        except (TypeError, ValueError, OverflowError):
+            return current
+        if not math.isfinite(forecast) or forecast <= 0:
+            return current
+        return current * (1 - predictive) + forecast * predictive
 
     def _normalize_weights(self, cluster_config):
         keys = ["CPU_USAGE", "CPU", "MEMORY", "DISK", "NET"]

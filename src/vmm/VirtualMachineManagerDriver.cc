@@ -130,3 +130,38 @@ VirtualMachineManagerDriver::VirtualMachineManagerDriver(
     arg_(args);
     concurency_(threads);
 }
+
+
+bool VirtualMachineManagerDriver::fenced_recovery_security_supported(
+        const VirtualMachine* vm, const Host* host, const Cluster* cluster,
+        std::string& error) const
+{
+    const auto refuse = [&error](const std::string& detail)
+    {
+        error = "Fenced recovery requires verified durable security-state custody: " + detail;
+        return false;
+    };
+    const auto os = vm->get_template_attribute("OS");
+    if (!os || !one_util::icasecmp(os->vector_value("FIRMWARE"), "BIOS"))
+        return refuse("only explicit BIOS firmware is currently qualified; implicit or UEFI/NVRAM state is unsupported");
+    std::string model, default_raw;
+    bool secure = false;
+    get_attribute(vm, host, cluster, "TPM", "MODEL", model);
+    get_attribute(vm, host, cluster, "OS", "FIRMWARE_SECURE", secure);
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+    if (!model.empty() || secure || !default_raw.empty())
+        return refuse("effective TPM, Secure Boot or custom domain defaults are not bound to a durable state proof");
+    std::vector<VectorAttribute*> raw;
+    vm->get_template_attribute("RAW", raw);
+    for (const auto item : raw)
+        if (!item->vector_value("DATA").empty())
+            return refuse("custom VM domain state is not bound to a durable state proof");
+    for (const auto field : {"LAYERSENTRY_SECURITY_STATE_VERSION", "TPM_STATE"})
+    {
+        std::string value;
+        vm->get_user_template_attribute(field, value);
+        if (!value.empty()) return refuse("caller security-state metadata is not native recovery authority");
+    }
+    error.clear();
+    return true;
+}

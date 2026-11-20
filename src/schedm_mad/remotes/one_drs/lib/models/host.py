@@ -24,6 +24,12 @@ class Host:
             "required": True,
         },
     )
+    fence_incarnation: Optional[str] = field(
+        default=None, metadata={"name": "FENCE_INCARNATION", "type": "Element"},
+    )
+    fence_error_epoch: Optional[str] = field(
+        default=None, metadata={"name": "FENCE_ERROR_EPOCH", "type": "Element"},
+    )
     state: Optional[int] = field(
         default=None,
         metadata={

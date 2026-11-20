@@ -112,7 +112,19 @@ private:
     int enforced_admission_lcm_state = -1;
     bool enforced_admission_canceling = false;
 
+    // Server-captured UNKNOWN source before an enforced target publication.
+    int enforced_source_sequence = -1;
+    time_t enforced_source_history_stime = 0;
+    time_t enforced_source_vm_stime = 0;
+    int enforced_source_hid = -1;
+    int enforced_source_cid = -1;
+    int enforced_source_ds_id = -1;
+    std::string enforced_source_deploy_id;
+
     NativeDriverRequestState driver_request;
+    // Distinct from placement authority. New History copies never inherit it.
+    std::string cleanup_nonce, cleanup_owner;
+    bool cleanup_pending = false;
 
     time_t       stime;
     time_t       etime;

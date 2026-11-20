@@ -22,7 +22,7 @@
 // requirements are re-evaluated at admission while holding VM and target locks.
 namespace one_drs_eligibility
 {
-constexpr const char* SCOPE = "RUNNING_UNPINNED_NO_PCI_NO_VMGROUP_SAME_DATASTORE_CROSS_HOST";
+constexpr const char* SCOPE = "RUNNING_UNPINNED_NO_PCI_NATIVE_VMGROUP_SAME_DATASTORE_CROSS_HOST";
 constexpr const char* CAPABILITY = "SOURCE_BOUND_CURRENT_OWNER_REQUIREMENTS";
 
 inline bool valid_sha256(const std::string& value)

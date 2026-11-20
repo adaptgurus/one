@@ -105,6 +105,8 @@ public:
      * @return Plan automation <manual|partial|full>
      */
     DrsAutomation automation() const;
+    bool automation_qualified(std::string& error) const;
+    bool recommendations_qualified(std::string& error) const;
 
     // *************************************************************************
     // DataBase implementation (Public)
@@ -120,7 +122,8 @@ public:
     std::string template_sha256() const;
 
     /** Replace only ONE_DRS, retaining all other attributes. Caller holds the cluster lock. */
-    int replace_one_drs(const std::string& text, bool restricted, std::string& error);
+    int replace_one_drs(const std::string& text, bool restricted, std::string& error,
+                        const std::string& expected_qualification_sha256 = "");
 
     /**
      *  Rebuilds the object from an xml formatted string
