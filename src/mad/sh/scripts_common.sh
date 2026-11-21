@@ -1360,24 +1360,10 @@ function get_nic_information {
 #   $3 Object ID, use -1 if not relevant
 #   $4 Message payload (the monitoring data)
 function send_to_monitor {
-    msg_type="$1"
-    msg_result="$2"
-    msg_oid="$3"
-    msg_payload="$4"
+    local mon_conf monitor_helper
 
-    if [ "$msg_result" = "0" -o "$msg_result" = "SUCCESS" ]; then
-        msg_result="SUCCESS"
-    else
-        msg_result="FAILURE"
-    fi
-
-    if [ $msg_oid = "-1" ]; then
-        msg_ts=0
-    else
-        msg_ts=$(date +%s)
-    fi
-
-    # Read monitord config
+    # Preserve the native/agent configuration precedence and the existing
+    # no-configuration behavior used by regular datastore updates.
     if [ -f "/var/tmp/one_db/etc/monitord.conf" ]; then
         mon_conf="/var/tmp/one_db/etc/monitord.conf"
     elif [ -f "/etc/one/monitord.conf" ]; then
@@ -1385,54 +1371,24 @@ function send_to_monitor {
     elif [ -n "$ONE_LOCATION" ] && [ -f "$ONE_LOCATION/etc/monitord.conf" ]; then
         mon_conf="$ONE_LOCATION/etc/monitord.conf"
     else
-        # No config found, fallback to regular updates (No error)
         return 0
     fi
 
-    mon_address=$(cat $mon_conf | grep MONITOR_ADDRESS | cut -d , -f1 | \
-        awk '{print $3}' | sed 's/^"\(.*\)"$/\1/')
-    mon_port=$(cat $mon_conf | grep PORT | cut -d , -f1 | awk '{print $3}')
-    mon_key=$(cat $mon_conf | grep PUBKEY | cut -d , -f1 | awk '{print $3}' | \
-         sed 's/^"\(.*\)"$/\1/')
-
-    if [[ $mon_address == *"auto"* ]]; then
-        mon_address="127.0.0.1"
+    # The shared script is installed both in lib/sh and at the remotes root.
+    # Resolve only the corresponding installed monitor library, never a path
+    # supplied by the message or configuration.
+    monitor_helper="$(dirname -- "${BASH_SOURCE[0]}")/im/lib/monitord_shell.rb"
+    if [ ! -f "$monitor_helper" ]; then
+        monitor_helper="$ONE_LOCAL_VAR/remotes/im/lib/monitord_shell.rb"
+    fi
+    if [ ! -f "$monitor_helper" ]; then
+        echo 'send_to_monitor: installed monitor helper is unavailable' >&2
+        return 1
     fi
 
-    # Encrypt message
-    if [ -n "$mon_key" -a -r "$mon_key" ]; then
-        # Read block size from public key
-        block_size=$(openssl rsa -RSAPublicKey_in -in "$mon_key" -text -noout \
-            | grep "Public-Key" | tr -dc '0-9')
-        block_size=$(( block_size / 8 ))
-
-        # Convert public key to format known to openssl
-        pub_key=$(mktemp)
-        openssl rsa -RSAPublicKey_in -in "$mon_key" -pubout -out "$pub_key"
-            \2>/dev/null
-
-        # Encrypt payload per block_size to temporary file
-        tmp_file=$(mktemp)
-        for line in $(echo "$msg_payload" | fold -w$block_size); do
-            echo $line | openssl rsautl -encrypt -pubin -inkey "$pub_key" \
-                >>$tmp_file
-        done
-
-        payload_b64="$(cat "$tmp_file" | \
-            ruby -e "require 'zlib'; puts Zlib::Deflate.deflate(STDIN.read)" \
-            | base64 -w 0)"
-
-        rm "$tmp_file"
-        rm "$pub_key"
-    else
-        payload_b64="$(echo $msg_payload | \
-            ruby -e "require 'zlib'; puts Zlib::Deflate.deflate(STDIN.read)" \
-            | base64 -w 0)"
-    fi
-
-    # Send message
-    echo "$msg_type $msg_result $msg_oid $msg_ts $payload_b64" |
-        nc -u -w1 $mon_address $mon_port
+    # printf preserves payload bytes; the helper validates/encrypts the entire
+    # datagram before opening transport and never falls back from a bad key.
+    printf '%s' "$4" | ruby "$monitor_helper" "$mon_conf" "$1" "$2" "$3"
 }
 
 ######################################################
