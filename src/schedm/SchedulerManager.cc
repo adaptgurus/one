@@ -281,6 +281,15 @@ void SchedulerManager::timer_action()
         return;
     }
 
+    // An idle leader must publish its current process/term admission epoch even
+    // when there is no placement work. Reuse the normal native lifecycle before
+    // taking the scheduler window lock; unresolved/owned admission stays closed.
+    std::string epoch, admission_error;
+    if (one_drs_admission::capture_start(epoch, admission_error) != one_drs_admission::OK)
+    {
+        return;
+    }
+
     // Check the scheduler window & waiting times
     {
         std::lock_guard<std::mutex> lock(wnd_mtx);
