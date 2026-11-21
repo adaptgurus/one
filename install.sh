@@ -704,6 +704,7 @@ MADS_LIB_FILES="src/mad/sh/madcommon.sh \
               src/ipamm_mad/one_ipam \
               src/ipamm_mad/one_ipam.rb \
               src/schedm_mad/one_sched \
+              src/schedm_mad/one_sched_qualified.rb \
               src/schedm_mad/one_sched.rb"
 
 #-------------------------------------------------------------------------------
@@ -881,7 +882,9 @@ SCHEDULER_DRIVER_RANK_SCRIPTS="src/schedm_mad/remotes/rank/src/sched/place \
             src/schedm_mad/remotes/rank/optimize"
 
 SCHEDULER_DRIVER_ONEDRS_SCRIPTS="src/schedm_mad/remotes/one_drs/place \
-            src/schedm_mad/remotes/one_drs/optimize"
+            src/schedm_mad/remotes/one_drs/optimize \
+            src/schedm_mad/remotes/one_drs/native_automation_context.py \
+            src/schedm_mad/remotes/one_drs/native_automation_startup.py"
 
 SCHEDULER_DRIVER_ONEDRS_VENDOR="src/schedm_mad/remotes/one_drs/vendor/lib/PuLP-2.9.0.dist-info/ \
             src/schedm_mad/remotes/one_drs/vendor/lib/bin/ \

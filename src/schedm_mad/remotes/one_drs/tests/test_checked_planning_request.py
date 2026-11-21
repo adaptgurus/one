@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from lib.checked_request import request_binding, error_result
+from lib.decision_evidence import EvidenceError
 from lib.optimizer_serializer import OptimizerSerializer
 
 loader = importlib.machinery.SourceFileLoader("checked_optimize_entry", str(ROOT / "optimize"))
@@ -65,11 +66,12 @@ class CheckedPlanningRequestTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     request_binding(value)
 
-    def test_optimizer_failure_returns_correlated_error_not_empty_success(self):
+    def test_missing_native_custody_returns_correlated_error_not_empty_success(self):
         output = io.StringIO()
-        with patch.object(optimize_entry, "OptimizerParser", side_effect=RuntimeError("private detail")):
+        with patch.object(optimize_entry, "OptimizerParser") as parser:
             with contextlib.redirect_stdout(output):
                 self.assertEqual(optimize_entry.run(self.native_input()), 0)
+            parser.assert_not_called()
         root = ET.fromstring(output.getvalue())
         self.assertEqual(root.findtext("REQUEST_NONCE"), "a" * 64)
         self.assertEqual(root.findtext("TEMPLATE_SHA256"), "b" * 64)
@@ -81,9 +83,12 @@ class CheckedPlanningRequestTests(unittest.TestCase):
     def test_legacy_request_remains_unbound_and_failure_remains_failure(self):
         raw = b"<SCHEDULER_DRIVER_ACTION/>"
         self.assertIsNone(request_binding(raw))
-        with patch.object(optimize_entry, "OptimizerParser", side_effect=RuntimeError("legacy failure")):
-            with self.assertRaisesRegex(RuntimeError, "legacy failure"):
+        output = io.StringIO()
+        with patch.object(optimize_entry, "OptimizerParser") as parser:
+            with contextlib.redirect_stdout(output), self.assertRaises(EvidenceError):
                 optimize_entry.run(raw)
+            parser.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
 
 
 if __name__ == "__main__":

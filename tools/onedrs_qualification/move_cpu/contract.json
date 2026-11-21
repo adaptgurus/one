@@ -1,11 +1,12 @@
 {
   "files": {
-    "fixture-cold-proof.xml": "d632a53cb9a05baf53703421fe6940794ec257d4b9452e7f54dfdd4675d42268",
+    "fixture-cold-proof.xml": "854537746068759e15dfc4683dfb4186eeb14f090e7a62a2ab344cfe7e831499",
     "fixture-cold-request.xml": "14bc32b31ec5ca30df43ff2450ce19c293abeb9f8fb5897e09f4a417fce1dd64",
     "fixture-proof.xml": "b8c9371c1cff085b6dd8e88c2043bb7e9f079dace3fba333ab736a3669d509b2",
     "fixture-request.xml": "e2aabd4c306340a729a82a16ec206034c26315f22ebd08ae072ded87e9652346",
-    "onedrs_cpu_preflight": "4e3d578a1026b86a34e44041c7d0091aa581056984f0897a2841e9a28e2f1c13",
-    "test_onedrs_cpu_preflight.py": "b0bd328494235bc7ff00a3aec88f7857b049619111753815ee585379a16a5558"
+    "onedrs_cpu_preflight": "7b059322321a6b0940d6e55eebce3c73174d10f616927a80052496201c514b92",
+    "test_cold_cpu_compatibility.py": "e055255124bd4eec50ff65977aa0267e9fcc34a52968319d91f457ffddfd597e",
+    "test_onedrs_cpu_preflight.py": "0cdefb3ec4303b3647346eb35dbaf729ff7301e1796dbcd8406fea53c5a2ffeb"
   },
   "fixture_only": true,
   "framing": {
@@ -32,7 +33,7 @@
       "fixture_only": true,
       "live": "0",
       "nic_material_sha256": "97373c778e895a98921b34d54a8a61143a7d8c5cc66e876834ef0f9ee2a9cf70",
-      "semantic_sha256": "121ad1ed3d03589e0bcb1035f1b5ff01bb552cd782cb3a1022a48de2731d05e4",
+      "semantic_sha256": "3f8c723b67e3ce32988d5299e633ce19cf96f870f4bc459ba8769c3259feb282",
       "source_network_sha256": "f818c3668b821dcd543fc2c8c8814f805f9b7d66f9760778b05d7c4446490627",
       "target_network_sha256": "1b15d304cbaf9a22cd716f94e80afdc8bb82aa3015dd022f6ab82fd0a952706a"
     }
@@ -55,12 +56,13 @@
     "NIC_MATERIAL_SHA256"
   ],
   "integration": {
-    "change": "Only the fixture test loader resolves the exact production collector inside the native source tree. Production collector and all four wire fixture bytes are unchanged.",
+    "change": "Historical r5 integration changed only the fixture test loader. The cold_cpu_safety_correction below supersedes the initial collector and cold-proof byte-equivalence claim.",
+    "cold_cpu_safety_correction": "Both modes require the actual target hypervisor CPU comparison. LIVE remains bound exactly; unchecked old cold proofs are refused.",
     "upstream_source_test_result_sha256": "7780f1db9aec6d2262c9a2116703dd4c132f76302fafa0e2d857587383a69f03",
     "upstream_test_sha256": "b4f2963ad7d4cb37de372de88203767d7599c6e9b73cb90729a16b47c09079ea"
   },
   "mode_semantics": {
-    "LIVE0": "NETWORK_COMPATIBLE=1, CPU_CHECKED=0, COMPARE_SHA256 empty; retained custom CPU/machine/version scope",
+    "LIVE0": "NETWORK_COMPATIBLE=1, CPU_CHECKED=1, COMPARE_SHA256=64 lowercase hex; cold dispatch retains the exact custom CPU and must prove target compatibility",
     "LIVE1": "NETWORK_COMPATIBLE=1, CPU_CHECKED=1, COMPARE_SHA256=64 lowercase hex"
   },
   "nic_count": {

@@ -17,6 +17,8 @@
 #include "OneDRSAdmission.h"
 #include "Cluster.h"
 #include "OneDRSAutomation.h"
+#include "OneDRSAutomationPolicy.h"
+#include "OneDRSBenefitPolicy.h"
 #include "GroupPool.h"
 #include "Nebula.h"
 #include "OneDB.h"
@@ -130,10 +132,20 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
 {
     std::vector<VectorAttribute*> one_drs_attrs;
 
+    std::vector<VectorAttribute*> previous_attrs;
+    if (_old_tmpl) _old_tmpl->get("ONE_DRS", previous_attrs);
+    const bool previous_benefit_enabled = previous_attrs.size() == 1 &&
+        one_drs_benefit::enabled(one_util::trim(previous_attrs.front()->vector_value("BENEFIT_GATE_ENABLED")));
+
     const auto one_drs_num = obj_template->get("ONE_DRS", one_drs_attrs);
 
     if (one_drs_num <= 0)
     {
+        if (previous_benefit_enabled)
+        {
+            error = "Removing an enabled native benefit gate requires an explicit policy change first";
+            return -1;
+        }
         return 0;
     }
 
@@ -144,6 +156,23 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
     }
 
     auto* one_drs = one_drs_attrs.front();
+
+    std::map<std::string, std::string> benefit_fields;
+    for (const auto& name : {"BENEFIT_GATE_ENABLED", "BALANCE_MIN_IMPROVEMENT",
+                             "PACK_MIN_HOST_REDUCTION", "METRICS_MAX_AGE_SECONDS"})
+    {
+        const auto found = one_drs->value().find(name);
+        if (found != one_drs->value().end())
+            benefit_fields[name] = one_util::trim(found->second);
+    }
+    if (!one_drs_benefit::validate(benefit_fields, previous_benefit_enabled, error))
+        return -1;
+    if (!benefit_fields["BENEFIT_GATE_ENABLED"].empty())
+    {
+        auto flag = benefit_fields["BENEFIT_GATE_ENABLED"];
+        one_util::tolower(flag);
+        one_drs->replace("BENEFIT_GATE_ENABLED", flag);
+    }
 
     const auto validate_field = [&](const std::string& field_name, const std::regex& pattern)
     {
@@ -185,7 +214,6 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
             error = "Qualified automation requires an explicitly enabled native reserve policy";
             return -1;
         }
-        if (!one_drs_automation::allowed(oid, mode, error)) return -1;
     }
 
     if (!validate_field("MIGRATION_THRESHOLD", std::regex(R"(^(-1||\d+)$)")))
@@ -297,6 +325,10 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
             return -1;
         }
     }
+
+    if (!one_drs_automation::allowed(oid, mode, error,
+            one_drs_automation_policy::sha256(one_drs),
+            one_drs_automation_policy::benefit_enabled(one_drs))) return -1;
 
     // Check Cluster doesn't contains pinned hosts
     auto hpool = Nebula::instance().get_hpool();
@@ -491,7 +523,9 @@ string& Cluster::to_xml(string& xml) const
         "<SCOPE>NATIVE_VMGROUP_CURRENT_PLACEMENT</SCOPE>"
         "<HEALING>NATIVE_CHECKED_GENERATE_REVIEW_APPLY</HEALING>"
         "</ONE_DRS_COMPLIANCE_CAPABILITIES>" <<
-        one_drs_automation::status_xml(oid) <<
+        one_drs_benefit::capability_xml() <<
+        one_drs_automation::status_xml(oid, automation_policy_sha256(),
+            optimization_quality_enabled()) <<
         plan_xml                             <<
         "</CLUSTER>";
 
@@ -543,7 +577,9 @@ int Cluster::replace_one_drs(const std::string& text, bool restricted, std::stri
     if (automation != "manual" || !expected_qualification_sha256.empty())
     {
         if (!one_drs_automation::authorize_change(oid, automation,
-                expected_qualification_sha256, error)) return -1;
+                expected_qualification_sha256, error,
+                one_drs_automation_policy::sha256(policy),
+                one_drs_automation_policy::benefit_enabled(policy))) return -1;
     }
     Template replacement(*obj_template);
     replacement.erase("ONE_DRS");
@@ -737,7 +773,28 @@ bool Cluster::automation_qualified(std::string& error) const
         error = "Qualified automation requires an explicitly enabled native reserve policy";
         return false;
     }
-    return one_drs_automation::allowed(oid, mode == PARTIAL ? "partial" : "full", error);
+    return one_drs_automation::allowed(oid, mode == PARTIAL ? "partial" : "full", error,
+        automation_policy_sha256(), optimization_quality_enabled());
+}
+
+std::string Cluster::automation_policy_sha256() const
+{
+    return one_drs_automation_policy::sha256(obj_template->get("ONE_DRS"));
+}
+
+bool Cluster::optimization_quality_enabled() const
+{
+    return one_drs_automation_policy::benefit_enabled(obj_template->get("ONE_DRS"));
+}
+
+bool Cluster::optimizer_qualification_context(std::string& xml,
+        std::string& qualification_sha256, std::string& error) const
+{
+    const auto mode = automation();
+    return one_drs_automation::optimizer_context(oid,
+        mode == FULL ? "full" : mode == PARTIAL ? "partial" : "manual",
+        automation_policy_sha256(), optimization_quality_enabled(),
+        xml, qualification_sha256, error);
 }
 
 bool Cluster::recommendations_qualified(std::string& error) const

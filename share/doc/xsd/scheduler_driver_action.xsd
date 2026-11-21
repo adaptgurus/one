@@ -65,6 +65,7 @@
             <xs:element name="TEMPLATE_SHA256" type="xs:string"/>
           </xs:sequence></xs:complexType>
         </xs:element>
+        <xs:element name="ONE_DRS_AUTOMATION_CONTEXT" type="OneDRSAutomationContext" minOccurs="0"/>
         <xs:element name="ONE_DRS_ADMISSION" type="OneDRSAdmissionInput" minOccurs="0"/>
       </xs:sequence>
     </xs:complexType>

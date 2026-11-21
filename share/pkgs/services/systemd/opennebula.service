@@ -12,6 +12,8 @@ Wants=opennebula-showback.timer
 Type=notify
 Group=oneadmin
 User=oneadmin
+StateDirectory=one/onedrs-quality
+StateDirectoryMode=0700
 Environment="PATH=/usr/lib/one/sh/override:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EnvironmentFile=-/var/run/one/ssh-agent.env
 ExecStartPre=/usr/share/one/pre_cleanup

@@ -1,5 +1,6 @@
 """Native scheduler-owned reserve identity; no UI or caller may construct authority."""
 from dataclasses import dataclass, field
+from typing import Optional
 
 
 @dataclass
@@ -18,3 +19,6 @@ class AdmissionProof:
     protection: str = field(metadata={"name": "PROTECTION", "type": "Element", "required": True})
     outcome_sha256: str = field(metadata={"name": "OUTCOME_SHA256", "type": "Element", "required": True})
     steps: int = field(metadata={"name": "STEPS", "type": "Element", "required": True})
+    automation_qualification_sha256: Optional[str] = field(
+        default=None, metadata={"name": "AUTOMATION_QUALIFICATION_SHA256", "type": "Element"},
+    )

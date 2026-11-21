@@ -21,7 +21,7 @@ def parser():
                     for i in (42, 43)]
     current = {42: Allocation(42, 0, 0, "shared", {}), 43: Allocation(43, 2, 0, "shared", {})}
     policy = ResiliencePolicy(enabled=True, host_failure_tolerance=2)
-    class ActualReserveParser:
+    class ActualReserveParser(OptimizerParser):
         checked_request = CheckedRequest("a" * 64, 100, "b" * 64)
         plan_id = 100
         plan_template_sha256 = "b" * 64
@@ -29,6 +29,10 @@ def parser():
         _reserve_input = SimpleNamespace(binding=AdmissionInput("1"*64, "2"*64, "3"*64, "4"*64, "OPTIMIZE", 100))
         _reserve_state = (hosts, requirements, policy, [], set(), set(), False)
         optimizer = SimpleNamespace(_curr_placement=current)
+        def __init__(self):
+            # This fixed-move fixture has no production optimization context,
+            # exactly as the real parser initializes that legacy input scope.
+            self._automation_context = None
         def build_optimizer(self):
             return self.optimizer
         # Real unchanged production proof producer; no mock proof/solver.

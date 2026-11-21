@@ -28,6 +28,8 @@
 #include <atomic>
 #include <mutex>
 #include <chrono>
+#include <functional>
+#include <vector>
 #include "StreamManager.h"
 
 /**
@@ -96,6 +98,7 @@ public:
         // Terminal intent precedes the lifecycle lock: a listener already
         // retiring a failed child must observe stop before spawning another.
         terminate.store(true);
+        if (invalidate_spawn) invalidate_spawn();
         streamer.request_stop();
         std::lock_guard<std::mutex> join_lock(stop_mutex);
         {
@@ -155,6 +158,27 @@ protected:
 
     void concurency_(int c) { concurrency = c; }
 
+    // Only an internal subclass can install a fixed launch profile. Build all
+    // argv/envp storage before fork; the child only uses close/dup2/execve/_exit.
+    void fixed_spawn_(std::vector<std::string> arguments,
+                      std::vector<std::string> environment,
+                      std::function<bool(std::string&)> prepare,
+                      std::function<bool(pid_t, std::string&)> spawned,
+                      std::function<bool(pid_t, std::string&)> initialized,
+                      std::function<void()> invalidated)
+    {
+        spawn_arguments = std::move(arguments);
+        spawn_environment = std::move(environment);
+        for (auto& value : spawn_arguments) spawn_argv.push_back(const_cast<char*>(value.c_str()));
+        for (auto& value : spawn_environment) spawn_envp.push_back(const_cast<char*>(value.c_str()));
+        spawn_argv.push_back(nullptr);
+        spawn_envp.push_back(nullptr);
+        prepare_spawn = std::move(prepare);
+        spawned_spawn = std::move(spawned);
+        initialized_spawn = std::move(initialized);
+        invalidate_spawn = std::move(invalidated);
+    }
+
 private:
     /**
      *  Communication pipe file descriptor (daemon <- driver)
@@ -174,6 +198,13 @@ private:
     std::string arg;
 
     int  concurrency = 0;
+
+    std::vector<std::string> spawn_arguments, spawn_environment;
+    std::vector<char*> spawn_argv, spawn_envp;
+    std::function<bool(std::string&)> prepare_spawn;
+    std::function<bool(pid_t, std::string&)> spawned_spawn;
+    std::function<bool(pid_t, std::string&)> initialized_spawn;
+    std::function<void()> invalidate_spawn;
 
     /**
      *  Process ID of the driver
@@ -266,6 +297,7 @@ template<typename MSG>
 void Driver<MSG>
 ::stop_driver(int secs)
 {
+    if (invalidate_spawn) invalidate_spawn();
     const pid_t owned_pid = pid;
     pid = -1;
     if (to_drv >= 0)
@@ -309,6 +341,7 @@ template<typename MSG>
 int Driver<MSG>
 ::start_driver(std::string& error)
 {
+    if (prepare_spawn && !prepare_spawn(error)) return -1;
     // Open communication pipes
     int to_drv_pipe[2];
     int from_drv_pipe[2];
@@ -354,7 +387,10 @@ int Driver<MSG>
 
             close(2);
 
-            execlp(cmd.c_str(), cmd.c_str(), arg.c_str(), (char*)NULL);
+            if (!spawn_arguments.empty())
+                execve(spawn_arguments.front().c_str(), spawn_argv.data(), spawn_envp.data());
+            else
+                execlp(cmd.c_str(), cmd.c_str(), arg.c_str(), (char*)NULL);
 
             _exit(127);
 
@@ -368,6 +404,8 @@ int Driver<MSG>
 
     to_drv   = to_drv_pipe[1];
     from_drv = from_drv_pipe[0];
+
+    if (spawned_spawn && (terminate.load() || !spawned_spawn(pid, error))) return -1;
 
     fcntl(to_drv, F_SETFD, FD_CLOEXEC);
     fcntl(from_drv, F_SETFD, FD_CLOEXEC);
@@ -427,6 +465,26 @@ int Driver<MSG>
         return -1;
     }
 
+    if (initialized_spawn)
+    {
+        if (std::string(buffer, static_cast<size_t>(rc)) != "INIT SUCCESS - -\n")
+        {
+            error = "Qualified driver returned an unsupported INIT acknowledgement";
+            return -1;
+        }
+        if (terminate.load() || !initialized_spawn(pid, error))
+        {
+            if (invalidate_spawn) invalidate_spawn();
+            return -1;
+        }
+        if (terminate.load())
+        {
+            if (invalidate_spawn) invalidate_spawn();
+            error = "Qualified driver initialization was stopped";
+            return -1;
+        }
+    }
+
     return 0;
 }
 
@@ -441,6 +499,7 @@ void Driver<MSG>
     {
         while (!terminate.load() && streamer.action_loop(concurrency) == -1)
         {
+            if (invalidate_spawn) invalidate_spawn();
             bool restarted = false;
             while (!terminate.load() && !restarted)
             {

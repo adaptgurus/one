@@ -105,6 +105,10 @@ public:
      * @return Plan automation <manual|partial|full>
      */
     DrsAutomation automation() const;
+    std::string automation_policy_sha256() const;
+    bool optimization_quality_enabled() const;
+    bool optimizer_qualification_context(std::string& xml,
+        std::string& qualification_sha256, std::string& error) const;
     bool automation_qualified(std::string& error) const;
     bool recommendations_qualified(std::string& error) const;
 

@@ -17,6 +17,8 @@
 
 from collections import defaultdict
 import io
+import json
+import hashlib
 import math
 import platform
 import sys
@@ -29,6 +31,8 @@ from pulp import COIN_CMD, COINMP_DLL, GLPK_CMD
 from xsdata.formats.dataclass.parsers import XmlParser
 
 from lib.mapper.ilp_optimizer import ILPOptimizer
+from lib.mapper.benefit import FIELDS as BENEFIT_FIELDS, parse_policy as parse_benefit_policy
+from lib.benefit_inputs import observe as observe_benefit_inputs
 from lib.mapper.model import (
     Allocation,
     Capacity,
@@ -83,6 +87,7 @@ class OptimizerParser:
             "HOST_MIGRATION_THRESHOLD": -1,
             "DS_MIGRATION_THRESHOLD": 0,
             "MIGRATION_COOLDOWN_SECONDS": 0,
+            "BENEFIT_GATE_ENABLED": "NO",
             "WEIGHTS": {
                 "CPU_USAGE": 1,
             },
@@ -106,6 +111,13 @@ class OptimizerParser:
     }
 
     __slots__ = (
+        "_decision_evidence",
+        "_quality_trace",
+        "_original_input",
+        "_automation_context",
+        "_solver_guard",
+        "_solver_optimizer",
+        "_solver_proof",
         "_checked_request",
         "_reserve_input",
         "_reserve_state",
@@ -123,10 +135,20 @@ class OptimizerParser:
         "_used_shared_dstores",
     )
 
-    def __init__(self, stdin_data: bytes, mode: str):
+    def __init__(self, stdin_data: bytes, mode: str, decision_evidence=None):
+        self._decision_evidence = decision_evidence
+        self._quality_trace = {}
+        from native_automation_context import parse_context
+        context = parse_context(stdin_data)
+        self._original_input = stdin_data
+        self._automation_context = (json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
+                                    if context is not None else None)
+        self._solver_guard = self._solver_optimizer = self._solver_proof = None
         from lib.checked_request import request_binding
         from lib.reserve_input import reserve_input
         self._reserve_input = reserve_input(stdin_data, mode)
+        if context is not None and (mode.upper() != "OPTIMIZE" or self._reserve_input is None):
+            raise ValueError("Native production automation requires its original OPTIMIZE admission input")
         self._reserve_state = None
         self._checked_request = request_binding(stdin_data)
         if self._checked_request is not None and mode.lower() != "optimize":
@@ -136,7 +158,8 @@ class OptimizerParser:
         self.scheduler_driver_action: SchedulerDriverAction = self.parser.parse(
             io.BytesIO(stdin_data), SchedulerDriverAction
         )
-        self.config = self._load_config(mode)
+        self.config = (self._load_config(mode) if decision_evidence is None
+                       else self._load_config(mode, decision_evidence))
         self.mode = mode
         self._plan_id = -1
 
@@ -211,7 +234,8 @@ class OptimizerParser:
         self._used_local_dstores = used_local_dstores
         self._used_shared_dstores = used_shared_dstores
 
-    def reserve_proof(self, plan, current_placement, proposed_placement):
+    def reserve_proof(self, plan, current_placement, proposed_placement, *, startup_guard=None):
+        qualification = self._automation_digest(startup_guard)
         if self._reserve_input is None:
             return None
         if self._reserve_state is None:
@@ -225,16 +249,76 @@ class OptimizerParser:
             # Correlate and consume this native input without claiming a
             # reserve proof. Explicit native NO remains ordinary unprotected
             # scheduling, with native final capacity enforcement unchanged.
-            return AdmissionProof(self._reserve_input.binding, "UNPROTECTED", outcome_sha256(plan), len(plan.action))
+            return AdmissionProof(self._reserve_input.binding, "UNPROTECTED", outcome_sha256(plan),
+                                  len(plan.action), qualification)
         protection, digest = validate_outcome(
             plan, current_placement, proposed_placement, hosts, requirements, policy, groups,
             background_ids=background, recovery_ids=recovery, degraded_recovery=degraded,
         )
-        return AdmissionProof(self._reserve_input.binding, protection, digest, len(plan.action))
+        return AdmissionProof(self._reserve_input.binding, protection, digest, len(plan.action), qualification)
+
+    @property
+    def automation_context(self):
+        """A fresh view of the exact native context; never template or local defaults."""
+        return json.loads(self._automation_context) if self._automation_context is not None else None
+
+    def begin_solver_binding(self, optimizer):
+        context = self.automation_context
+        if context is None:
+            return None
+        if self._solver_guard is not None:
+            raise ValueError("Native production solver binding was already started")
+        from lib.native_solver_binding import capture
+        expected = {key: context[key] for key in
+                    ("version", "profile", "qualification_sha256", "runtime_manifest_sha256",
+                     "config_sha256", "solver")}
+        self._solver_guard = capture(expected, self.decision_trace, optimizer._solver,
+                                     self.config.get("ORIGINAL_CONFIG_BYTES"), self._reserve_input.binding)
+        self._solver_optimizer = optimizer
+        return None
+
+    def verify_solver_binding(self, optimizer):
+        if self._automation_context is None:
+            return None
+        if self._solver_guard is None or optimizer is not self._solver_optimizer:
+            raise ValueError("Native production solver binding is unavailable or belongs to another optimizer")
+        proof = self._solver_guard.verify_unchanged(self.decision_trace, optimizer._solver,
+                                                   self.config.get("ORIGINAL_CONFIG_BYTES"),
+                                                   self._reserve_input.binding)
+        self._solver_proof = json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+        return json.loads(self._solver_proof)
+
+    def _automation_digest(self, startup_guard):
+        context = self.automation_context
+        if context is None:
+            if startup_guard is not None:
+                raise ValueError("Unexpected production startup guard without native context")
+            return None
+        if self._solver_proof is None or self._solver_optimizer is None:
+            raise ValueError("Native production response requires completed solver binding checks")
+        from native_automation_startup import NativeStartupGuard
+        if (type(startup_guard) is not NativeStartupGuard or
+                startup_guard.matches_context(context, self._original_input) is not True):
+            raise ValueError("Native production response requires the exact original startup guard")
+        startup = startup_guard.verify_imports()
+        if (type(startup) is not dict or
+                startup.get("qualification_sha256") != context["qualification_sha256"] or
+                startup.get("runtime_manifest_sha256") != context["runtime_manifest_sha256"] or
+                startup.get("input_sha256") != self._reserve_input.binding.input_sha256):
+            raise ValueError("Native production startup proof differs from its original context")
+        solver = self.verify_solver_binding(self._solver_optimizer)
+        if solver["automation_qualification_sha256"] != context["qualification_sha256"]:
+            raise ValueError("Native production solver proof differs from its original context")
+        return context["qualification_sha256"]
 
     @property
     def checked_request(self):
         return self._checked_request
+
+    @property
+    def decision_trace(self):
+        """Exact values used by this native invocation; private evidence only."""
+        return self._quality_trace
 
     @property
     def plan_id(self) -> int:
@@ -279,8 +363,8 @@ class OptimizerParser:
         return tokens
 
     @classmethod
-    def _resolve_solver_path(cls, path: str) -> str:
-        machine = platform.machine().lower()
+    def _resolve_solver_path(cls, path: str, machine: str | None = None) -> str:
+        machine = (platform.machine() if machine is None else machine).lower()
         arch = cls.ARCH_MAP.get(machine)
         if arch is None:
             arch = "i64"
@@ -301,11 +385,19 @@ class OptimizerParser:
         sys.stderr.write(f"{level}: {vm_id} {message}\n")
 
     @classmethod
-    def _load_config(cls, mode: str) -> dict:
+    def _load_config(cls, mode: str, decision_evidence=None) -> dict:
+        original_config = None
         try:
-            with open(cls.CONFIG_FILE_PATH, "r") as file:
-                config_data = yaml.safe_load(file)
+            if decision_evidence is None:
+                with open(cls.CONFIG_FILE_PATH, "r") as file:
+                    config_data = yaml.safe_load(file)
+            else:
+                # Parse the single exact read retained by the private recorder.
+                original_config = decision_evidence.load_config(cls.CONFIG_FILE_PATH)
+                config_data = yaml.safe_load(original_config)
         except Exception as e:
+            if decision_evidence is not None:
+                raise
             cls.log_general("ERROR", f"Error loading config: {e}")
             sys.exit(1)
 
@@ -330,7 +422,10 @@ class OptimizerParser:
         default_sched = config_data.get("DEFAULT_SCHED", {})
         solver_name = default_sched.get("SOLVER", "").upper()
         solver_path = default_sched.get("SOLVER_PATH", None)
+        configured_name, configured_path = default_sched.get("SOLVER"), solver_path
+        fallback_used = False
         if solver_name not in cls.SOLVERS or not solver_path:
+            fallback_used = True
             cls.log_general(
                 "WARNING",
                 f"Invalid or missing solver '{solver_name}' at '{solver_path}'. Using default.",
@@ -339,7 +434,8 @@ class OptimizerParser:
                 default_solver["SOLVER"],
                 default_solver["SOLVER_PATH"],
             )
-        solver_path = cls._resolve_solver_path(solver_path)
+        architecture = platform.machine()
+        solver_path = cls._resolve_solver_path(solver_path, architecture)
         solver = cls.SOLVERS[solver_name](msg=False, timeLimit=60, path=solver_path)
         if not solver.available():
             cls.log_general("ERROR", f"Solver {solver_name} is not available.")
@@ -363,10 +459,20 @@ class OptimizerParser:
         return {
             "MODE": mode_config,
             "SOLVER": solver,
+            "ORIGINAL_CONFIG_BYTES": original_config,
+            "SOLVER_SELECTION": ({
+                "config_sha256": hashlib.sha256(original_config).hexdigest(),
+                "configured_name": configured_name, "configured_path": configured_path,
+                "effective_name": solver_name, "resolved_path": solver_path,
+                "architecture": architecture, "fallback_used": fallback_used,
+            } if original_config is not None else None),
             **sched_config,
         }
 
     def build_optimizer(self) -> ILPOptimizer:
+        benefit_policy = None
+        benefit_inputs = None
+        cooldown_vm_ids = set()
         if self.mode.upper() == "PLACE":
             criteria = self.config["MODE"]["POLICY"].lower()
             if criteria.upper() == "BALANCE":
@@ -381,6 +487,9 @@ class OptimizerParser:
             migration_priority = None
         else:
             cluster_config = self._parse_cluster()
+            # An actual ONE_DRS vector is a complete quality-policy boundary.
+            # Missing fields must not enable an unobserved global fallback.
+            benefit_policy = parse_benefit_policy(cluster_config)
             policy = cluster_config.get(
                 "POLICY", self.config["MODE"]["POLICY"]
             )
@@ -491,17 +600,55 @@ class OptimizerParser:
 
         host_capacities = self._parse_host_capacities()
 
+        # Sample once at the existing cooldown decision boundary. Retention is
+        # observational: the same clock and effective knobs drive the existing
+        # native rules, including when cooldown is disabled.
+        recording = getattr(self, "_decision_evidence", None) is not None
+        now = (int(time.time()) if self.mode.upper() == "OPTIMIZE" and
+               (migration_cooldown_seconds > 0 or recording or benefit_policy is not None) else 0)
+        self._quality_trace = {
+            "decision_unix_seconds": now,
+            "mode": self.mode.upper(),
+            "solver_selection": self.config.get("SOLVER_SELECTION"),
+            "criteria": criteria,
+            "allowed_migrations": migrations,
+            "allowed_host_migrations": host_migrations,
+            "allowed_storage_migrations": storage_migrations,
+            "migration_priority": migration_priority,
+            "migration_cooldown_seconds": migration_cooldown_seconds,
+            "predictive": self.config["PREDICTIVE"],
+            "memory_system_ds_scale": self.config["MEMORY_SYSTEM_DS_SCALE"],
+            "different_vnets": self.config["DIFFERENT_VNETS"],
+            "cooldown_decisions": [],
+            "benefit_policy": benefit_policy,
+        } if recording else {}
+
+        if benefit_policy is not None:
+            benefit_inputs, cooldown_vm_ids = observe_benefit_inputs(
+                self.scheduler_driver_action, list(vm_reqs_dict.values()),
+                curr_placement, host_capacities, criteria, benefit_policy,
+                now, migration_cooldown_seconds,
+            )
+            if recording:
+                self._quality_trace["benefit_inputs"] = benefit_inputs
+                self._quality_trace["cooldown_decisions"] = [
+                    {"vm_id": vm_id, "held": vm_id in cooldown_vm_ids,
+                     "application": "NATIVE_BENEFIT_PHASES"}
+                    for vm_id, requirement in sorted(vm_reqs_dict.items())
+                    if requirement.state is not VMState.PENDING
+                ]
+
         # A healthy-host migration cooldown is only an optimization
         # disruption guard; it must never remove recovery destinations from
         # N+K admission. resilience_vm_reqs_dict already contains only the
         # static host constraints that also apply during recovery.
-        if self.mode.upper() == "OPTIMIZE" and migration_cooldown_seconds > 0:
+        if (self.mode.upper() == "OPTIMIZE" and migration_cooldown_seconds > 0
+                and benefit_policy is None):
             healthy_ids = {host.id for host in host_capacities if host.healthy}
             vm_pool = {
                 int(vm.id): vm
                 for vm in self.scheduler_driver_action.vm_pool.vm
             }
-            now = int(time.time())
             for vm_id, vm_req in tuple(vm_reqs_dict.items()):
                 current_host = self._curr_alloc.get(vm_id)
                 vm_obj = vm_pool.get(vm_id)
@@ -511,17 +658,30 @@ class OptimizerParser:
                     else []
                 )
                 if not history:
+                    if recording:
+                        self._quality_trace["cooldown_decisions"].append({
+                            "vm_id": vm_id, "held": False, "history_available": False,
+                        })
                     continue
                 latest = max(history, key=lambda item: int(item.seq or 0))
                 started = int(latest.stime or 0)
-                if not migration_cooldown_holds(
+                held = migration_cooldown_holds(
                     current_host=current_host,
                     eligible_host_ids=vm_req.host_ids,
                     healthy_host_ids=healthy_ids,
                     last_placement_time=started,
                     cooldown_seconds=migration_cooldown_seconds,
                     now=now,
-                ):
+                )
+                if recording:
+                    self._quality_trace["cooldown_decisions"].append({
+                        "vm_id": vm_id, "current_host": current_host,
+                        "latest_history_seq": int(latest.seq or 0), "latest_stime": started,
+                        "current_host_healthy": current_host in healthy_ids,
+                        "current_host_eligible": vm_req.host_ids is None or current_host in vm_req.host_ids,
+                        "held": held, "history_available": True,
+                    })
+                if not held:
                     continue
                 vm_reqs_dict[vm_id] = replace(
                     vm_req, host_ids={current_host}
@@ -645,6 +805,9 @@ class OptimizerParser:
                 f"domain_failures={report.failure_domain_tolerance}",
             )
         self._reserve_state = (host_capacities, resilience_vm_requirements, resilience_policy, vmg, background, recovery, degraded)
+        if recording:
+            self._quality_trace["resilience"] = resilience_config.copy()
+            self._quality_trace["recovery_only"] = degraded
 
         return ILPOptimizer(
             current_placement=curr_placement,
@@ -668,6 +831,9 @@ class OptimizerParser:
             failure_domain_spread=resilience_policy.failure_domain_spread,
             max_group_migrations=resilience_policy.max_group_migrations,
             solver=self.config["SOLVER"],
+            benefit_policy=benefit_policy,
+            benefit_inputs=benefit_inputs,
+            cooldown_vm_ids=cooldown_vm_ids,
         )
 
     def _parse_vm_requirements(self) -> dict[int, VMRequirements]:
@@ -1053,7 +1219,7 @@ class OptimizerParser:
             one_drs = next(
                 (
                     child
-                    for child in cluster.template.children
+                    for child in (getattr(cluster.template, "children", None) or ())
                     if child.qname.upper() == "ONE_DRS"
                 ),
                 None,
@@ -1095,7 +1261,11 @@ class OptimizerParser:
 
         for child in one_drs.children:
             name = child.qname.upper()
-            if name == "MIGRATION_THRESHOLD":
+            if name in BENEFIT_FIELDS:
+                if name in result:
+                    raise ValueError("Duplicate native benefit policy field: " + name)
+                result[name] = child.text.strip() if isinstance(child.text, str) else child.text
+            elif name == "MIGRATION_THRESHOLD":
                 result["MIGRATION_THRESHOLD"] = max(-1, int(child.text))
             elif name == "HOST_MIGRATION_THRESHOLD":
                 result["HOST_MIGRATION_THRESHOLD"] = max(-1, int(child.text))
@@ -1144,6 +1314,7 @@ class OptimizerParser:
             "WEIGHTS": weights,
             "PREDICTIVE": predictive,
         }
+        result.setdefault("BENEFIT_GATE_ENABLED", "NO")
         return result
 
     @staticmethod

@@ -17,36 +17,74 @@
 # -------------------------------------------------------------------------- #
 
 import sys
+sys.dont_write_bytecode = True
 
-sys.path.insert(
-    0,
-    "/usr/lib/one/python/",
-)
+if sys.flags.isolated:
+    # The native qualified bridge uses the fixed absolute -IBS invocation.
+    # Exclude the absent zip and every ambient directory before any application
+    # or third-party import. The guard below checks the original context and
+    # the actual runtime; selecting these paths alone grants no authority.
+    sys.path[:] = ["/usr/lib64/python3.12", "/usr/lib64/python3.12/lib-dynload",
+                   "/var/lib/one/remotes/scheduler/one_drs", "/usr/lib/one/python"]
+else:
+    sys.path.insert(0, "/usr/lib/one/python/")
 import base64
 import time
 
-from lib import OptimizerParser, OptimizerSerializer
+from native_automation_context import parse_context
+
+# Keep legacy import/patch consumers compatible without importing native or
+# third-party modules before the production startup guard can run.
+OptimizerParser = None
+OptimizerSerializer = None
 
 
 def run(decoded_data: bytes) -> int:
+    global OptimizerParser, OptimizerSerializer
+    context = parse_context(decoded_data)
+    startup_guard = None
+    if context is not None:
+        from native_automation_startup import NativeStartupGuard
+        startup_guard = NativeStartupGuard(context, decoded_data, __file__)
+    if OptimizerParser is None or OptimizerSerializer is None:
+        from lib import OptimizerParser as parser_class, OptimizerSerializer as serializer_class
+        if OptimizerParser is None:
+            OptimizerParser = parser_class
+        if OptimizerSerializer is None:
+            OptimizerSerializer = serializer_class
     from lib.fixed_move import fixed_request, run_fixed
     fixed = fixed_request(decoded_data)
     if fixed is not None:
+        if startup_guard is not None:
+            raise ValueError("Native production context is not valid for an explicit move")
         sys.stdout.write(run_fixed(decoded_data, fixed))
         return 0
     from lib.checked_request import request_binding, error_result
+    from lib.decision_evidence import DecisionEvidence, EvidenceError
     binding = request_binding(decoded_data)
     parser = None
+    evidence = None
     try:
-        parser = OptimizerParser(stdin_data=decoded_data, mode="optimize")
+        evidence = DecisionEvidence(decoded_data)
+        parser = OptimizerParser(stdin_data=decoded_data, mode="optimize", decision_evidence=evidence)
         optimizer = parser.build_optimizer()
         if binding is not None and (parser.plan_id != binding.cluster_id or
                                     parser.plan_template_sha256 != binding.template_sha256):
             raise ValueError("Native request does not match the optimizer cluster")
+        if startup_guard is not None:
+            parser.decision_trace["production_startup"] = startup_guard.verify_imports()
+            parser.begin_solver_binding(optimizer)
+        evidence.before_solve(optimizer, parser.decision_trace, __file__)
         start_time = time.time()
         optimizer.map()
+        if startup_guard is not None:
+            parser.verify_solver_binding(optimizer)
+            startup_guard.verify_imports()
         elapsed = time.time() - start_time
-        status = optimizer.report().splitlines()[1].strip().upper()
+        report = optimizer.report()
+        evidence.after_solve(report, optimizer._curr_placement, optimizer._opt_placement,
+                             getattr(optimizer, "benefit_decision", None))
+        status = report.splitlines()[1].strip().upper()
         if status in {"ERROR", "INFEASIBLE"}:
             raise ValueError("Unable to find optimal solution")
         serializer = OptimizerSerializer(
@@ -57,17 +95,47 @@ def run(decoded_data: bytes) -> int:
             curr_placement=optimizer._curr_placement,
             opt_placement=optimizer._opt_placement,
         )
-        output.admission_proof = parser.reserve_proof(output, optimizer._curr_placement, optimizer._opt_placement)
+        if startup_guard is None:
+            output.admission_proof = parser.reserve_proof(output, optimizer._curr_placement, optimizer._opt_placement)
+        else:
+            output.admission_proof = parser.reserve_proof(
+                output, optimizer._curr_placement, optimizer._opt_placement, startup_guard=startup_guard)
         xml_output = serializer.render(output)
-    except Exception:
+        verification = None
+        if startup_guard is not None:
+            verification = {"solver": parser.verify_solver_binding(optimizer),
+                            "startup": startup_guard.verify_imports()}
+        # A response cannot become a recommendation unless its full native
+        # decision is already durable in protected custody.
+        if verification is None:
+            evidence.complete(xml_output)
+        else:
+            evidence.complete(xml_output, native_automation_verification=verification)
+            # The sealed record is RESULT_PREPARED and explicitly claims no
+            # stdout publication. A final rejection returns only REQUEST_ERROR;
+            # it cannot relabel that immutable record as accepted or published.
+            if (parser.verify_solver_binding(optimizer) != verification["solver"] or
+                    startup_guard.verify_imports() != verification["startup"]):
+                raise ValueError("Native production verification changed before publication")
+    except BaseException as error:
+        if evidence is not None:
+            try:
+                evidence.fail(error, parser.decision_trace if parser is not None else None)
+            except BaseException:
+                # Partial stages and the exclusive claim remain UNKNOWN. No
+                # deletion, retry, replay or successful response is permitted.
+                pass
         if binding is None:
-            raise
+            raise EvidenceError("Native optimizer failed; private evidence is retained or incomplete") from None
         # A transport-success response carries an explicit native request ERROR.
         # The original nonce/policy identify it; an empty action set is not success.
         sys.stdout.write(error_result(binding))
         if parser is not None:
             parser.log_general("ERROR", "Native checked optimizer failed")
         return 0
+    finally:
+        if evidence is not None:
+            evidence.close()
     # Once emitted, a result must never be followed by a second XML document if
     # an unrelated log operation fails. Native response correlation stays exact.
     sys.stdout.write(xml_output)

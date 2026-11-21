@@ -33,6 +33,41 @@
           <xs:minInclusive value="0"/><xs:maxInclusive value="4096"/>
         </xs:restriction></xs:simpleType>
       </xs:element>
+      <xs:element name="AUTOMATION_QUALIFICATION_SHA256" type="OneDRSAdmissionSHA256" minOccurs="0"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="OneDRSAutomationRuntimeEntry">
+    <xs:sequence>
+      <xs:element name="PATH" type="xs:string"/>
+      <xs:element name="TYPE"><xs:simpleType><xs:restriction base="xs:string">
+        <xs:enumeration value="FILE"/>
+      </xs:restriction></xs:simpleType></xs:element>
+      <xs:element name="SHA256" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="MODE"><xs:simpleType><xs:restriction base="xs:nonNegativeInteger">
+        <xs:maxInclusive value="4095"/>
+      </xs:restriction></xs:simpleType></xs:element>
+      <xs:element name="UID" type="xs:unsignedInt"/>
+      <xs:element name="GID" type="xs:unsignedInt"/>
+      <xs:element name="LINKS"><xs:simpleType><xs:restriction base="xs:positiveInteger">
+        <xs:maxInclusive value="32768"/>
+      </xs:restriction></xs:simpleType></xs:element>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="OneDRSAutomationContext">
+    <xs:sequence>
+      <xs:element name="VERSION"><xs:simpleType><xs:restriction base="xs:string">
+        <xs:enumeration value="1"/>
+      </xs:restriction></xs:simpleType></xs:element>
+      <xs:element name="PROFILE"><xs:simpleType><xs:restriction base="xs:string">
+        <xs:enumeration value="EL9_PY312_V1"/>
+      </xs:restriction></xs:simpleType></xs:element>
+      <xs:element name="QUALIFICATION_SHA256" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="RUNTIME_MANIFEST_SHA256" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="CONFIG_SHA256" type="OneDRSAdmissionSHA256"/>
+      <xs:element name="INTERPRETER" type="OneDRSAutomationRuntimeEntry"/>
+      <xs:element name="PYTHON_LIBRARY" type="OneDRSAutomationRuntimeEntry"/>
+      <xs:element name="ENTRYPOINT" type="OneDRSAutomationRuntimeEntry"/>
+      <xs:element name="SOLVER" type="OneDRSAutomationRuntimeEntry"/>
     </xs:sequence>
   </xs:complexType>
 </xs:schema>

@@ -18,6 +18,8 @@
 #include "SchedulerHostContext.h"
 #include "OneDRSEligibility.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSQuality.h"
+#include "OneDRSQualifiedDriver.h"
 #include "OneDRSMove.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSFencedRecovery.h"
@@ -35,6 +37,15 @@
 SchedulerManagerDriver::SchedulerManagerDriver(const std::string& c,
         const std::string& a, int ct): Driver(c, a, ct)
 {
+    if (one_drs_qualified_driver::fixed_request(c, a))
+    {
+        auto launch = one_drs_qualified_driver::bind();
+        fixed_spawn_(one_drs_qualified_driver::arguments(), one_drs_qualified_driver::environment(),
+            [launch](std::string& error) { return launch->prepare(error); },
+            [launch](pid_t child, std::string& error) { return launch->spawned(child, error); },
+            [launch](pid_t child, std::string& error) { return launch->initialized(child, error); },
+            [launch]() { launch->invalidate(); });
+    }
     auto& nebula = Nebula::instance();
 
     vmpool = nebula.get_vmpool();
@@ -194,9 +205,33 @@ void SchedulerManagerDriver::optimize(int cluster_id, const std::string& request
             "</TEMPLATE_SHA256></ONE_DRS_REQUEST>");
         oss.str(""); oss.clear(); oss << message;
     }
-    one_drs_admission::InputBinding binding;
-    if (one_drs_admission::bind_input("OPTIMIZE", cluster_id, epoch, oss.str(), binding, admission_error) != one_drs_admission::OK)
+    std::string automation_context, qualification_sha256;
+    if (!policy_cluster->optimizer_qualification_context(automation_context,
+            qualification_sha256, admission_error))
     { complete(false, admission_error); return; }
+    if (!automation_context.empty())
+    {
+        auto message = oss.str();
+        const auto close = message.rfind("</SCHEDULER_DRIVER_ACTION>");
+        if (close == std::string::npos)
+        { complete(false, "Native optimizer input is malformed"); return; }
+        message.insert(close, automation_context);
+        oss.str(""); oss.clear(); oss << message;
+    }
+    one_drs_admission::InputBinding binding;
+    if (one_drs_admission::bind_input("OPTIMIZE", cluster_id, epoch, oss.str(), binding,
+            admission_error, qualification_sha256) != one_drs_admission::OK)
+    { complete(false, admission_error); return; }
+    // Retain the exact native bytes before transport binding insertion. The
+    // optimizer may only complete this private, once-only record; it cannot
+    // create native input custody from a later poll or a caller-built payload.
+    if (!one_drs_quality::Store().prepare(oss.str(), binding, request_nonce,
+                                         policy_cluster->template_sha256(), admission_error))
+    {
+        one_drs_admission::abandon_input(binding);
+        complete(false, admission_error);
+        return;
+    }
     auto message = oss.str();
     const auto close = message.rfind("</SCHEDULER_DRIVER_ACTION>");
     if (close == std::string::npos) { complete(false, "Native optimizer input is malformed"); return; }

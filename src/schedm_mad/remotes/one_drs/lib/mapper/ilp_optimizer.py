@@ -2,6 +2,7 @@
 
 from collections import defaultdict as ddict
 from collections.abc import Callable, Collection, Mapping
+from copy import deepcopy
 from itertools import chain, combinations
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
@@ -21,6 +22,7 @@ from pulp import (
 )
 
 from .mapper import Mapper
+from .benefit import NativeBenefitGate, parse_policy
 from .model import (
     Allocation,
     Capacity,
@@ -92,6 +94,12 @@ class ILPOptimizer(Mapper):
         "_opt_placement",
         "_failure_domain_spread",
         "_max_group_migrations",
+        "_benefit_policy",
+        "_benefit_inputs",
+        "_cooldown_vm_ids",
+        "_benefit_primary",
+        "_benefit_loads",
+        "_benefit_decision",
     )
 
     if TYPE_CHECKING:
@@ -165,8 +173,17 @@ class ILPOptimizer(Mapper):
         preemptive: bool = False,
         failure_domain_spread: bool = False,
         max_group_migrations: Optional[int] = None,
+        benefit_policy: Optional[dict] = None,
+        benefit_inputs: Optional[dict] = None,
+        cooldown_vm_ids: Collection[int] = (),
         **kwargs
     ) -> None:
+        self._benefit_policy = parse_policy(benefit_policy)
+        self._benefit_inputs = deepcopy(benefit_inputs)
+        self._cooldown_vm_ids = frozenset(cooldown_vm_ids)
+        self._benefit_primary = None
+        self._benefit_loads = {}
+        self._benefit_decision = None
         # Capturing the inputs.
         self._curr_placement = {cpa.vm_id: cpa for cpa in current_placement}
 
@@ -1196,6 +1213,7 @@ class ILPOptimizer(Mapper):
         all_dstores = self._dstore_caps
         max_dstore_load = Var(name=f"max_dstore_load_{name}", lowBound=0)
         self._balance[name] = max_dstore_load
+        self._benefit_loads[name] = []
 
         # NOTE: The same code already exists in `self._add_constraints`.
         # Grouping by hosts and their local datastores.
@@ -1223,6 +1241,7 @@ class ILPOptimizer(Mapper):
         for (host_id, dstore_id), req_sum in local_dstore_req.items():
             total = all_host_caps[host_id].dstores[dstore_id].total
             if total != 0.0:
+                self._benefit_loads[name].append(req_sum / total)
                 model += (
                     req_sum / total <= max_dstore_load,
                     f"max_{name}_load_for_local_host_{host_id}_datastore_"
@@ -1232,6 +1251,7 @@ class ILPOptimizer(Mapper):
         for dstore_id, req_sum in shared_dstore_req.items():
             total = all_dstores[dstore_id].size.total
             if total != 0.0:
+                self._benefit_loads[name].append(req_sum / total)
                 model += (
                     req_sum / total <= max_dstore_load,
                     f"max_{name}_load_for_shared_datastore_{dstore_id}"
@@ -1244,6 +1264,7 @@ class ILPOptimizer(Mapper):
         all_vm_reqs = self._vm_reqs
         max_dstore_load = Var(name=f"max_dstore_load_{name}", lowBound=0)
         self._balance[name] = max_dstore_load
+        self._benefit_loads[name] = []
 
         # TODO: Consider NaN disk usage values.
         # NOTE: Similar code already exists in `self._add_constraints`.
@@ -1268,6 +1289,7 @@ class ILPOptimizer(Mapper):
         total = sum(vm_req.disk_usage for vm_req in all_vm_reqs.values())
         if total != 0.0:
             for (host_id, dstore_id), usage_sum in local_dstore_usage.items():
+                self._benefit_loads[name].append(usage_sum / total)
                 model += (
                     usage_sum / total <= max_dstore_load,
                     f"max_{name}_load_for_local_host_{host_id}_datastore_"
@@ -1275,6 +1297,7 @@ class ILPOptimizer(Mapper):
                 )
 
             for dstore_id, usage_sum in shared_dstore_usage.items():
+                self._benefit_loads[name].append(usage_sum / total)
                 model += (
                     usage_sum / total <= max_dstore_load,
                     f"max_{name}_load_for_shared_datastore_{dstore_id}"
@@ -1303,6 +1326,7 @@ class ILPOptimizer(Mapper):
         host_caps = self._host_caps
         max_host_load = Var(name=f"max_host_load_{name}", lowBound=0)
         self._balance[name] = max_host_load
+        self._benefit_loads[name] = []
 
         var_sum: dict[int, LinExpr] = {}
         for host_id, vm_reqs in self._host_vm_matches.items():
@@ -1316,6 +1340,7 @@ class ILPOptimizer(Mapper):
         for host_id, var in var_sum.items():
             total = getattr(host_caps[host_id], var_name).total
             if total != 0.0:
+                self._benefit_loads[name].append(var / total)
                 model += (
                     var / total <= max_host_load,
                     f"max_{name}_load_for_host_{host_id}"
@@ -1347,6 +1372,7 @@ class ILPOptimizer(Mapper):
             max_n_migr_vms += self._max_ns_migr_vms
         migr_penalty = n_migr_vms / (max_n_migr_vms * 2 + 1)
         self._model.sense = _MIN
+        self._benefit_primary = obj.copy()
         self._model += obj + pend_penalty + migr_penalty * 0.01
 
     def _set_objective(self) -> None:
@@ -1388,6 +1414,7 @@ class ILPOptimizer(Mapper):
                 max_n_migr_vms += self._max_ns_migr_vms
             migr_penalty = n_migr_vms / (max_n_migr_vms * 2 + 1)
             model += n_hosts + pend_penalty + migr_penalty
+            self._benefit_primary = n_hosts.copy()
         else:
             raise NotImplementedError()
 
@@ -1472,11 +1499,19 @@ class ILPOptimizer(Mapper):
         self._create_expressions()
         self._add_constraints()
         self._set_objective()
-        self._model.solve(solver=self._solver)
+        if self._benefit_policy is None:
+            self._model.solve(solver=self._solver)
+        else:
+            NativeBenefitGate(self).run()
         self._set_opt_placement()
 
     def map(self) -> None:
         self._optimize()
+
+    @property
+    def benefit_decision(self):
+        """A detached native decision explanation, never an approval receipt."""
+        return deepcopy(self._benefit_decision)
 
     def placements(
         self, top_k: int = 1

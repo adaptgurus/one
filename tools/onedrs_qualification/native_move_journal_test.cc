@@ -247,7 +247,13 @@ try
         check(!one_drs_move_cpu::verify(cpu,malformed,1800000000,1800000001,digest,error),"invalid or changed actual CPU/network evidence refused");
     std::ifstream cold_file(argv[2]);std::string cold_proof((std::istreambuf_iterator<char>(cold_file)),{});
     auto cold=cpu;cold.live=false;
-    check(one_drs_move_cpu::verify(cold,cold_proof,1800000000,1800000001,digest,error)&&digest=="121ad1ed3d03589e0bcb1035f1b5ff01bb552cd782cb3a1022a48de2731d05e4","COLD independently proves network and explicitly omits LIVE CPU comparison");
+    check(one_drs_move_cpu::verify(cold,cold_proof,1800000000,1800000001,digest,error)&&digest=="3f8c723b67e3ce32988d5299e633ce19cf96f870f4bc459ba8769c3259feb282","COLD independently proves actual custom CPU and network compatibility");
+    // This is the original well-framed V2 cold receipt, including its valid
+    // semantic digest. It must no longer qualify merely because LIVE is zero.
+    auto unchecked_cold=change(cold_proof,"<CPU_CHECKED>1</CPU_CHECKED>","<CPU_CHECKED>0</CPU_CHECKED>");
+    unchecked_cold=change(unchecked_cold,"<COMPARE_SHA256>9fb343362f49de36b7db13d02f8ccf84829565ed73ca70929d5c1cab5fd10ea7</COMPARE_SHA256>","<COMPARE_SHA256></COMPARE_SHA256>");
+    unchecked_cold=change(unchecked_cold,"<SEMANTIC_SHA256>3f8c723b67e3ce32988d5299e633ce19cf96f870f4bc459ba8769c3259feb282</SEMANTIC_SHA256>","<SEMANTIC_SHA256>121ad1ed3d03589e0bcb1035f1b5ff01bb552cd782cb3a1022a48de2731d05e4</SEMANTIC_SHA256>");
+    check(!one_drs_move_cpu::verify(cold,unchecked_cold,1800000000,1800000001,digest,error),"COLD requires CPU comparison even for the original valid unchecked receipt digest");
     check(!one_drs_move_cpu::verify(cpu,cold_proof,1800000000,1800000001,digest,error),"COLD compatibility evidence cannot authorize LIVE dispatch");
     check(!one_drs_move_cpu::verify(cold,proof,1800000000,1800000001,digest,error),"LIVE receipt cannot substitute for an exact COLD request");
     auto invalid_bridge=cpu;invalid_bridge.nics[0].bridge="_invalid";

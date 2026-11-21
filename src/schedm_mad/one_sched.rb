@@ -29,7 +29,7 @@ else
 end
 
 # %%RUBYGEMS_SETUP_BEGIN%%
-require 'load_opennebula_paths'
+require 'load_opennebula_paths' unless defined?(ONE_DRS_QUALIFIED_DRIVER) && ONE_DRS_QUALIFIED_DRIVER == true
 # %%RUBYGEMS_SETUP_END%%
 
 $LOAD_PATH << RUBY_LIB_LOCATION
@@ -37,6 +37,19 @@ $LOAD_PATH << RUBY_LIB_LOCATION
 require 'DriverLogger'
 require 'OpenNebulaDriver'
 require 'getoptlong'
+
+if defined?(ONE_DRS_QUALIFIED_DRIVER) && ONE_DRS_QUALIFIED_DRIVER == true
+    # Retain LocalCommand's stdin/stdout, exit, timeout and logging behavior,
+    # but pass the closed optimizer argv directly to Open3 without a shell.
+    class QualifiedOneDRSCommand < LocalCommand
+        private
+
+        def execute
+            capture3_timeout(*command, :pgroup => true, :stdin_data => @stdin,
+                              :unsetenv_others => true)
+        end
+    end
+end
 
 # require 'shellwords'
 
@@ -98,9 +111,20 @@ class SchedulerDriver < OpenNebulaDriver
     #       <drv_message>
     #   STDIN
     def optimize(id, drv_message)
-        cmd = "#{File.join(@local_scripts_path, @optimizer, 'optimize')} #{id}"
-
-        rc  = LocalCommand.run(cmd, log_method(id, :encode => true), drv_message, nil)
+        if defined?(ONE_DRS_QUALIFIED_DRIVER) && ONE_DRS_QUALIFIED_DRIVER == true
+            unless id.is_a?(String) && id.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) && id.to_i <= 2_147_483_647
+                send_message(ACTION[:optimize], RESULT[:failure], id,
+                             Base64.strict_encode64('Qualified optimizer requires a canonical native cluster ID'))
+                return
+            end
+            cmd = [{ 'PATH' => '/usr/bin:/bin', 'LANG' => 'C', 'LC_ALL' => 'C' },
+                   '/usr/bin/python3.12', '-IBS',
+                   '/var/lib/one/remotes/scheduler/one_drs/optimize', id]
+            rc = QualifiedOneDRSCommand.run(cmd, log_method(id, :encode => true), drv_message, nil)
+        else
+            cmd = "#{File.join(@local_scripts_path, @optimizer, 'optimize')} #{id}"
+            rc  = LocalCommand.run(cmd, log_method(id, :encode => true), drv_message, nil)
+        end
 
         result, info = get_info_from_execution(rc, :encode => true)
 

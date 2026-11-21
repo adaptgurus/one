@@ -26,6 +26,8 @@ source_files=[
     'OneDRSMaterial.cc',
     'OneDRSCompliance.cc',
     'OneDRSAdmission.cc',
+    'OneDRSQuality.cc',
+    'OneDRSQualifiedDriver.cc',
     'OneDRSMove.cc',
     'OneDRSMoveJournal.cc',
     'OneDRSMoveCPU.cc',

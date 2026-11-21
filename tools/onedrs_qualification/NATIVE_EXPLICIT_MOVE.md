@@ -90,8 +90,11 @@ state and MTU under stable boot/domain/version observations. The bounded invento
 and observations are part of the semantic digest; generic host bridge readiness
 cannot substitute for the VM's actual networks. These checks establish native
 admission evidence; application reachability is verified separately with real
-guests. Cold moves retain the reviewed custom CPU/machine/version scope and
-explicitly omit only the live hypervisor CPU comparison.
+guests. Cold moves retain the reviewed custom CPU model and required features,
+so both live and cold admission require the actual target hypervisor CPU
+comparison. Both receipts require CPU_CHECKED=1 and the comparison digest. LIVE
+remains an exact request and semantic-proof field; a receipt for one mode cannot
+authorize the other.
 
 C++ independently validates the exact receipt and length-framed semantic SHA.
 The original preflight records that SHA. Immediately before history publication,

@@ -30,6 +30,9 @@ struct Proof
     InputBinding input;
     std::string protection, outcome_sha256;
     int steps = 0;
+    // Present only for a native v2 ordinary optimizer input. This must match
+    // the original pending context; it cannot be inferred from later state.
+    std::string automation_qualification_sha256;
     bool present() const { return input.present(); }
     std::string to_xml() const;
     bool from_xml(const std::string& xml, std::string& error);
@@ -100,9 +103,26 @@ void enable(SqlDB* db);
 int protection_policy(ObjectXML& cluster, std::string& error);
 int capture_start(std::string& epoch, std::string& error);
 int bind_input(const std::string& mode, int resource_id, const std::string& epoch,
-               const std::string& native_input, InputBinding& binding, std::string& error);
+               const std::string& native_input, InputBinding& binding, std::string& error,
+               const std::string& automation_qualification_sha256 = "");
+// Discard only an exact correlation that the native producer did not dispatch.
+// This has no effect on any persisted plan, admission lease or VM action.
+void abandon_input(const InputBinding& binding);
+// An ordinary response without a usable original identity cannot identify one
+// of several concurrent inputs. Retain every original qualified OPTIMIZE input
+// in this resource scope but prevent any of them from later being published.
+// Other resources, PLACE and original empty-qualification inputs are untouched.
+// Each later exact reply still consumes only its own pending correlation.
+void reject_unbound_qualified_optimizer_response(int resource_id);
+// The optional native verifier runs under the low admission guard. Its caller
+// must already hold every needed object lock; it must not acquire another one.
+// It receives the exact original pending qualification, including empty. An
+// originally qualified input always requires this fresh verifier. Failed
+// verification consumes the original response once, without renewing authority.
 int accept_response(const std::string& mode, int resource_id, const Proof& proof,
-                    const std::string& outcome_sha256, std::string& error);
+                    const std::string& outcome_sha256, std::string& error,
+                    const std::function<bool(const std::string&, std::string&)>&
+                        verify_qualification = {});
 
 std::string outcome_sha256(const Plan& plan);
 // check_plan is read-only apart from mandatory leader-epoch invalidation.

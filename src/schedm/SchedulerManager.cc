@@ -20,7 +20,9 @@
 #include "SchedulerManager.h"
 #include "OneDRSMove.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSQualifiedDriver.h"
 #include "Plan.h"
+#include "ClusterPool.h"
 #include "VirtualMachinePool.h"
 
 #include <vector>
@@ -89,6 +91,15 @@ int SchedulerManager::start()
 
 int SchedulerManager::load_drivers(const std::vector<const VectorAttribute*>& _mads)
 {
+    std::vector<one_drs_qualified_driver::Configuration> actual;
+    for (const auto* mad : _mads)
+        actual.push_back(mad ? mad->value() : one_drs_qualified_driver::Configuration{});
+    std::string selection_error;
+    if (one_drs_qualified_driver::select(actual, selection_error) == one_drs_qualified_driver::Selection::INVALID)
+    {
+        NebulaLog::error("SCM", selection_error);
+        return -1;
+    }
     const VectorAttribute * vattr = nullptr;
 
     NebulaLog::info("SCM", "Loading Scheduler Manager drivers.");
@@ -425,6 +436,7 @@ void SchedulerManager::_optimize(std::unique_ptr<scheduler_msg_t> msg)
 
     if (msg->status() == "FAILURE")
     {
+        one_drs_admission::reject_unbound_qualified_optimizer_response(msg->oid());
         std::ostringstream oss;
 
         oss << "Optimize error for cluster " << msg->oid() << ": "
@@ -438,20 +450,55 @@ void SchedulerManager::_optimize(std::unique_ptr<scheduler_msg_t> msg)
     Plan response;
     if (response.from_xml(msg->payload()) != 0 || response.cid() != msg->oid())
     {
+        one_drs_admission::reject_unbound_qualified_optimizer_response(msg->oid());
         NebulaLog::error("SCM", "Discarding scheduler response with invalid native resource identity");
         return;
     }
-    if (response.admission_proof().present())
-    {
-        std::string error;
-        if (one_drs_admission::accept_response("OPTIMIZE", msg->oid(), response.admission_proof(),
-                one_drs_admission::outcome_sha256(response), error) != one_drs_admission::OK)
-        {
-            NebulaLog::error("SCM", error);
-            return;
-        }
-    }
     auto planm = Nebula::instance().get_planm();
+    std::string error;
+    if (!response.admission_proof().present())
+    {
+        // Both ordinary native producers supply the six-field original input.
+        // Absence cannot become a legacy or Manual fallback after dispatch.
+        one_drs_admission::reject_unbound_qualified_optimizer_response(msg->oid());
+        error = "Native optimizer response omitted its original admission proof";
+    }
+    else
+    {
+        // Cluster precedes the low admission guard. The verifier below uses
+        // only this held object and the current protected runtime witness.
+        auto cluster = Nebula::instance().get_clpool()->get(msg->oid());
+        const auto verify_qualification = [&cluster](const std::string& original, std::string& reason)
+        {
+            if (!cluster)
+            {
+                reason = "Native optimizer response cluster no longer exists";
+                return false;
+            }
+            std::string context, current;
+            if (!cluster->optimizer_qualification_context(context, current, reason)) return false;
+            if (current != original)
+            {
+                reason = "Native optimizer response differs from its original automation qualification";
+                return false;
+            }
+            return true;
+        };
+        if (one_drs_admission::accept_response("OPTIMIZE", msg->oid(), response.admission_proof(),
+                one_drs_admission::outcome_sha256(response), error,
+                verify_qualification) != one_drs_admission::OK && error.empty())
+            error = "Native optimizer response verification failed";
+    }
+    // Release the cluster lock before the existing cluster -> plan ordering.
+    // Without an exact checked nonce, preserve that request for its existing
+    // recovery timeout; never guess a request identity from the cluster alone.
+    if (!error.empty())
+    {
+        if (!response.response_nonce().empty())
+            planm->finish_generate(msg->oid(), response.response_nonce(), false, error);
+        NebulaLog::error("SCM", error);
+        return;
+    }
     planm->add_plan(msg->payload());
 }
 

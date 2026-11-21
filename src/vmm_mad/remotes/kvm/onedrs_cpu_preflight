@@ -444,12 +444,13 @@ def observe(req):
  need(version==s['qemu_version'] and pkg==s['qemu_package'] and libvirt==s['libvirt_version'],'VERSION_COMPATIBILITY_UNPROVEN')
  network=target_network(req['nics'],req['nic_material_sha256'],s['bridge_mtus'])
  cap=caps(emulator,s['arch'],s['machine'])
- compared=b''
- if req['live']=='1':
-  compared=virsh('hypervisor-cpu-compare','/dev/stdin','--virttype','kvm','--emulator',emulator,'--arch',s['arch'],'--machine',s['machine'],'--error','--validate',stdin=cpu,limit=8192)
-  need(compared.strip(),'CPU_COMPARE_EMPTY')
+ # A cold move still retains the source custom CPU model and required
+ # features. Matching versions/capability identity cannot prove that this
+ # exact CPU can run on the target, so both modes require the same comparison.
+ compared=virsh('hypervisor-cpu-compare','/dev/stdin','--virttype','kvm','--emulator',emulator,'--arch',s['arch'],'--machine',s['machine'],'--error','--validate',stdin=cpu,limit=8192)
+ need(compared.strip(),'CPU_COMPARE_EMPTY')
  need(boot()==b and versions()==libvirt and binary_version(emulator)==(version,pkg) and caps(emulator,s['arch'],s['machine'])==cap and target_network(req['nics'],req['nic_material_sha256'],s['bridge_mtus'])==network,'TARGET_CHANGED')
- return {'boot_id':b,'capabilities_sha256':cap,'compare_sha256':sha(compared) if req['live']=='1' else '', 'qemu_version':version,'qemu_package':pkg,'libvirt_version':libvirt,'compatible':True,'network_sha256':network['network_sha256'],'network_compatible':True,'cpu_checked':req['live']=='1'}
+ return {'boot_id':b,'capabilities_sha256':cap,'compare_sha256':sha(compared), 'qemu_version':version,'qemu_package':pkg,'libvirt_version':libvirt,'compatible':True,'network_sha256':network['network_sha256'],'network_compatible':True,'cpu_checked':True}
 def main():
  global DEADLINE
  DEADLINE=time.monotonic()+18
@@ -523,7 +524,7 @@ def collect(request, observe=ssh_observe, now=time.time):
                            "network_compatible", "cpu_checked"}
             and target["compatible"] is True and canonical_uuid(target["boot_id"])
             and target["network_compatible"] is True
-            and target["cpu_checked"] is (request["LIVE"] == "1"), "TARGET_RESULT")
+            and target["cpu_checked"] is True, "TARGET_RESULT")
     require(source["qemu_version"] == target["qemu_version"]
             and source["qemu_package"] == target["qemu_package"]
             and source["libvirt_version"] == target["libvirt_version"], "VERSION_BINDING")
@@ -537,12 +538,11 @@ def collect(request, observe=ssh_observe, now=time.time):
                   SOURCE_LIBVIRT_VERSION=source["libvirt_version"], TARGET_LIBVIRT_VERSION=target["libvirt_version"],
                   COMPARE_SHA256=target["compare_sha256"], SOURCE_NETWORK_SHA256=source["network_sha256"],
                   TARGET_NETWORK_SHA256=target["network_sha256"], NETWORK_COMPATIBLE="1",
-                  CPU_CHECKED=request["LIVE"], COMPATIBLE="1")
+                  CPU_CHECKED="1", COMPATIBLE="1")
     for field in ("SOURCE_DOMAIN_SHA256", "SOURCE_CPU_SHA256", "TARGET_CAPABILITIES_SHA256",
                   "SOURCE_NETWORK_SHA256", "TARGET_NETWORK_SHA256"):
         require(re.fullmatch(r"[0-9a-f]{64}", values[field]), "RESULT_DIGEST")
-    require((request["LIVE"] == "1" and re.fullmatch(r"[0-9a-f]{64}", values["COMPARE_SHA256"]))
-            or (request["LIVE"] == "0" and values["COMPARE_SHA256"] == ""), "RESULT_CPU_CHECK")
+    require(re.fullmatch(r"[0-9a-f]{64}", values["COMPARE_SHA256"]), "RESULT_CPU_CHECK")
     values["SEMANTIC_SHA256"] = semantic_sha256(values)
     values["ISSUED_AT"] = str(int(now()))
     root = ET.Element("ONEDRS_CPU_PROOF")

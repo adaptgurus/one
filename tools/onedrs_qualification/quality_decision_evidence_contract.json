@@ -1,0 +1,92 @@
+{
+  "bounds": {
+    "free_space_floor": "max(64 MiB, 1% of evidence filesystem total bytes), using available bytes for the service user; no outer-DC3 15-GiB assumption",
+    "max_config_bytes": 1048576,
+    "max_files_per_record": 12,
+    "max_input_bytes": 16777216,
+    "max_metadata_bytes": 1048576,
+    "max_records": 4096,
+    "max_report_bytes": 16777216,
+    "max_result_bytes": 16777216,
+    "retention": "No automatic deletion. Full/unavailable stores refuse only the affected new ordinary optimization.",
+    "store_budget": "min(512 MiB, 5% of the evidence filesystem total bytes), checked under the shared native store lock before every file creation"
+  },
+  "correlation": "Per-admission-nonce directory. input.json binds native instance, process, member machine-id/boot-id, cluster, request nonce when checked, template digest, input digest and captured clock. ONE_DRS_ADMISSION and request bytes are checked against exact C++ retained pre-insertion input.",
+  "custody": [
+    "Descriptor-relative O_NOFOLLOW directory traversal, protected ancestors, final root and record directories exact effective-owner 0700.",
+    "Evidence regular files exact owner 0600 and one link; no symlink, hardlink, writable-ancestor, duplicate-name or unexpected-entry acceptance.",
+    "Shared bounded nonblocking flock serializes file accounting and writes. Exclusive names, per-file fsync and directory fsync; no overwrite or cleanup after partial failure.",
+    "Production root fixed in both languages; temporary root injection is confined to direct source-test constructors, never process environment or public protocol."
+  ],
+  "files": {
+    "complete.json": "Hashes/sizes of every required stage; RESULT_PREPARED or FAILED only. Never claims native plan acceptance, execution or production qualification.",
+    "config.bin": "Exact bounded bytes from the single read actually passed to YAML.",
+    "decision.json": "Actual build_optimizer decision_unix_seconds and effective config/criteria/migration budgets/cooldown observations; actual running interpreter, entrypoint, solver executable or already-loaded COINMP library, selected imported module files and dependency versions. The separate runtime.python_runtime_image binds the actual loaded libpython or static Python API image.",
+    "failure.json": "Private original failure type/reason/stage when durable write remains possible; no raw exception in public logs.",
+    "input.bin": "Exact native pre-binding scheduler bytes. Private; never a public PLAN field or log.",
+    "input.complete": "SHA256 of exact input.json, published last after fsync of input files.",
+    "input.json": "C++ producer metadata and native build/instance/member identity.",
+    "optimizer.claim": "Exclusive once-only MAD claim, actual optimizer member machine-id/boot-id and process start ticks. Retained on interruption; never resumed or replayed.",
+    "placements.json": "Current and proposed native Allocation values plus optional actual optimizer.benefit_decision. Null means no native benefit decision exists in this source; no computed substitute.",
+    "result.xml": "Exact prepared native result XML, retained before stdout publication.",
+    "solver-report.txt": "Unchanged complete ILPOptimizer.report() including objective expression/value and constraints."
+  },
+  "native_base": "6a5fdf16e4848d1b258e36095698230bea75d3c1",
+  "production_ready": false,
+  "qualification_plan": [
+    "Real C++ prepare and Python consume/complete across one temporary private root; exact byte/digest/correlation and duplicate claim tests.",
+    "Positive solved/no-action/error paths using source/native fixtures and actual native optimizer test dependencies.",
+    "Negative identities, config single-read mutation, solver/runtime change, files/custody/budget/exhaustion and fsync/write failures; never stdout recommendation on incomplete record.",
+    "Subprocess SIGKILL between native input and final completion, restart reads and no replay; concurrent claim race.",
+    "Package state-directory/tmpfiles source contract plus temporary-root directory creation qualification, no /var/lib/one runtime mutation.",
+    "Native translation-unit/build wiring and adjacent checked-planning/optimizer tests; retain original and corrected regression evidence."
+  ],
+  "qualification_scope": {
+    "installed_member_interpreter": "Separately observed Python3.12.16 SHA256 983b406dad6e70298545662a3f65ac97b35643fa8d9276c31c8717673d4f5123; exact capsule qualification is a separate successor receipt, not implied by3.12.14 source tests.",
+    "live_native_rpc_calls": 0,
+    "live_optimizer_runs": 0,
+    "loaded_python_image_successor_parent": "d1e11cf115be75cdf4b77f0fde8fccbf9f9d7086",
+    "native_component": "Actual C++ Store.prepare fixture links and executes; changed SchedulerManagerDriver and OneDRSAdmission translation units pass syntax compilation. Full native package build/deploy/signing is separate.",
+    "observed_fresh_import_inventory": {
+      "file_bytes": 3701878,
+      "modules": 127
+    },
+    "packaging": "Exact tmpfiles252 offline creation and repeated creation,0700 serviceUID/GID9869, actual C++ and Python custody component use as serviceUID, existing0750 parent and unrelated bytes preserved. Actual systemd service start/sandbox remains a deployment gate.",
+    "private_source_interpreter": "Management DC3 /usr/bin/python3.12, Python3.12.14, SHA256 1c7d2779938ef3f45cd850119a8655af4c37eaec06b45e3a2e314928a3c3b972",
+    "production_credit": false
+  },
+  "root": "/var/lib/one/onedrs-quality",
+  "root_lifecycle": "Package tmpfiles plus systemd StateDirectory=one/onedrs-quality, 0700 oneadmin:oneadmin; production entry points have no caller, CLI, environment or template path override.",
+  "runtime_identity": {
+    "bytecode_policy": "The optimize entrypoint sets sys.dont_write_bytecode=True immediately after import sys, before native/dependency imports. This prevents writes; it does not disable reading existing Python caches.",
+    "max_module_file_bytes": 16777216,
+    "max_modules": 256,
+    "max_total_module_bytes": 67108864,
+    "module_inventory_growth_or_mutation": "Refuse recommendation if selected imported module membership or file identities change across the observation window.",
+    "module_prefixes": [
+      "lib",
+      "pulp",
+      "xsdata",
+      "yaml",
+      "typing_extensions"
+    ],
+    "python_runtime_image": "Resolve the existing ctypes.pythonapi.Py_GetVersion symbol into one executable kernel mapping without calling it or loading another runtime. Retain the actual loaded image device/inode/hash and recheck after solve and before completion; a static interpreter is represented by its executable image.",
+    "scope": "Protected imported module files observed before solve and rechecked after solve and before completion. Historical loaded Python code objects are not attested. The protected signed release/runtime manifest remains authoritative.",
+    "solver_identity": "Hash the configured executable, or resolve an existing COINMP CoinGetVersionStr symbol into a unique executable kernel mapping and bind the undeleted file by device/inode and bytes; no new DLL load or solver version execution."
+  },
+  "schema": "one-drs-private-decision-evidence/v1",
+  "semantics": [
+    "C++ prepare hook is only in ordinary SchedulerManagerDriver::optimize after bind_input and before transport insertion/dispatch. PLACE and explicit_move remain unchanged.",
+    "A failed pre-dispatch retention abandons only the exact unused native input correlation to avoid filling the process-local 128-entry map; it does not acquire, clear or retry any lease or action.",
+    "The MAD accepts only a matching pre-created native record and an exclusive claim; no input or binding reconstruction can fabricate missing native custody.",
+    "Capture the actual config read and decision clock used by the optimizer; no independent post-decision config reload or guessed timestamp.",
+    "Capture actual solver, running Python binary, entrypoint and bounded selected imported module file identities without additional solver command execution; recheck after solve and before completion.",
+    "Persist full report, placements, result and final manifest before writing the response. Storage/custody failure yields the existing bound native error, never a recommendation fallback.",
+    "SIGKILL or torn stage leaves missing/invalid completion evidence and the permanent claim; classify incomplete/UNKNOWN and preserve original bytes. No daemon, automatic replay, cleanup or evidence pruning.",
+    "Acceptance/generation remains solely the existing native proof and later authoritative Plan readback. Private receipt correlation is observation, never authority.",
+    "Compare actual optimizer machine-id and boot-id to native metadata at claim and completion. Native PID is historical only; native instance/admission still governs restart authority.",
+    "Both FAILED and RESULT_PREPARED completion require every present stage to match its successfully durable expected hash and size. A torn, unexpected or mutated stage remains incomplete/UNKNOWN; no completion manifest is rebound to changed bytes."
+  ],
+  "source_only": true,
+  "source_parent": "5e2eb49664074f2e5ba82930f2404abde283ce01"
+}

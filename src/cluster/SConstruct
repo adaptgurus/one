@@ -25,6 +25,7 @@ source_files=[
     'ClusterPool.cc',
     'Cluster.cc',
     'OneDRSAutomation.cc',
+    'OneDRSAutomationRuntime.cc',
     'ClusterTemplate.cc'
 ]
 

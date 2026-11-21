@@ -365,7 +365,13 @@ bool owner_change(const State& state, const std::string& table,
            old_projection == new_projection;
 }
 
-struct PendingInput { InputBinding binding; std::chrono::steady_clock::time_point created; };
+struct PendingInput
+{
+    InputBinding binding;
+    std::chrono::steady_clock::time_point created;
+    std::string automation_qualification_sha256;
+    bool unpublishable_response = false;
+};
 std::map<std::string, PendingInput> inputs;
 }
 
@@ -540,7 +546,9 @@ std::string Proof::to_xml() const
 {
     if (!present()) return "";
     return "<ADMISSION_PROOF>" + input.to_xml("INPUT") + tag("PROTECTION", protection) +
-        tag("OUTCOME_SHA256", outcome_sha256) + tag("STEPS", steps) + "</ADMISSION_PROOF>";
+        tag("OUTCOME_SHA256", outcome_sha256) + tag("STEPS", steps) +
+        (automation_qualification_sha256.empty() ? std::string() :
+         tag("AUTOMATION_QUALIFICATION_SHA256", automation_qualification_sha256)) + "</ADMISSION_PROOF>";
 }
 bool Proof::from_xml(const std::string& body, std::string& error)
 {
@@ -548,7 +556,11 @@ bool Proof::from_xml(const std::string& body, std::string& error)
     if (body.empty()) return true;
     ObjectXML xml;
     if (xml.update_from_str(body) != 0) { error = "Invalid native admission proof XML"; return false; }
-    if (xml.count_nodes("/ADMISSION_PROOF/*") != 4 || xml.count_nodes("/ADMISSION_PROOF/INPUT/*") != 6)
+    const int qualified = xml.count_nodes("/ADMISSION_PROOF/AUTOMATION_QUALIFICATION_SHA256");
+    if (qualified > 1 || xml.count_nodes("/ADMISSION_PROOF/*") != 4 + qualified ||
+        xml.count_nodes("/ADMISSION_PROOF/INPUT/*") != 6 ||
+        xml.count_nodes("/ADMISSION_PROOF/AUTOMATION_QUALIFICATION_SHA256/*") != 0 ||
+        xml.count_nodes("/ADMISSION_PROOF/AUTOMATION_QUALIFICATION_SHA256/@*") != 0)
     { error = "Unexpected native admission proof fields"; return false; }
     for (const auto key : {"NONCE", "EPOCH", "INPUT_SHA256", "INSTANCE", "MODE", "RESOURCE_ID"})
         if (xml.count_nodes(std::string("/ADMISSION_PROOF/INPUT/") + key) != 1)
@@ -566,13 +578,17 @@ bool Proof::from_xml(const std::string& body, std::string& error)
     rc += xml.xpath(protection, "/ADMISSION_PROOF/PROTECTION", "");
     rc += xml.xpath(outcome_sha256, "/ADMISSION_PROOF/OUTCOME_SHA256", "");
     rc += xml.xpath(steps, "/ADMISSION_PROOF/STEPS", -1);
+    if (qualified)
+        rc += xml.xpath(automation_qualification_sha256,
+                       "/ADMISSION_PROOF/AUTOMATION_QUALIFICATION_SHA256", "");
     if (rc || !sha(input.nonce) || !sha(input.epoch) || !sha(input.input_sha256) ||
         !sha(input.instance) || !sha(outcome_sha256) || input.resource_id < -1 ||
         (input.mode != "PLACE" && input.mode != "OPTIMIZE") ||
         (input.mode == "PLACE" && input.resource_id != -1) ||
         (input.mode == "OPTIMIZE" && input.resource_id < 0) ||
         (protection != "PROTECTED" && protection != "DEGRADED_RECOVERY" && protection != "UNPROTECTED") ||
-        steps < 0 || steps > MAX_ACTIONS)
+        steps < 0 || steps > MAX_ACTIONS ||
+        (qualified && (input.mode != "OPTIMIZE" || !sha(automation_qualification_sha256))))
     { error = "Malformed native admission proof identity"; return false; }
     error.clear();
     return true;
@@ -593,7 +609,8 @@ int capture_start(std::string& epoch, std::string& error)
 }
 
 int bind_input(const std::string& mode, int resource_id, const std::string& epoch,
-               const std::string& native_input, InputBinding& binding, std::string& error)
+               const std::string& native_input, InputBinding& binding, std::string& error,
+               const std::string& automation_qualification_sha256)
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
     std::string actual;
@@ -603,6 +620,9 @@ int bind_input(const std::string& mode, int resource_id, const std::string& epoc
     { error = "Native material facts changed while constructing scheduler input"; return STALE; }
     if ((mode != "PLACE" && mode != "OPTIMIZE") || (mode == "PLACE" ? resource_id != -1 : resource_id < 0))
     { error = "Invalid native scheduler transport identity"; return STALE; }
+    if (!automation_qualification_sha256.empty() &&
+        (mode != "OPTIMIZE" || !sha(automation_qualification_sha256)))
+    { error = "Invalid native optimizer qualification identity"; return STALE; }
     const auto now = std::chrono::steady_clock::now();
     for (auto it = inputs.begin(); it != inputs.end();)
     {
@@ -612,27 +632,78 @@ int bind_input(const std::string& mode, int resource_id, const std::string& epoc
     if (inputs.size() >= 128) { error = "Native scheduler input correlation limit reached"; return BUSY; }
     binding = {nonce(), epoch, one_util::sha256_digest(native_input), instance, mode, resource_id};
     if (!sha(binding.nonce)) { error = "Unable to create native input nonce"; return STORAGE_ERROR; }
-    inputs.emplace(binding.nonce, PendingInput{binding, now});
+    inputs.emplace(binding.nonce, PendingInput{binding, now, automation_qualification_sha256});
     return OK;
 }
 
+void abandon_input(const InputBinding& binding)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    const auto found = inputs.find(binding.nonce);
+    if (found != inputs.end() && found->second.binding.to_xml() == binding.to_xml())
+    {
+        inputs.erase(found);
+    }
+}
+
+void reject_unbound_qualified_optimizer_response(int resource_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    for (auto& entry : inputs)
+    {
+        auto& pending = entry.second;
+        if (pending.binding.mode == "OPTIMIZE" && pending.binding.resource_id == resource_id &&
+            !pending.automation_qualification_sha256.empty())
+            pending.unpublishable_response = true;
+    }
+}
+
 int accept_response(const std::string& mode, int resource_id, const Proof& proof,
-                    const std::string& outcome, std::string& error)
+                    const std::string& outcome, std::string& error,
+                    const std::function<bool(const std::string&, std::string&)>& verify_qualification)
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
     State state;
     int rc = current(state, error);
     if (rc) return rc;
     const auto found = inputs.find(proof.input.nonce);
-    if (found == inputs.end()) { error = "Native optimizer response has no current input binding"; return STALE; }
+    if (found == inputs.end())
+    {
+        if (mode == "OPTIMIZE" && verify_qualification)
+            reject_unbound_qualified_optimizer_response(resource_id);
+        error = "Native optimizer response has no current input binding";
+        return STALE;
+    }
     const auto binding = found->second.binding;
+    if (verify_qualification && (binding.mode != mode || binding.resource_id != resource_id))
+    {
+        // A malformed ordinary transport cannot consume another resource's
+        // original. Its own qualified inputs are ambiguous, so retain them
+        // without allowing a later result to publish silently.
+        if (mode == "OPTIMIZE") reject_unbound_qualified_optimizer_response(resource_id);
+        error = "Native optimizer response belongs to another transport resource";
+        return STALE;
+    }
+    const auto expected_qualification = found->second.automation_qualification_sha256;
+    const bool unpublishable = found->second.unpublishable_response;
     const bool expired = std::chrono::steady_clock::now() - found->second.created > std::chrono::minutes(15);
     inputs.erase(found); // a response correlation is consumed once, including a stale response
-    if (expired || state.phase != "STABLE" || state.action_state != "NONE" || state.lease_state == "ACTIVE" ||
+    if (unpublishable || expired || state.phase != "STABLE" || state.action_state != "NONE" || state.lease_state == "ACTIVE" ||
         proof.input.to_xml() != binding.to_xml() || binding.mode != mode || binding.resource_id != resource_id ||
         binding.epoch != state.epoch || binding.instance != instance ||
-        !sha(outcome) || outcome != proof.outcome_sha256)
+        !sha(outcome) || outcome != proof.outcome_sha256 ||
+        proof.automation_qualification_sha256 != expected_qualification)
     { error = "Native optimizer response is stale or does not bind the emitted action outcome"; return STALE; }
+    if (!expected_qualification.empty() && !verify_qualification)
+    {
+        error = "Native qualified optimizer response requires current runtime and policy verification";
+        return PROOF_REQUIRED;
+    }
+    if (verify_qualification && !verify_qualification(expected_qualification, error))
+    {
+        if (error.empty()) error = "Native optimizer qualification is no longer current";
+        return STALE;
+    }
     return OK;
 }
 

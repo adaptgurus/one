@@ -73,11 +73,11 @@ def source_profile(nics=None):
                 bridge_mtus={n["BRIDGE"]: "1450" for n in nics})
 
 
-def target_profile(live=True):
+def target_profile():
     return dict(boot_id=TARGET_BOOT, capabilities_sha256="c" * 64,
-                compare_sha256="d" * 64 if live else "", qemu_version="10.1.0",
+                compare_sha256="d" * 64, qemu_version="10.1.0",
                 qemu_package="reviewed-build", libvirt_version="11.10.0", compatible=True,
-                network_sha256="f" * 64, network_compatible=True, cpu_checked=live)
+                network_sha256="f" * 64, network_compatible=True, cpu_checked=True)
 
 
 class CollectorTests(unittest.TestCase):
@@ -176,17 +176,17 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaises(collector.Unqualified):
             collector.bounded_process([sys_executable(), "-c", "import time;time.sleep(1)"], b"", time.monotonic()+0.05, 32)
 
-    def test_cold_receipt_requires_network_without_claiming_cpu_compare(self):
+    def test_cold_receipt_requires_network_and_cpu_comparison(self):
         def observe(host, data, deadline):
-            return source_profile() if data["action"] == "SOURCE" else target_profile(False)
+            return source_profile() if data["action"] == "SOURCE" else target_profile()
         values = {x.tag: x.text or "" for x in ET.fromstring(collector.collect(request(live="0"), observe))}
-        self.assertEqual(values["CPU_CHECKED"], "0")
-        self.assertEqual(values["COMPARE_SHA256"], "")
+        self.assertEqual(values["CPU_CHECKED"], "1")
+        self.assertEqual(values["COMPARE_SHA256"], "d" * 64)
         self.assertEqual(values["NETWORK_COMPATIBLE"], "1")
-        for bad in (dict(network_compatible=False), dict(compare_sha256="d" * 64), dict(cpu_checked=True)):
+        for bad in (dict(network_compatible=False), dict(compare_sha256=""), dict(cpu_checked=False)):
             def unavailable(host, data, deadline):
                 if data["action"] == "SOURCE":return source_profile()
-                value=target_profile(False);value.update(bad);return value
+                value=target_profile();value.update(bad);return value
             with self.subTest(bad=bad), self.assertRaises(collector.Unqualified):
                 collector.collect(request(live="0"), unavailable)
 
@@ -433,17 +433,17 @@ class RemoteReadOnlyTests(unittest.TestCase):
             self.assertTrue(result["network_compatible"])
         self.assertEqual(len(source["network_sha256"]),64)
 
-    def test_cold_checks_network_and_versions_without_cpu_compare(self):
+    def test_cold_checks_network_versions_and_actual_cpu_comparison(self):
         req=self.req("SOURCE");req["live"]="0";source=self.observe(req)
         target=copy.deepcopy(req);target.update(action="TARGET",source=source)
         result=self.observe(target)
         self.assertTrue(result["network_compatible"])
-        self.assertFalse(result["cpu_checked"])
-        self.assertEqual(result["compare_sha256"],"")
-        self.assertFalse(any(x[0][0]=="hypervisor-cpu-compare" for x in self.calls))
+        self.assertTrue(result["cpu_checked"])
+        self.assertEqual(result["compare_sha256"],hashlib.sha256(b"CPU is compatible\n").hexdigest())
+        self.assertEqual(sum(x[0][0]=="hypervisor-cpu-compare" for x in self.calls),1)
         self.ns["bridge"] = lambda name: (_ for _ in ()).throw(self.ns["Refused"]("BRIDGE_NOT_UP"))
         with self.assertRaises(self.ns["Refused"]):self.observe(target)
-        self.assertFalse(any(x[0][0]=="hypervisor-cpu-compare" for x in self.calls))
+        self.assertEqual(sum(x[0][0]=="hypervisor-cpu-compare" for x in self.calls),1)
 
     def test_positive_and_absent_native_mtu_bind_actual_both_hosts(self):
         for native_mtu in ("1450","0"):

@@ -346,11 +346,13 @@ bool verify(const Request& request,const std::string& proof,long long started,lo
        !integer(fields["SOURCE_DOMAIN_ID"],domain)||domain<=0||
        !uuid(fields["SOURCE_BOOT_ID"])||!uuid(fields["TARGET_BOOT_ID"])||
        fields["CPU_MODE"]!="custom"||fields["COMPATIBLE"]!="1"||
-       fields["NETWORK_COMPATIBLE"]!="1"||fields["CPU_CHECKED"]!=(request.live?"1":"0")||
+       fields["NETWORK_COMPATIBLE"]!="1"||fields["CPU_CHECKED"]!="1"||
        (fields["ARCH"]!="x86_64"&&fields["ARCH"]!="aarch64"))return false;
     for(const auto& field:{"SOURCE_DOMAIN_SHA256","SOURCE_CPU_SHA256","TARGET_CAPABILITIES_SHA256","SOURCE_NETWORK_SHA256","TARGET_NETWORK_SHA256","SEMANTIC_SHA256"})
         if(!hex(fields[field],64))return false;
-    if(request.live?!hex(fields["COMPARE_SHA256"],64):!fields["COMPARE_SHA256"].empty())return false;
+    // The native cold path does not rewrite the VM's custom CPU. Version and
+    // machine identity alone cannot authorize that CPU on another hypervisor.
+    if(!hex(fields["COMPARE_SHA256"],64))return false;
     const auto& emulator=fields["EMULATOR"];
     if(emulator!="/usr/libexec/qemu-kvm"&&emulator!="/usr/bin/qemu-kvm"&&
        emulator!="/usr/bin/qemu-system-x86_64"&&emulator!="/usr/bin/qemu-system-aarch64")return false;

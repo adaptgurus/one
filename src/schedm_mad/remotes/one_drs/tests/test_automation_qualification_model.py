@@ -60,7 +60,7 @@ class AutomationQualificationModelTests(unittest.TestCase):
         schema = ET.parse(repo / "share/doc/xsd/cluster.xsd")
         ns = {"xs": "http://www.w3.org/2001/XMLSchema"}
         node = schema.find(".//xs:element[@name='ONE_DRS_AUTOMATION_QUALIFICATION']", ns)
-        names = [n.attrib["name"] for n in node.findall("xs:complexType/xs:sequence/xs:element", ns)]
+        names = [n.attrib["name"] for n in node.findall(".//xs:element", ns)]
         self.assertEqual(names, [f.metadata["name"] for f in dataclasses.fields(Cluster.OneDrsAutomationQualification)])
 
 
