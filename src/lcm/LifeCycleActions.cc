@@ -2732,6 +2732,7 @@ void LifeCycleManager::trigger_updatesg(int sgid)
                         case VirtualMachine::BOOT_UNDEPLOY_FAILURE:
                         case VirtualMachine::BOOT_STOPPED_FAILURE:
                         case VirtualMachine::MIGRATE:
+                        case VirtualMachine::CHECKED_MIGRATE_PENDING:
                         case VirtualMachine::HOTPLUG_NIC:
                         case VirtualMachine::HOTPLUG_NIC_POWEROFF:
                         case VirtualMachine::UNKNOWN:
