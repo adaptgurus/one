@@ -153,6 +153,15 @@ bool read_only_ready();
 // Compare two tokens around all native RO reads; changed/unavailable is UNKNOWN.
 bool read_only_snapshot_token(std::string& token);
 
+// Native move journal metadata only. The key is generated from native VM/nonce
+// identity, never supplied SQL or an arbitrary system-attribute name. The caller
+// holds its Journal lock and has validated the canonical receipt. This performs
+// exact previous-body comparison, first insert/later update through SystemDB's
+// durable database, and readback under the existing low guard. It does not grant
+// a plan/action lease or exclude generic SystemDB writes from material admission.
+bool persist_move_journal(int vm_id, const std::string& archive_nonce,
+                          const std::string& expected, const std::string& body);
+
 // A native caller may retain an already-observed coherent token while publishing
 // only its own plan/journal and acquiring the existing admission lease. Acquire
 // after every object lock and the move-journal lock; never take object locks or

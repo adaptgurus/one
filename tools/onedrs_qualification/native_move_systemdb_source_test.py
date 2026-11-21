@@ -1,0 +1,224 @@
+#!/usr/bin/python3
+"""Real SystemDB/SQLite and exact selected admission+Journal source qualification.
+
+The standalone executable uses the actual production SystemDB, SqlDB, SqliteDB,
+ObjectXML and Journal implementations. It extracts unchanged admission state,
+mutation and raw-write bodies plus the reviewed typed persistence body. Only the
+Nebula singleton/leadership and final Raft transport are explicit test doubles.
+Separate executable invocations reopen durable SQLite files. No daemon, provider,
+network, real move, or replicated-consensus acceptance is claimed.
+"""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import time
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def function(text, signature):
+    start = text.index(signature)
+    end = text.index('\n}\n', start) + 3
+    return text[start:end]
+
+
+NEBULA = r'''
+#ifndef ONEDRS_SOURCE_SQL_NEBULA_H
+#define ONEDRS_SOURCE_SQL_NEBULA_H
+#include "SqlDB.h"
+#include "SystemDB.h"
+#include "ObjectXML.h"
+#include "NebulaLog.h"
+#include <ctime>
+struct RaftManager
+{
+    bool leader=true,solo=false;
+    unsigned long long term=7;
+    bool is_leader() const{return leader;}
+    bool is_solo() const{return solo;}
+    unsigned long long get_term() const{return term;}
+};
+class Nebula
+{
+    SystemDB* system=nullptr;
+    RaftManager raft;
+public:
+    static Nebula& instance(){static Nebula value;return value;}
+    void bind(SqlDB* db){delete system;system=new SystemDB(db);}
+    void unbind(){delete system;system=nullptr;}
+    RaftManager* get_raftm(){return &raft;}
+    int select_sys_attribute(const std::string& key,std::string& value)
+    {return system->select_sys_attribute(key,value);}
+    int insert_sys_attribute(const std::string& key,const std::string& value,std::string& error)
+    {return system->insert_sys_attribute(key,value,error);}
+    int update_sys_attribute(const std::string& key,const std::string& value,std::string& error)
+    {return system->update_sys_attribute(key,value,error);}
+    static const char* shared_db_version(){return "isolated-source-test";}
+    static const char* local_db_version(){return "isolated-source-test";}
+    static const char* version(){return "isolated-source-test";}
+    bool is_federation_slave() const{return false;}
+};
+#endif
+'''
+
+LOG = r'''
+#ifndef ONEDRS_SOURCE_SQL_LOG_H
+#define ONEDRS_SOURCE_SQL_LOG_H
+#include <sstream>
+#include <string>
+#include <unistd.h>
+#include <csignal>
+struct Log{enum MessageType{INFO,ERROR,DDEBUG,WARNING};};
+struct NebulaLog
+{
+    template<class T>static void log(const char*,Log::MessageType,const T&){}
+    template<class T>static void error(const char*,const T&){}
+};
+#endif
+'''
+
+PREAMBLE = r'''
+#include "OneDRSAdmission.h"
+#include "Nebula.h"
+#include "NebulaUtil.h"
+#include "Callbackable.h"
+#include "ObjectXML.h"
+#include "SqlDB.h"
+#include <openssl/rand.h>
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cctype>
+#include <map>
+#include <mutex>
+#include <regex>
+#include <set>
+#include <vector>
+namespace one_drs_admission
+{
+namespace
+{
+'''
+
+
+def selected(text):
+    globals_ = text[text.index('constexpr const char* RECORD'):text.index('bool same_action(')]
+    mutation = text[text.index('struct MutationScope::Impl'):text.index('\nnamespace\n{\nMutationScope::Impl* outer')]
+    bodies = [PREAMBLE, globals_, '\n}\n', function(text, 'void enable(SqlDB* db)'),
+              mutation, '\nnamespace\n{\n', function(text, 'MutationScope::Impl* outer()'),
+              function(text, 'bool material_begin('), '\n}\n',
+              function(text, 'int capture_start('),
+              function(text, 'bool read_only_ready()'),
+              function(text, 'bool read_only_snapshot_token('),
+              function(text, 'bool persist_move_journal('),
+              function(text, 'int raw_write('),
+              '\nbool test_poisoned(){return poisoned;}\n}\n']
+    return '\n'.join(bodies)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--source', type=Path, required=True)
+    ap.add_argument('--reference', type=Path, required=True)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--old-backend', action='store_true')
+    args = ap.parse_args()
+    source, reference, out = args.source.resolve(), args.reference.resolve(), args.out.resolve()
+    assert not out.exists()
+    assert out.parent.is_dir() and out.parent.stat().st_uid == os.geteuid()
+    assert os.statvfs(out.parent).f_bavail * os.statvfs(out.parent).f_frsize >= 1024**3
+    text = (source / 'src/schedm/OneDRSAdmission.cc').read_text()
+    baseline = (reference / 'src/schedm/OneDRSAdmission.cc').read_text()
+    # The fallback is tested exactly and is not globally relaxed for this fix.
+    assert function(text, 'int raw_write(') == function(baseline, 'int raw_write(')
+    logdb = (reference / 'src/sql/LogDB.cc').read_text()
+    assert 'return one_drs_admission::raw_write(this, cmd, [&]() { return _exec_wr_untracked(cmd, federated); });' in logdb
+    out.mkdir(mode=0o700)
+    stub = out / 'explicit-test-doubles'
+    stub.mkdir(mode=0o700)
+    (stub / 'Nebula.h').write_text(NEBULA)
+    (stub / 'NebulaLog.h').write_text(LOG)
+    generated = out / 'selected_admission.cc'
+    generated.write_text(selected(text))
+    journal = (reference if args.old_backend else source) / 'src/schedm/OneDRSMoveJournal.cc'
+    test = Path(__file__).with_name('native_move_systemdb_test.cc')
+    result = {'status': 'FAIL_SOURCE_SQL_RETAINED',
+        'scope': 'REAL_SYSTEMDB_SQLITE_PRODUCTION_JOURNAL_AND_SELECTED_ADMISSION_SOURCE_ONLY',
+        'old_native_backend_selected': args.old_backend,
+        'native_daemon_execution': False, 'replicated_raft_credit': False,
+        'provider_calls': 0, 'steps': [],
+        'source_pins': {str(p): sha(p) for p in [journal, source / 'src/schedm/OneDRSAdmission.cc',
+            source / 'include/OneDRSAdmission.h', reference / 'src/nebula/SystemDB.cc',
+            reference / 'src/sql/SqlDB.cc', reference / 'src/sql/SqliteDB.cc',
+            reference / 'src/xml/ObjectXML.cc', reference / 'src/common/NebulaUtil.cc',
+            reference / 'src/sql/LogDB.cc', test, Path(__file__)]},
+        'generated_admission_sha256': sha(generated), 'database_receipts': []}
+    started = time.monotonic()
+
+    def run(name, argv, timeout):
+        beginning = time.monotonic()
+        with (out / (name + '.stdout')).open('xb') as stdout, (out / (name + '.stderr')).open('xb') as stderr:
+            process = subprocess.run(argv, stdout=stdout, stderr=stderr, timeout=timeout,
+                                     env=dict(os.environ, LC_ALL='C', TZ='UTC'))
+        step = {'name': name, 'argv': [str(x) for x in argv], 'exit_code': process.returncode,
+            'duration_seconds': round(time.monotonic() - beginning, 3),
+            'stdout_sha256': sha(out / (name + '.stdout')), 'stderr_sha256': sha(out / (name + '.stderr'))}
+        result['steps'].append(step)
+        assert process.returncode == 0, name + ' failed; exact log retained'
+
+    try:
+        flags = ['g++', '-std=c++17', '-pthread', '-DSQLITE_DB', '-DGITVERSION="source-sql-test"',
+            '-O0', '-ffunction-sections', '-fdata-sections', '-I' + str(source / 'include'),
+            '-I' + str(reference / 'include'), '-I' + str(reference / 'src/parsers'),
+            '-I' + str(reference / 'src/rm/api'), '-I' + str(reference / 'src/rm/xml-rpc'), '-I/usr/include/libxml2']
+        objects = []
+        units = [('admission', generated, True), ('journal', journal, True),
+                 ('systemdb', reference / 'src/nebula/SystemDB.cc', True),
+                 ('sqldb', reference / 'src/sql/SqlDB.cc', True),
+                 ('sqlite', reference / 'src/sql/SqliteDB.cc', True),
+                 ('xml', reference / 'src/xml/ObjectXML.cc', False),
+                 ('util', reference / 'src/common/NebulaUtil.cc', False), ('test', test, True)]
+        for name, path, doubles in units:
+            obj = out / (name + '.o')
+            command = flags[:]
+            if doubles:
+                command.insert(1, '-I' + str(stub))
+            run('compile-' + name, command + ['-c', str(path), '-o', str(obj)], 45)
+            objects.append(str(obj))
+        binary = out / 'native-move-systemdb-test'
+        run('link', ['g++', '-pthread', *objects, '-Wl,--gc-sections', '-lxml2', '-lsqlite3',
+            '-lcrypto', '-lssl', '-lcrypt', '-o', str(binary)], 30)
+        cases = [('first', 'main'), ('restart_unknown', 'main'), ('restart_settled', 'main'),
+            ('archive', 'archive'), ('archive_restart', 'archive'), ('insert_fail', 'insert-failure'),
+            ('lost_ack', 'lost-ack'), ('lost_ack_restart', 'lost-ack'),
+            ('archive_fail', 'archive-failure'), ('archive_fault_restart', 'archive-failure'),
+            ('archive_readback_fail', 'archive-readback'), ('archive_fault_restart', 'archive-readback'),
+            ('hot_update_fail', 'hot-index-failure'), ('archive_fault_restart', 'hot-index-failure'),
+            ('concurrent', 'concurrent')]
+        for index, (mode, database) in enumerate(cases):
+            path = out / (database + '.sqlite')
+            run(str(index).zfill(2) + '-' + mode, [str(binary), mode, str(path)], 45)
+            result['database_receipts'].append({'case': mode, 'path': str(path), 'sha256': sha(path)})
+        result['status'] = 'PASS_SOURCE_SQL_SYSTEMDB_JOURNAL_NO_DAEMON_CREDIT'
+    except Exception as error:
+        result['error'] = str(error)
+    finally:
+        result['duration_seconds'] = round(time.monotonic() - started, 3)
+        result['passed_checks'] = sum(p.read_text().count('\nPASS ') + int(p.read_text().startswith('PASS '))
+                                      for p in out.glob('*.stdout'))
+        p = out / 'result.json'
+        with p.open('x') as stream:
+            json.dump(result, stream, sort_keys=True, indent=2)
+            stream.write('\n')
+        print(json.dumps({'status': result['status'], 'path': str(p), 'sha256': sha(p),
+            'passed_checks': result['passed_checks'], 'error': result.get('error')}), flush=True)
+    assert result['status'].startswith('PASS_'), 'Source SQL failure retained'
+
+
+if __name__ == '__main__':
+    main()

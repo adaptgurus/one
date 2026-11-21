@@ -1505,6 +1505,55 @@ struct SnapshotGuard::Impl
 SnapshotGuard::SnapshotGuard(const std::string& expected):impl(new Impl(expected)){}
 SnapshotGuard::~SnapshotGuard()=default;
 bool SnapshotGuard::ready() const{return impl->valid;}
+
+bool persist_move_journal(int vm_id, const std::string& archive_nonce,
+                          const std::string& expected, const std::string& body)
+{
+    const bool archive = !archive_nonce.empty();
+    if (vm_id < 0 || (archive && !sha(archive_nonce)) || body.empty() ||
+        body.size() > 16 * 1024 * 1024 || expected.size() > 16 * 1024 * 1024 ||
+        body.find("<!") != std::string::npos || body.find('\0') != std::string::npos)
+        return false;
+    const std::string root = archive
+        ? (body.compare(0, 13, "<MOVE_RECORD>") == 0 ? "MOVE_RECORD" : "ONEDRS_MOVE_REFUSAL")
+        : "ONEDRS_MOVE_JOURNAL";
+    const std::string opening = '<' + root + '>', closing = "</" + root + '>';
+    if (body.compare(0, opening.size(), opening) != 0 || body.size() < closing.size() ||
+        body.compare(body.size() - closing.size(), closing.size(), closing) != 0)
+        return false;
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    auto& nebula = Nebula::instance();
+    auto raft = nebula.get_raftm();
+    if (!enabled.load() || !database || poisoned || !raft ||
+        (!raft->is_leader() && !raft->is_solo())) return false;
+    const auto term = raft->get_term();
+    const std::string name = "ONE_DRS_MOVE_V1_" + std::to_string(vm_id) +
+        (archive ? "_NONCE_" + archive_nonce : "");
+    std::string previous, error;
+    if (nebula.select_sys_attribute(name, previous) != 0) return false;
+    // Archives are insert-once. An exact durable copy after a crash is reusable;
+    // a different original receipt is never overwritten or treated as absent.
+    if (archive && !previous.empty()) return previous == body;
+    if (previous != expected) return false;
+    int rc;
+    {
+        // This one native-generated journal key is metadata, not pool material.
+        // No callback or generic attribute writer runs inside this private scope.
+        Bypass journal_metadata;
+        rc = previous.empty() ? nebula.insert_sys_attribute(name, body, error)
+                              : nebula.update_sys_attribute(name, body, error);
+    }
+    std::string actual;
+    if (rc != 0 || nebula.select_sys_attribute(name, actual) != 0 || actual != body ||
+        raft->get_term() != term || (!raft->is_leader() && !raft->is_solo()))
+    {
+        // The caller retains its original uncertain claim and cannot authorize
+        // a driver. Close this process's admission too if persistence is unclear.
+        poisoned = true;
+        return false;
+    }
+    return true;
+}
 }
 
 namespace one_drs_admission

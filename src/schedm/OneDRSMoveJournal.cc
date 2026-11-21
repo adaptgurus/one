@@ -1,5 +1,6 @@
 #include "OneDRSMove.h"
 #include "OneDRSMoveXML.h"
+#include "OneDRSAdmission.h"
 #include "Nebula.h"
 #include "NebulaUtil.h"
 #include "ObjectXML.h"
@@ -74,25 +75,27 @@ std::string serialize(const std::vector<Record>& records,const std::vector<Refus
 JournalBackend native_backend(int vid)
 {
     const auto name="ONE_DRS_MOVE_V1_"+std::to_string(vid);
+    const auto observed=std::make_shared<std::string>();
     return {
-        [name](std::string& out){out.clear();return Nebula::instance().select_sys_attribute(name,out)==0;},
-        [name](const std::string& body)
+        [name,observed](std::string& out)
         {
-            std::string error,actual;
-            return Nebula::instance().update_sys_attribute(name,body,error)==0&&
-                Nebula::instance().select_sys_attribute(name,actual)==0&&actual==body;
+            out.clear();
+            if(Nebula::instance().select_sys_attribute(name,out)!=0)return false;
+            *observed=out;return true;
+        },
+        [vid,observed](const std::string& body)
+        {
+            if(!one_drs_admission::persist_move_journal(vid,"",*observed,body))return false;
+            *observed=body;return true;
         },
         [name](const std::string& nonce,std::string& out)
         {
             out.clear();return hex(nonce,64)&&
                 Nebula::instance().select_sys_attribute(name+"_NONCE_"+nonce,out)==0;
         },
-        [name](const std::string& nonce,const std::string& body)
+        [vid](const std::string& nonce,const std::string& body)
         {
-            std::string error,previous;
-            if(!hex(nonce,64)||Nebula::instance().select_sys_attribute(name+"_NONCE_"+nonce,previous)!=0)return false;
-            if(!previous.empty())return previous==body;
-            return Nebula::instance().update_sys_attribute(name+"_NONCE_"+nonce,body,error)==0;
+            return hex(nonce,64)&&one_drs_admission::persist_move_journal(vid,nonce,"",body);
         }
     };
 }
