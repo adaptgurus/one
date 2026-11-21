@@ -1,4 +1,5 @@
 #include "OneDRSMove.h"
+#include "OneDRSMoveAdmission.h"
 #include "OneDRSMoveCPU.h"
 #include "OneDRSMoveXML.h"
 #include "OneDRSAdmission.h"
@@ -468,6 +469,12 @@ bool checked(int vid,const std::string& expected,const std::string& raw,
     rejected_before_claim=false;
     MoveRequest request;
     if(vid<0||!sha(expected)||!request.from_xml(raw,error))return false;
+    CheckedAdmission admission(vid);
+    if(!admission.acquired())
+    {
+        error="Native move admission is already in progress; reconcile the original durable nonce";
+        return false;
+    }
     std::shared_ptr<Pending> pending;
     std::string refusal_code="CACHE_UNAVAILABLE";
     {
