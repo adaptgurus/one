@@ -27,6 +27,43 @@ require 'openssl'
 #-------------------------------------------------------------------------------
 class MonitorClient
 
+    # The monitor configuration contains the public PEM file verbatim. OpenSSL
+    # exports RSA public keys in either PKCS#1 or SubjectPublicKeyInfo form.
+    # Accept those two public encodings without changing the RSA key or the
+    # encryption used by pack. Reject private keys, extra frames and trailing DER.
+    def self.parse_public_key(pem)
+        invalid = 'Monitor public key must be one PKCS#1 or SPKI RSA public key'
+
+        raise ArgumentError, invalid unless pem.is_a?(String) && pem.bytesize <= 16_384
+
+        frame = /\A[ \t\r\n]*-----BEGIN (RSA PUBLIC KEY|PUBLIC KEY)-----[ \t\r\n]+([A-Za-z0-9+\/= \t\r\n]+?)[ \t\r\n]+-----END \1-----[ \t\r\n]*\z/.match(pem)
+        raise ArgumentError, invalid unless frame
+
+        body = frame[2].delete(" \t\r\n")
+        der = Base64.strict_decode64(body)
+        raise ArgumentError, invalid unless Base64.strict_encode64(der) == body
+
+        normalized = "-----BEGIN #{frame[1]}-----\n#{body}\n-----END #{frame[1]}-----\n"
+        key = OpenSSL::PKey.read(normalized)
+        unless key.is_a?(OpenSSL::PKey::RSA) && !key.private? && key.n > 0 && key.e > 1
+            raise ArgumentError, invalid
+        end
+
+        canonical = if frame[1] == 'PUBLIC KEY'
+                        key.public_to_der
+                    else
+                        OpenSSL::ASN1::Sequence.new([
+                            OpenSSL::ASN1::Integer.new(key.n),
+                            OpenSSL::ASN1::Integer.new(key.e)
+                        ]).to_der
+                    end
+        raise ArgumentError, invalid unless canonical == der
+
+        key
+    rescue ArgumentError, OpenSSL::OpenSSLError
+        raise ArgumentError, invalid
+    end
+
     # Defined in src/monitor/include/MonitorDriverMessages.h
     MESSAGE_TYPES = ['MONITOR_VM', 'MONITOR_HOST', 'SYSTEM_HOST', 'BEACON_HOST', 'STATE_VM',
                      'EXEC_VM', 'START_MONITOR', 'STOP_MONITOR'].freeze

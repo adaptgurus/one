@@ -316,18 +316,7 @@ begin
     }
 
     if !pubkey.empty?
-        exp = /(-+BEGIN RSA PUBLIC KEY-+)([^-]*)(-+END RSA PUBLIC KEY-+)/
-        m   = pubkey.match(exp)
-
-        if !m
-            puts 'Public key not in PEM format'
-            exit(-1)
-        end
-
-        pktxt = m[2].strip.tr(' ', "\n")
-
-        pubkey = OpenSSL::PKey::RSA.new "-----BEGIN RSA PUBLIC KEY-----\n" \
-            "#{pktxt}\n-----END RSA PUBLIC KEY-----"
+        pubkey = MonitorClient.parse_public_key(pubkey)
     else
         pubkey = nil
     end
