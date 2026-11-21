@@ -395,8 +395,11 @@ class DecisionEvidence:
                 _refuse()
             fields = (("NONCE", "nonce"), ("EPOCH", "epoch"), ("INPUT_SHA256", "input_sha256"),
                       ("INSTANCE", "instance"), ("MODE", "mode"), ("RESOURCE_ID", "resource_id"))
+            # InputBinding::to_xml uses one_util::escape_xml for every scalar.
+            # These values have already passed the exact metadata grammar;
+            # reproduce its CDATA bytes instead of normalizing received XML.
             token = "<ONE_DRS_ADMISSION>" + "".join(
-                "<" + name + ">" + str(value[key]) + "</" + name + ">" for name, key in fields
+                "<" + name + "><![CDATA[" + str(value[key]) + "]]></" + name + ">" for name, key in fields
             ) + "</ONE_DRS_ADMISSION>"
             if received != self.input_bytes[:offset] + token.encode() + self.input_bytes[offset:]:
                 _refuse()

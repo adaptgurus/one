@@ -87,7 +87,8 @@ def original_input(native=False, no_migrations=False):
 def wire(original, nonce, cid):
     fields = (("NONCE", nonce), ("EPOCH", "2" * 64), ("INPUT_SHA256", digest(original)),
               ("INSTANCE", "4" * 64), ("MODE", "OPTIMIZE"), ("RESOURCE_ID", str(cid)))
-    token = "<ONE_DRS_ADMISSION>" + "".join("<" + k + ">" + v + "</" + k + ">" for k, v in fields) + "</ONE_DRS_ADMISSION>"
+    # Match native InputBinding::to_xml / one_util::escape_xml exactly.
+    token = "<ONE_DRS_ADMISSION>" + "".join("<" + k + "><![CDATA[" + v + "]]></" + k + ">" for k, v in fields) + "</ONE_DRS_ADMISSION>"
     position = original.rfind(b"</SCHEDULER_DRIVER_ACTION>")
     return original[:position] + token.encode() + original[position:]
 

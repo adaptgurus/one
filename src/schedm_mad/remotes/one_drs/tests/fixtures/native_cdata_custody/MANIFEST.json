@@ -1,0 +1,34 @@
+{
+  "files": [
+    {
+      "bytes": 23723,
+      "name": "healing-native-input.xml",
+      "path": "/root/ls-onedrs-private-runtime-storage-b616/ls-onedrs-checked-api-runtime-b616-76c521a8e838-compliance-r3/evidence/healing-native-input.xml",
+      "sha256": "687a49c69d37f3f466ca0ce5e40b35ccd5b519d99c19d224c0eb9a42c806fa0d"
+    },
+    {
+      "bytes": 23225,
+      "name": "input.bin",
+      "path": "/root/ls-onedrs-private-runtime-storage-b616/ls-onedrs-checked-api-runtime-b616-76c521a8e838-compliance-r3/prefix/var/onedrs-quality/b8dc7116f852c6e37a899d5b6cc328586a83d66f9b0ed48bc6b5dc6ac3ab7bbd/input.bin",
+      "sha256": "7140caa6aec565dada59e8a6c16c32b283baaf0b5b9c85f26acf297fbdd63d2c"
+    },
+    {
+      "bytes": 813,
+      "name": "input.json",
+      "path": "/root/ls-onedrs-private-runtime-storage-b616/ls-onedrs-checked-api-runtime-b616-76c521a8e838-compliance-r3/prefix/var/onedrs-quality/b8dc7116f852c6e37a899d5b6cc328586a83d66f9b0ed48bc6b5dc6ac3ab7bbd/input.json",
+      "sha256": "0f84c55b43993dc99732e173e334bf93aba28a2b0fa55197139626a0ea4050bf"
+    },
+    {
+      "bytes": 65,
+      "name": "input.complete",
+      "path": "/root/ls-onedrs-private-runtime-storage-b616/ls-onedrs-checked-api-runtime-b616-76c521a8e838-compliance-r3/prefix/var/onedrs-quality/b8dc7116f852c6e37a899d5b6cc328586a83d66f9b0ed48bc6b5dc6ac3ab7bbd/input.complete",
+      "sha256": "f8dcbebe334f5bb7ce1c20b5148cd67e834c89c93990a1b42da5ca47e520eee3"
+    }
+  ],
+  "input_record_original_state": "INPUT_CAPTURED_NO_OPTIMIZER_CLAIM",
+  "native_or_production_acceptance": false,
+  "original_campaign_result_sha256": "f4467fc6ff05baf02db4958c9c75e72b9a9a60796dcc1d5e145a88a8a8ed6ef0",
+  "original_source_commit": "76c521a8e8385835ac03deb3a8d795b15c6c1caf",
+  "schema": "onedrs.actual-native-cdata-custody-fixture/v1",
+  "scope": "SOURCE_ONLY_REGRESSION_FROM_RETAINED_FAILED_PRIVATE_CAMPAIGN"
+}
