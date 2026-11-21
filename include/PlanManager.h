@@ -29,6 +29,7 @@
 class ClusterPool;
 class PlanPool;
 class VirtualMachinePool;
+namespace one_drs_move { struct Record; }
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
@@ -65,6 +66,9 @@ public:
     int start_plan_checked(int cid, const std::string& expected_plan_sha256,
                            const std::string& expected_template_sha256,
                            std::string& error);
+    int start_explicit_move(const one_drs_move::Record&, const std::string& material_token,
+                            const std::string& base_plan_sha, const std::string& proposed_xml,
+                            std::string& error);
 
     void action_success(int plan_id, int action_id, const std::string& generation = "")
     {

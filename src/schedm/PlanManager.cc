@@ -31,6 +31,7 @@
 #include "OneDRSEligibility.h"
 #include "VMGroupPool.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSMove.h"
 
 using namespace std;
 
@@ -43,7 +44,8 @@ bool protected_proof(const Plan& plan)
 }
 
 // Read-only shape gate before any action. API/LCM revalidate current eligibility.
-int preflight_protected_shape(const Plan& plan, string& error, bool checked = false)
+int preflight_protected_shape(const Plan& plan, string& error, bool checked = false,
+                              const one_drs_move::Record* move = nullptr)
 {
     const bool protected_plan = protected_proof(plan);
     if (!protected_plan && !checked) return 0;
@@ -117,8 +119,19 @@ int preflight_protected_shape(const Plan& plan, string& error, bool checked = fa
                 nd.get_vmgrouppool()->migration_limit(host->get_cluster_id(), limit, error) != 0))
                 return -1;
             auto& prefix = group_prefix[gid];
+            std::vector<VMGroup::PlacementViolation> findings;
             if (group->check_placement(action.vm_id(), action.host_id(), membership->vector_value("ROLE"),
-                                       error, limit, true, &prefix) != 0) return -1;
+                                       error, limit, true, &prefix, move ? &findings : nullptr) != 0) return -1;
+            if (move)
+            {
+                std::set<std::string> actual;
+                for (const auto& finding : findings)
+                    actual.insert(one_drs_move::violation_id(*group,action.vm_id(),action.host_id(),
+                                                            finding.code,finding.peer_vm_id));
+                if (move->snapshot.vm_id!=action.vm_id()||move->group_sha!=group->placement_sha256()||
+                    actual!=move->request.waive)
+                {error="Native placement findings changed before checked move admission";return -1;}
+            }
             prefix[action.vm_id()] = action.host_id();
         }
     }
@@ -131,6 +144,7 @@ void fail_ready_actions(Plan& plan, const string& error)
     {
         action->state(PlanState::ERROR);
         action->timestamp(time(nullptr));
+        one_drs_move::action_result(plan,*action,false);
     }
     plan.check_completed();
     NebulaLog::error("PLM", error);
@@ -250,6 +264,12 @@ void PlanManager::add_plan(const string& xml)
             NebulaLog::info("PLM", "Cannot add plan. A plan is already in progress.");
             return;
         }
+        std::string original_move_error;
+        if(!one_drs_move::settle_completed(*cplan,original_move_error))
+        {
+            NebulaLog::info("PLM","Retaining original explicit move completion witness: "+original_move_error);
+            return;
+        }
         if (cplan->has_request() || !plan.response_nonce().empty())
         {
             if (!cplan->generating() || plan.response_nonce() != cplan->request().nonce)
@@ -329,6 +349,8 @@ void PlanManager::add_plan(const string& xml)
 /* -------------------------------------------------------------------------- */
 static int start_check_plan(Plan& p, std::string& error)
 {
+    if(!p.explicit_move_nonce().empty())
+    {error="Explicit native move requires its original one-shot checked authorization";return -1;}
     if (p.has_request())
     {
         error = "Checked recommendation lifecycle requires planexecutechecked";
@@ -448,7 +470,7 @@ int PlanManager::start_plan_checked(int cid, const std::string& expected_plan_sh
             // The API repeats this check under its VM lock before any mutation.
             auto vm = vm_pool->get_ro(action.vm_id());
             auto host = Nebula::instance().get_hpool()->get_ro(action.host_id());
-            if (!vm || !host || host->get_cluster_id() != cid ||
+            if (!vm || !host || !one_drs_move::idle(action.vm_id()) || host->get_cluster_id() != cid ||
                 host->get_state() != Host::MONITORED)
             {
                 error = "Checked migration plan VM/target host is unavailable in the approved cluster";
@@ -519,6 +541,43 @@ void PlanManager::finish_generate(int cid, const std::string& nonce, bool noop,
         NebulaLog::error("PLM", "Unable to persist checked generation completion");
 }
 
+int PlanManager::start_explicit_move(const one_drs_move::Record& record,
+                                    const std::string& token,const std::string& base,
+                                    const std::string& xml,std::string& error)
+{
+    {
+        // The same cluster -> plan order and existing native reserve owner as
+        // ordinary checked APPLY. No new VM lock is acquired under these locks.
+        auto cluster=cluster_pool->get(record.snapshot.cluster);
+        auto plan=plan_pool->get(record.snapshot.cluster);
+        Plan proposed;
+        if(!cluster||!plan||proposed.from_xml(xml)!=0||
+           proposed.cid()!=record.snapshot.cluster||proposed.actions().size()!=1||
+           cluster->template_sha256()!=proposed.template_sha256()||
+           !cluster->recommendations_qualified(error)||
+           proposed.validate_checked(proposed.sha256(),error)!=0)
+        {if(error.empty())error="Native move plan or current policy is unavailable";return -1;}
+        const auto& action=proposed.actions().front();
+        auto vm=vm_pool->get_ro(action.vm_id());
+        auto host=Nebula::instance().get_hpool()->get_ro(action.host_id());
+        std::unique_ptr<VMGroup> group;
+        if(vm)if(auto member=vm->get_template_attribute("VMGROUP"))
+        {
+            int gid=-1;
+            if(member->vector_value("VMGROUP_ID",gid)==0)
+                group=Nebula::instance().get_vmgrouppool()->get_ro(gid);
+        }
+        if(!vm||!host||action.vm_id()!=record.snapshot.vm_id||action.host_id()!=record.snapshot.target||
+           action.ds_id()!=record.snapshot.datastore||
+           !vm->checked_migration_supported(action.host_id(),record.snapshot.cluster,action.ds_id(),error)||
+           !one_drs_eligibility::validate(*vm,*host,*cluster,action.eligibility_sha256(),false,error,nullptr,group.get())||
+           preflight_protected_shape(proposed,error,true,&record)!=0||
+           !one_drs_move::publish_authority(record,token,base,*plan,proposed,error))return -1;
+    }
+    execute_plans();
+    return 0;
+}
+
 void PlanManager::recover_generating_requests()
 {
     std::vector<int> clusters;
@@ -526,7 +585,16 @@ void PlanManager::recover_generating_requests()
     for (int cid : clusters)
     {
         auto observed = plan_pool->get_ro(cid);
-        if (!observed || !observed->generating()) continue;
+        if(!observed)continue;
+        if(!observed->explicit_move_nonce().empty()&&observed->state()==PlanState::DONE)
+        {
+            auto cluster=cluster_pool->get(cid);
+            auto plan=cluster?plan_pool->get(cid):nullptr;
+            std::string error;
+            if(plan&&!one_drs_move::settle_completed(*plan,error))
+                NebulaLog::info("PLM","Original explicit move terminal journal remains held: "+error);
+        }
+        if (!observed->generating()) continue;
         const auto request = observed->request();
         const bool restarted = request.instance != planning_instance;
         const bool expired = time(nullptr) - request.started_at >= 600;
@@ -591,6 +659,16 @@ void PlanManager::timer_action()
 bool PlanManager::start_action(Plan& plan, PlanAction& action)
 {
     const int plan_id = plan.cid();
+    bool action_live=live_resched;
+    std::string move_error;
+    if(!one_drs_move::action_authority(plan,action,action_live,move_error))
+    {
+        action.state(PlanState::ERROR);
+        plan_pool->update(&plan);
+        one_drs_move::action_result(plan,action,false);
+        NebulaLog::error("PLM",move_error);
+        return false;
+    }
     // A restarted native process must not resume unqualified legacy automatic
     // work, even if its old plan was already APPLYING. Global PLACE remains the
     // native initial-placement/recovery path with its separate reserve proof.
@@ -626,6 +704,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
         ra.checked_plan_generation = plan.generation();
         ra.checked_eligibility_sha256 = action.eligibility_sha256();
         ra.checked_plan_term = Nebula::instance().get_raftm()->get_term();
+        ra.explicit_move_nonce = plan.explicit_move_nonce();
     }
 
     // Every native scheduler action owns a durable generation before any
@@ -668,6 +747,19 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
         return false;
     }
 
+    if(!one_drs_move::action_dispatch(plan,action,admission_error))
+    {
+        action.state(PlanState::ERROR);
+        if(admission==one_drs_admission::OK)
+        {
+            context.transition=one_drs_admission::Transition::CLEANUP;
+            std::string ignored;one_drs_admission::finish_action(context,false,ignored);
+        }
+        plan_pool->update(&plan);
+        NebulaLog::error("PLM",admission_error);
+        return false;
+    }
+
     Request request("internal action");
     VirtualMachineAPI api(request);
     std::unique_ptr<one_drs_admission::ContextScope> owner;
@@ -698,7 +790,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     {
         rc = api.migrate(action.vm_id(),
                          action.host_id(),
-                         live_resched,
+                         action_live,
                          true,
                          action.ds_id(),
                          cold_migrate_mode,
@@ -710,6 +802,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     }
 
     owner.reset(); // End identity before later planner/error writes.
+    one_drs_move::action_result(plan,action,rc==Request::SUCCESS);
     action.timestamp(time(nullptr));
 
     if (rc != Request::SUCCESS)
@@ -731,7 +824,8 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
             }
             else one_drs_admission::invalidate("NATIVE_API_ADMISSION_REQUIRES_RECONCILIATION", false);
         }
-        if (ra.group_placement_busy && admission == one_drs_admission::UNPROTECTED)
+        if (ra.group_placement_busy && admission == one_drs_admission::UNPROTECTED &&
+            plan.explicit_move_nonce().empty())
         {
             // This flag is set only before API admission writes. A queued LCM
             // failure must never return to READY or replay a guest operation.
@@ -792,7 +886,8 @@ void PlanManager::action_finished(int plan_id, int action_id, PlanState state,
             trigger_placement = true;
         }
 
-        plan_pool->update(plan.get());
+        if(plan_pool->update(plan.get())==0)
+            one_drs_move::action_finished(*plan,plan->state()==PlanState::DONE);
     }
 
     if (trigger_placement)

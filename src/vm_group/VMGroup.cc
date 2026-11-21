@@ -939,8 +939,10 @@ string VMGroup::placement_sha256() const
 
 int VMGroup::check_placement(int vmid, int hid, const string& role_name,
                               string& error, int max_group_migrations,
-                              bool require_member, const map<int, int>* prior_targets)
+                              bool require_member, const map<int, int>* prior_targets,
+                              vector<PlacementViolation>* placement_findings)
 {
+    if (placement_findings) placement_findings->clear();
     auto role = _roles.get(role_name);
     if (vmid < 0 || hid < 0 || !role || max_group_migrations < -1 ||
         (require_member && role->get_vms().count(vmid) == 0))
@@ -965,7 +967,8 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
     if (!role->check_host_affinity(hid))
     {
         error = "Target violates native VMGroup HOST_AFFINED/HOST_ANTI_AFFINED rules";
-        return PLACEMENT_INVALID;
+        if (!placement_findings) return PLACEMENT_INVALID;
+        placement_findings->push_back({vmid, -1, "HOST_AFFINITY"});
     }
 
     VMGroupRule::rule_set affined, anti, reduced;
@@ -1013,7 +1016,7 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
         }
     }
 
-    const auto compatible = [&](VMGroupRole* peer_role, VMGroupPolicy policy)
+    const auto compatible = [&](VMGroupRole* peer_role, VMGroupPolicy policy, const string& code)
     {
         for (int peer : peer_role->get_vms())
         {
@@ -1029,12 +1032,14 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
                 (policy == VMGroupPolicy::ANTI_AFFINED && found->second == hid))
             {
                 error = "Target violates native VMGroup role placement against VM " + to_string(peer);
-                return false;
+                if (!placement_findings) return false;
+                placement_findings->push_back({vmid, peer, code});
             }
         }
         return true;
     };
-    if (!compatible(role, role->policy())) return PLACEMENT_INVALID;
+    if (!compatible(role, role->policy(), role->policy() == VMGroupPolicy::AFFINED ?
+                    "ROLE_AFFINITY" : "ROLE_ANTI_AFFINITY")) return PLACEMENT_INVALID;
     for (const auto* rules : {&reduced, &anti})
     {
         for (const auto& rule : *rules)
@@ -1045,7 +1050,8 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
             {
                 if (id == my_role_id || !roles.test(id)) continue;
                 auto other = _roles.get(id);
-                if (!other || !compatible(other, rule.get_policy())) return PLACEMENT_INVALID;
+                if (!other || !compatible(other, rule.get_policy(), rule.get_policy() == VMGroupPolicy::AFFINED ?
+                                          "GROUP_AFFINITY" : "GROUP_ANTI_AFFINITY")) return PLACEMENT_INVALID;
             }
         }
     }

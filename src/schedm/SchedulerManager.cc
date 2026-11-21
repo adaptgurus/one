@@ -18,6 +18,7 @@
 #include "PlanManager.h"
 #include "RaftManager.h"
 #include "SchedulerManager.h"
+#include "OneDRSMove.h"
 #include "OneDRSAdmission.h"
 #include "Plan.h"
 #include "VirtualMachinePool.h"
@@ -245,6 +246,19 @@ void SchedulerManager::place_finished()
     scheduler->place();
 }
 
+void SchedulerManager::trigger_explicit_move(int cluster_id,int vm_id,int target,bool live,
+                                            const std::string& nonce,const std::string& policy)
+{
+    trigger([this,cluster_id,vm_id,target,live,nonce,policy]
+    {
+        auto raft=Nebula::instance().get_raftm();
+        auto scheduler=get();
+        if (!raft || (!raft->is_leader()&&!raft->is_solo()) || !scheduler)
+        { one_drs_move::scheduler_failed(nonce,"Native scheduler owner is unavailable"); return; }
+        scheduler->explicit_move(cluster_id,vm_id,target,live,nonce,policy);
+    });
+}
+
 void SchedulerManager::timer_action()
 {
     static int mark    = 0;
@@ -395,6 +409,10 @@ void SchedulerManager::_place(std::unique_ptr<scheduler_msg_t> msg)
 void SchedulerManager::_optimize(std::unique_ptr<scheduler_msg_t> msg)
 {
     log_msg(msg.get());
+
+    // A fixed request can only return to its bounded preflight correlation.
+    // Expired, malformed and late responses are discarded, never ordinary APPLY.
+    if (one_drs_move::scheduler_response(msg->payload(),msg->oid())) return;
 
     if (msg->status() == "FAILURE")
     {

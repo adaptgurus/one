@@ -1491,6 +1491,20 @@ std::string status_xml()
         tag("ACTION_STATE", state.action_state) + tag("REASON", state.cause) +
         "<PHYSICAL_QUALIFICATION>NOT_MEASURED</PHYSICAL_QUALIFICATION></ONE_DRS_ADMISSION>";
 }
+
+struct SnapshotGuard::Impl
+{
+    std::unique_lock<std::recursive_mutex> lock;
+    bool valid=false;
+    explicit Impl(const std::string& expected):lock(guard)
+    {
+        std::string actual;
+        valid=sha(expected)&&read_only_snapshot_token(actual)&&actual==expected;
+    }
+};
+SnapshotGuard::SnapshotGuard(const std::string& expected):impl(new Impl(expected)){}
+SnapshotGuard::~SnapshotGuard()=default;
+bool SnapshotGuard::ready() const{return impl->valid;}
 }
 
 namespace one_drs_admission

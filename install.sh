@@ -90,6 +90,7 @@ fi
 if [ -z "$ROOT" ] ; then
     BIN_LOCATION="/usr/bin"
     LIB_LOCATION="/usr/lib/one"
+    ONEDRS_CPU_COLLECTOR_LOCATION="/usr/libexec"
     SBIN_LOCATION="/usr/sbin"
     ETC_LOCATION="/etc/one"
     LOG_LOCATION="/var/log/one"
@@ -122,7 +123,7 @@ if [ -z "$ROOT" ] ; then
     ONEPROMETHEUS_DIRS="$ONEPROMETHEUS_VAR_ALERTMANAGER_LOCATION \
                         $ONEPROMETHEUS_VAR_PROMETHEUS_LOCATION"
 
-    MAKE_DIRS="$BIN_LOCATION $SBIN_LOCATION $LIB_LOCATION $ETC_LOCATION $VAR_LOCATION \
+    MAKE_DIRS="$BIN_LOCATION $SBIN_LOCATION $LIB_LOCATION $ONEDRS_CPU_COLLECTOR_LOCATION $ETC_LOCATION $VAR_LOCATION \
                $SHARE_LOCATION $DOCS_LOCATION \
                $LOG_LOCATION $RUN_LOCATION $LOCK_LOCATION \
                $SYSTEM_DS_LOCATION $DEFAULT_DS_LOCATION $MAN_LOCATION \
@@ -139,6 +140,7 @@ else
     BIN_LOCATION="$ROOT/bin"
     SBIN_LOCATION="$ROOT/sbin"
     LIB_LOCATION="$ROOT/lib"
+    ONEDRS_CPU_COLLECTOR_LOCATION="$ROOT/libexec"
     ETC_LOCATION="$ROOT/etc"
     VAR_LOCATION="$ROOT/var"
     RUN_LOCATION="$VAR_LOCATION/run"
@@ -169,7 +171,7 @@ else
     ONEPROMETHEUS_DIRS="$ONEPROMETHEUS_VAR_ALERTMANAGER_LOCATION \
                         $ONEPROMETHEUS_VAR_PROMETHEUS_LOCATION"
 
-    MAKE_DIRS="$BIN_LOCATION $SBIN_LOCATION $LIB_LOCATION $ETC_LOCATION $VAR_LOCATION \
+    MAKE_DIRS="$BIN_LOCATION $SBIN_LOCATION $LIB_LOCATION $ONEDRS_CPU_COLLECTOR_LOCATION $ETC_LOCATION $VAR_LOCATION \
                $SHARE_LOCATION $SYSTEM_DS_LOCATION \
                $DEFAULT_DS_LOCATION $MAN_LOCATION $DOCS_LOCATION \
                $VM_LOCATION $ONEGATE_LOCATION $ONEFLOW_LOCATION $ONEFORM_LOCATION \
@@ -237,6 +239,7 @@ INSTALL_FILES=(
     MAD_RUBY_LIB_FILES:"$LIB_LOCATION"/ruby
     MAD_RUBY_LIB_FILES:"$VAR_LOCATION"/remotes
     MADS_LIB_FILES:"$LIB_LOCATION"/mads
+     ONEDRS_CPU_COLLECTOR_FILES:"$ONEDRS_CPU_COLLECTOR_LOCATION"
     REMOTE_FILES:"$VAR_LOCATION"/remotes
 
     IM_PROBES_FILES:"$VAR_LOCATION"/remotes/im
@@ -347,7 +350,7 @@ INSTALL_TREES=(
     src/im_mad/remotes/lib/python:"$VAR_LOCATION"/remotes/im/lib/python:pyoneai
     src/im_mad/remotes/lib/python/pyoneai:"$VAR_LOCATION"/remotes/im/lib/python/pyoneai:tests
     src/vmm_mad/remotes/lib:"$VAR_LOCATION"/remotes/vmm/lib:kvm,lxc
-    src/vmm_mad/remotes/kvm:"$VAR_LOCATION"/remotes/vmm/kvm:kvmrc,vgpu,vtpm_setup
+     src/vmm_mad/remotes/kvm:"$VAR_LOCATION"/remotes/vmm/kvm:kvmrc,vgpu,vtpm_setup,onedrs_cpu_preflight
     src/tm_mad/lib:"$VAR_LOCATION"/remotes/tm/lib
     src/tm_mad/lvm:"$VAR_LOCATION"/remotes/tm/lvm
     src/datastore_mad/remotes/dummy:"$VAR_LOCATION"/remotes/datastore/dummy
@@ -672,6 +675,8 @@ MAD_RUBY_LIB_FILES="src/mad/ruby/DriverLogger.rb \
 #-------------------------------------------------------------------------------
 # Driver executable files, to be installed under $LIB_LOCATION/mads
 #-------------------------------------------------------------------------------
+
+ONEDRS_CPU_COLLECTOR_FILES="src/vmm_mad/remotes/kvm/onedrs_cpu_preflight"
 
 MADS_LIB_FILES="src/mad/sh/madcommon.sh \
               src/vmm_mad/exec/one_vmm_exec.rb \

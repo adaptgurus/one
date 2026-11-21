@@ -45,7 +45,8 @@ public:
         INTERNAL       = 0x02000,
         ALLOCATE       = 0x04000,
         LOCKED         = 0x08000,
-        REPLICATION    = 0x10000
+        REPLICATION    = 0x10000,
+        ONEDRS_NO_DISPATCH = 0x20000
     };
 
     /* ---------------------------------------------------------------------- */

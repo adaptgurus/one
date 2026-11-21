@@ -151,6 +151,8 @@ public:
     static constexpr int PLACEMENT_UNAVAILABLE = -2;
     static constexpr int PLACEMENT_BUSY = -3;
 
+    struct PlacementViolation;
+
     /**
      * Validate a single native placement while the caller retains this group's
      * PoolSQL lock through VM history publication / capacity reservation.
@@ -162,7 +164,8 @@ public:
     int check_placement(int vmid, int hid, const std::string& role,
                         std::string& error, int max_group_migrations = -1,
                         bool require_member = true,
-                        const std::map<int, int>* prior_targets = nullptr);
+                        const std::map<int, int>* prior_targets = nullptr,
+                        std::vector<PlacementViolation>* placement_findings = nullptr);
 
     /** Refuse membership/policy edits while any other member is unresolved. */
     int check_membership_change(int excluding_vmid, std::string& error);

@@ -152,6 +152,7 @@ public:
     int checked_action_id = -1;
     std::string checked_plan_generation;
     std::string checked_eligibility_sha256;
+    std::string explicit_move_nonce; // Native checked move owner only; never an RPC field.
     unsigned int checked_plan_term = 0;
     VMActions::Action checked_migrate_action = VMActions::NONE_ACTION;
 

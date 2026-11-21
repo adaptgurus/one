@@ -1,0 +1,172 @@
+{
+  "files": {
+    "fixture-cold-proof.xml": "d632a53cb9a05baf53703421fe6940794ec257d4b9452e7f54dfdd4675d42268",
+    "fixture-cold-request.xml": "14bc32b31ec5ca30df43ff2450ce19c293abeb9f8fb5897e09f4a417fce1dd64",
+    "fixture-proof.xml": "b8c9371c1cff085b6dd8e88c2043bb7e9f079dace3fba333ab736a3669d509b2",
+    "fixture-request.xml": "e2aabd4c306340a729a82a16ec206034c26315f22ebd08ae072ded87e9652346",
+    "onedrs_cpu_preflight": "4e3d578a1026b86a34e44041c7d0091aa581056984f0897a2841e9a28e2f1c13",
+    "test_onedrs_cpu_preflight.py": "b0bd328494235bc7ff00a3aec88f7857b049619111753815ee585379a16a5558"
+  },
+  "fixture_only": true,
+  "framing": {
+    "excluded_fields": [
+      "CHALLENGE",
+      "ISSUED_AT",
+      "SEMANTIC_SHA256"
+    ],
+    "length_format": "unsigned 32-bit big-endian byte length",
+    "ordered_parts": "for each semantic field: key length, key UTF-8 bytes, value length, value UTF-8 bytes",
+    "prefix_terminal_byte": 0,
+    "prefix_utf8": "ONEDRS_CPU_NETWORK_SEMANTIC_V2"
+  },
+  "golden": {
+    "fixture": {
+      "fixture_only": true,
+      "live": "1",
+      "nic_material_sha256": "97373c778e895a98921b34d54a8a61143a7d8c5cc66e876834ef0f9ee2a9cf70",
+      "semantic_sha256": "6990b6612163a082a6b3e2a27403ff968d813229ed90e54e35476ce9dd73d101",
+      "source_network_sha256": "f818c3668b821dcd543fc2c8c8814f805f9b7d66f9760778b05d7c4446490627",
+      "target_network_sha256": "1b15d304cbaf9a22cd716f94e80afdc8bb82aa3015dd022f6ab82fd0a952706a"
+    },
+    "fixture-cold": {
+      "fixture_only": true,
+      "live": "0",
+      "nic_material_sha256": "97373c778e895a98921b34d54a8a61143a7d8c5cc66e876834ef0f9ee2a9cf70",
+      "semantic_sha256": "121ad1ed3d03589e0bcb1035f1b5ff01bb552cd782cb3a1022a48de2731d05e4",
+      "source_network_sha256": "f818c3668b821dcd543fc2c8c8814f805f9b7d66f9760778b05d7c4446490627",
+      "target_network_sha256": "1b15d304cbaf9a22cd716f94e80afdc8bb82aa3015dd022f6ab82fd0a952706a"
+    }
+  },
+  "input_container": "NICS/NIC",
+  "input_root": "ONEDRS_CPU_REQUEST",
+  "input_scalar_fields": [
+    "SCHEMA",
+    "CHALLENGE",
+    "REALM_UUID",
+    "VM_ID",
+    "VM_UUID",
+    "DEPLOY_ID",
+    "DOMAIN_NAME",
+    "SOURCE_HOST_ID",
+    "SOURCE_HOST",
+    "TARGET_HOST_ID",
+    "TARGET_HOST",
+    "LIVE",
+    "NIC_MATERIAL_SHA256"
+  ],
+  "integration": {
+    "change": "Only the fixture test loader resolves the exact production collector inside the native source tree. Production collector and all four wire fixture bytes are unchanged.",
+    "upstream_source_test_result_sha256": "7780f1db9aec6d2262c9a2116703dd4c132f76302fafa0e2d857587383a69f03",
+    "upstream_test_sha256": "b4f2963ad7d4cb37de372de88203767d7599c6e9b73cb90729a16b47c09079ea"
+  },
+  "mode_semantics": {
+    "LIVE0": "NETWORK_COMPATIBLE=1, CPU_CHECKED=0, COMPARE_SHA256 empty; retained custom CPU/machine/version scope",
+    "LIVE1": "NETWORK_COMPATIBLE=1, CPU_CHECKED=1, COMPARE_SHA256=64 lowercase hex"
+  },
+  "nic_count": {
+    "maximum": 32,
+    "minimum": 0
+  },
+  "nic_fields": [
+    "NIC_ID",
+    "NETWORK_ID",
+    "MAC",
+    "BRIDGE",
+    "VN_MAD",
+    "MTU"
+  ],
+  "nic_framing": {
+    "count_format": "unsigned 32-bit big-endian count before records",
+    "empty_sha256": "a473703fa16c6101d4bb06024d32deae4276be768caba52cf1f3b2770b8992b6",
+    "ordered_parts": "for each sorted NIC and ordered nic field: uint32 key length, key UTF-8, uint32 value length, value UTF-8",
+    "prefix_terminal_byte": 0,
+    "prefix_utf8": "ONEDRS_NIC_MATERIAL_V1"
+  },
+  "nic_order": "numeric NIC_ID, strictly increasing",
+  "output_fields": [
+    "SCHEMA",
+    "CHALLENGE",
+    "REALM_UUID",
+    "VM_ID",
+    "VM_UUID",
+    "DEPLOY_ID",
+    "DOMAIN_NAME",
+    "SOURCE_HOST_ID",
+    "SOURCE_HOST",
+    "TARGET_HOST_ID",
+    "TARGET_HOST",
+    "LIVE",
+    "NIC_MATERIAL_SHA256",
+    "SOURCE_BOOT_ID",
+    "TARGET_BOOT_ID",
+    "SOURCE_DOMAIN_ID",
+    "SOURCE_DOMAIN_SHA256",
+    "SOURCE_CPU_SHA256",
+    "TARGET_CAPABILITIES_SHA256",
+    "EMULATOR",
+    "ARCH",
+    "MACHINE",
+    "CPU_MODE",
+    "SOURCE_QEMU_VERSION",
+    "SOURCE_QEMU_PACKAGE",
+    "TARGET_QEMU_VERSION",
+    "TARGET_QEMU_PACKAGE",
+    "SOURCE_LIBVIRT_VERSION",
+    "TARGET_LIBVIRT_VERSION",
+    "COMPARE_SHA256",
+    "SOURCE_NETWORK_SHA256",
+    "TARGET_NETWORK_SHA256",
+    "NETWORK_COMPATIBLE",
+    "CPU_CHECKED",
+    "COMPATIBLE",
+    "ISSUED_AT",
+    "SEMANTIC_SHA256"
+  ],
+  "output_root": "ONEDRS_CPU_PROOF",
+  "schema": "NATIVE_LIBVIRT_CPU_NETWORK_COMPARE_V2",
+  "semantic_fields": [
+    "SCHEMA",
+    "REALM_UUID",
+    "VM_ID",
+    "VM_UUID",
+    "DEPLOY_ID",
+    "DOMAIN_NAME",
+    "SOURCE_HOST_ID",
+    "SOURCE_HOST",
+    "TARGET_HOST_ID",
+    "TARGET_HOST",
+    "LIVE",
+    "NIC_MATERIAL_SHA256",
+    "SOURCE_BOOT_ID",
+    "TARGET_BOOT_ID",
+    "SOURCE_DOMAIN_ID",
+    "SOURCE_DOMAIN_SHA256",
+    "SOURCE_CPU_SHA256",
+    "TARGET_CAPABILITIES_SHA256",
+    "EMULATOR",
+    "ARCH",
+    "MACHINE",
+    "CPU_MODE",
+    "SOURCE_QEMU_VERSION",
+    "SOURCE_QEMU_PACKAGE",
+    "TARGET_QEMU_VERSION",
+    "TARGET_QEMU_PACKAGE",
+    "SOURCE_LIBVIRT_VERSION",
+    "TARGET_LIBVIRT_VERSION",
+    "COMPARE_SHA256",
+    "SOURCE_NETWORK_SHA256",
+    "TARGET_NETWORK_SHA256",
+    "NETWORK_COMPATIBLE",
+    "CPU_CHECKED",
+    "COMPATIBLE"
+  ],
+  "source_install_proposal": {
+    "installed": "/usr/libexec/onedrs_cpu_preflight",
+    "mode": "0755",
+    "normal_package_owner": "opennebula",
+    "owner": "root:root",
+    "source": "src/vmm_mad/remotes/kvm/onedrs_cpu_preflight"
+  },
+  "supersedes_source_sha256": "cbf3feefb7cddc0c5f08d361e84bcd08f7dbeabfa2a53fd39e3f7f4fd6d4311d",
+  "upstream_r5_contract_sha256": "cc116b6f66503ab27c117f6f331b845e63a3187db91569883b2a689156013f9a"
+}

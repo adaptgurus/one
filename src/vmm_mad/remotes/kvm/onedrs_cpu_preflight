@@ -1,0 +1,569 @@
+#!/usr/bin/python3
+"""Finite native OneDRS CPU/network observation. No mutation authority.
+
+Native supplies exact identities on stdin. The only remote program is the fixed
+program below; variable data travels as bounded JSON stdin, never shell text.
+"""
+import ctypes
+import hashlib
+import json
+import os
+import re
+import selectors
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import time
+import uuid
+import xml.etree.ElementTree as ET
+
+SCHEMA = "NATIVE_LIBVIRT_CPU_NETWORK_COMPARE_V2"
+INPUT_FIELDS = (
+    "SCHEMA", "CHALLENGE", "REALM_UUID", "VM_ID", "VM_UUID", "DEPLOY_ID", "DOMAIN_NAME",
+    "SOURCE_HOST_ID", "SOURCE_HOST", "TARGET_HOST_ID", "TARGET_HOST",
+    "LIVE", "NIC_MATERIAL_SHA256",
+)
+NIC_FIELDS = ("NIC_ID", "NETWORK_ID", "MAC", "BRIDGE", "VN_MAD", "MTU")
+SEMANTIC_FIELDS = (
+    "SCHEMA", "REALM_UUID", "VM_ID", "VM_UUID", "DEPLOY_ID", "DOMAIN_NAME",
+    "SOURCE_HOST_ID", "SOURCE_HOST", "TARGET_HOST_ID", "TARGET_HOST",
+    "LIVE", "NIC_MATERIAL_SHA256",
+    "SOURCE_BOOT_ID", "TARGET_BOOT_ID", "SOURCE_DOMAIN_ID",
+    "SOURCE_DOMAIN_SHA256", "SOURCE_CPU_SHA256", "TARGET_CAPABILITIES_SHA256",
+    "EMULATOR", "ARCH", "MACHINE", "CPU_MODE",
+    "SOURCE_QEMU_VERSION", "SOURCE_QEMU_PACKAGE",
+    "TARGET_QEMU_VERSION", "TARGET_QEMU_PACKAGE",
+    "SOURCE_LIBVIRT_VERSION", "TARGET_LIBVIRT_VERSION", "COMPARE_SHA256",
+    "SOURCE_NETWORK_SHA256", "TARGET_NETWORK_SHA256", "NETWORK_COMPATIBLE",
+    "CPU_CHECKED", "COMPATIBLE",
+)
+
+
+class Unqualified(Exception):
+    pass
+
+
+def require(value, code):
+    if not value:
+        raise Unqualified(code)
+
+
+def canonical_uuid(value):
+    try:
+        return str(uuid.UUID(value)) == value and int(uuid.UUID(value)) != 0
+    except (ValueError, AttributeError):
+        return False
+
+
+def host_name(value):
+    return (isinstance(value, str) and len(value) <= 253 and "." in value
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in value.split(".")))
+
+
+def validate_nics(nics):
+    require(isinstance(nics, list) and len(nics) <= 32, "NIC_BOUND")
+    previous, macs = -1, set()
+    for nic in nics:
+        require(isinstance(nic, dict) and set(nic) == set(NIC_FIELDS)
+                and all(isinstance(nic[k], str) for k in NIC_FIELDS), "NIC_SHAPE")
+        for key in ("NIC_ID", "NETWORK_ID"):
+            require(re.fullmatch(r"0|[1-9][0-9]{0,9}", nic[key])
+                    and int(nic[key]) <= 2147483647, "NIC_ID")
+        require(int(nic["NIC_ID"]) > previous, "NIC_ORDER")
+        previous = int(nic["NIC_ID"])
+        mac = nic["MAC"]
+        require(re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac)
+                and not int(mac[:2], 16) & 1 and mac != "00:00:00:00:00:00"
+                and mac not in macs, "NIC_MAC")
+        macs.add(mac)
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", nic["BRIDGE"]),
+                "NIC_BRIDGE")
+        require(nic["VN_MAD"] == "dummy", "NIC_DRIVER_UNPROVEN")
+        require(re.fullmatch(r"0|[1-9][0-9]{0,4}", nic["MTU"])
+                and (int(nic["MTU"]) == 0 or 68 <= int(nic["MTU"]) <= 65535),
+                "NIC_MTU")
+    return nics
+
+
+def nic_material_sha256(nics):
+    validate_nics(nics)
+    framed = bytearray(b"ONEDRS_NIC_MATERIAL_V1\x00")
+    framed.extend(struct.pack(">I", len(nics)))
+    for nic in nics:
+        for key in NIC_FIELDS:
+            for part in (key.encode(), nic[key].encode()):
+                framed.extend(struct.pack(">I", len(part)))
+                framed.extend(part)
+    return hashlib.sha256(framed).hexdigest()
+
+
+def parse_request(raw):
+    require(0 < len(raw) <= 16384 and b"<!" not in raw and b"<?" not in raw,
+            "REQUEST_XML")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        raise Unqualified("REQUEST_XML")
+    require(root.tag == "ONEDRS_CPU_REQUEST" and not root.attrib
+            and not (root.text or "").strip()
+            and [x.tag for x in root] == [*INPUT_FIELDS, "NICS"],
+            "REQUEST_SHAPE")
+    values = {}
+    for child in list(root)[:-1]:
+        require(child.tag in INPUT_FIELDS and child.tag not in values
+                and not child.attrib and len(child) == 0
+                and not (child.tail or "").strip(), "REQUEST_SHAPE")
+        values[child.tag] = child.text or ""
+    require(set(values) == set(INPUT_FIELDS) and values["SCHEMA"] == SCHEMA,
+            "REQUEST_SCHEMA")
+    require(re.fullmatch(r"[0-9a-f]{64}", values["CHALLENGE"]), "REQUEST_CHALLENGE")
+    require(canonical_uuid(values["REALM_UUID"]) and canonical_uuid(values["VM_UUID"]),
+            "REQUEST_UUID")
+    for key in ("VM_ID", "SOURCE_HOST_ID", "TARGET_HOST_ID"):
+        value = values[key]
+        require(re.fullmatch(r"0|[1-9][0-9]{0,9}", value)
+                and int(value) <= 2147483647, "REQUEST_ID")
+    require(canonical_uuid(values["DEPLOY_ID"]) and values["DEPLOY_ID"] == values["VM_UUID"]
+            and values["DOMAIN_NAME"] == "one-" + values["VM_ID"], "REQUEST_DOMAIN")
+    require(host_name(values["SOURCE_HOST"]) and host_name(values["TARGET_HOST"])
+            and values["SOURCE_HOST"] != values["TARGET_HOST"]
+            and values["SOURCE_HOST_ID"] != values["TARGET_HOST_ID"], "REQUEST_HOST")
+    require(values["LIVE"] in ("0", "1"), "REQUEST_LIVE")
+    container = root[-1]
+    require(not container.attrib and not (container.text or "").strip()
+            and not (container.tail or "").strip() and len(container) <= 32,
+            "NIC_SHAPE")
+    nics = []
+    for element in container:
+        require(element.tag == "NIC" and not element.attrib
+                and not (element.text or "").strip() and not (element.tail or "").strip()
+                and [x.tag for x in element] == list(NIC_FIELDS), "NIC_SHAPE")
+        nic = {}
+        for child in element:
+            require(not child.attrib and not list(child)
+                    and not (child.tail or "").strip(), "NIC_SHAPE")
+            nic[child.tag] = child.text or ""
+        nics.append(nic)
+    require(re.fullmatch(r"[0-9a-f]{64}", values["NIC_MATERIAL_SHA256"])
+            and nic_material_sha256(nics) == values["NIC_MATERIAL_SHA256"],
+            "NIC_MATERIAL_BINDING")
+    values["NICS"] = nics
+    return values
+
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def child_parent_death_guard(expected_parent):
+    # The collector is single-threaded. Only fixed libc/syscalls run between
+    # fork and exec; no remote input can alter this Linux lifetime constraint.
+    if _LIBC.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != expected_parent:
+        os._exit(125)
+
+
+def bounded_process(argv, data, deadline, limit):
+    """No shell; bounded pipes and a process-group deadline, including stderr."""
+    require(time.monotonic() < deadline, "DEADLINE")
+    parent = os.getpid()
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True,
+                            preexec_fn=lambda: child_parent_death_guard(parent),
+                            env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"})
+    selected = selectors.DefaultSelector()
+    out, err = bytearray(), bytearray()
+    try:
+        # Input is at most 64 KiB. Make writing nonblocking as well as reading.
+        os.set_blocking(proc.stdin.fileno(), False)
+        selected.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        for stream, label in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+            os.set_blocking(stream.fileno(), False)
+            selected.register(stream, selectors.EVENT_READ, label)
+        sent = 0
+        while selected.get_map():
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "DEADLINE")
+            for key, _ in selected.select(min(remaining, 0.25)):
+                if key.data == "stdin":
+                    try:
+                        sent += os.write(key.fd, data[sent:sent + 16384])
+                    except BrokenPipeError:
+                        sent = len(data)
+                    if sent == len(data):
+                        selected.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
+                chunk = os.read(key.fd, 16384)
+                if not chunk:
+                    selected.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                buf = out if key.data == "stdout" else err
+                buf.extend(chunk)
+                require(len(out) <= limit and len(err) <= 8192, "OUTPUT_BOUND")
+        status = proc.wait(timeout=max(0.01, deadline - time.monotonic()))
+        require(status == 0, "CHILD_REFUSED")
+        return bytes(out)
+    finally:
+        selected.close()
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if not stream.closed:
+                stream.close()
+
+
+# This program never accepts a command, URI, path, environment, or shell text.
+# It executes only the fixed read-only libvirt/QMP probes listed here. The one
+# QMP statement is query-version; guest agent commands are not exposed.
+REMOTE_PROGRAM = r'''
+import ctypes,hashlib,json,os,re,selectors,signal,socket,stat,struct,subprocess,sys,time,uuid
+import xml.etree.ElementTree as ET
+
+class Refused(Exception): pass
+def need(ok,code):
+ if not ok: raise Refused(code)
+def sha(raw): return hashlib.sha256(raw).hexdigest()
+def uid(value):
+ try: return str(uuid.UUID(value))==value and int(uuid.UUID(value))!=0
+ except (ValueError,AttributeError): return False
+def unique(pairs):
+ d={}
+ for k,v in pairs:
+  need(k not in d,'JSON_DUPLICATE');d[k]=v
+ return d
+LIBC=ctypes.CDLL(None,use_errno=True)
+def child_parent_death_guard(parent):
+ if LIBC.prctl(1,signal.SIGKILL,0,0,0)!=0 or os.getppid()!=parent:os._exit(125)
+def run(argv,stdin=b'',limit=262144):
+ need(time.monotonic()<DEADLINE,'DEADLINE');parent=os.getpid()
+ p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True,preexec_fn=lambda:child_parent_death_guard(parent),env={'PATH':'/usr/bin:/bin','LANG':'C','LC_ALL':'C'})
+ sel=selectors.DefaultSelector();out=bytearray();err=bytearray();sent=0
+ try:
+  for stream,event,label in ((p.stdin,selectors.EVENT_WRITE,'in'),(p.stdout,selectors.EVENT_READ,'out'),(p.stderr,selectors.EVENT_READ,'err')):
+   os.set_blocking(stream.fileno(),False);sel.register(stream,event,label)
+  end=min(DEADLINE,time.monotonic()+6)
+  while sel.get_map():
+   remaining=end-time.monotonic();need(remaining>0,'DEADLINE')
+   for k,_ in sel.select(min(remaining,.2)):
+    if k.data=='in':
+     try: sent+=os.write(k.fd,stdin[sent:sent+16384])
+     except BrokenPipeError: sent=len(stdin)
+     if sent==len(stdin):sel.unregister(k.fileobj);k.fileobj.close()
+    else:
+     x=os.read(k.fd,16384)
+     if not x:sel.unregister(k.fileobj);k.fileobj.close();continue
+     (out if k.data=='out' else err).extend(x)
+     need(len(out)<=limit and len(err)<=8192,'OUTPUT_BOUND')
+  need(p.wait(timeout=max(.01,end-time.monotonic()))==0,'PROBE_REFUSED')
+  return bytes(out)
+ finally:
+  sel.close()
+  if p.poll() is None:os.killpg(p.pid,signal.SIGKILL);p.wait()
+  for x in (p.stdin,p.stdout,p.stderr):
+   if not x.closed:x.close()
+def virsh(*args,stdin=b'',limit=262144):
+ return run(['/usr/bin/virsh','--connect','qemu:///system',*args],stdin,limit)
+def xml(raw,tag):
+ need(0<len(raw)<=262144 and b'<!' not in raw and b'<?' not in raw,'XML_BOUND')
+ try:r=ET.fromstring(raw)
+ except ET.ParseError:raise Refused('XML_PARSE')
+ need(r.tag==tag,'XML_ROOT');count=0
+ def visit(x,depth):
+  nonlocal count
+  count+=1;need(depth<=32 and count<=4096 and len(x.attrib)<=32,'XML_COMPLEXITY')
+  for c in x:visit(c,depth+1)
+ visit(r,0);return r
+def one(root,path):
+ values=root.findall(path);need(len(values)==1,'XML_IDENTITY');return values[0]
+def text(root,path):
+ x=one(root,path);need(not list(x),'XML_SCALAR');return x.text or ''
+def boot():
+ value=open('/proc/sys/kernel/random/boot_id').read().strip();need(uid(value),'BOOT');return value
+def scalar(value,limit=256):
+ return isinstance(value,str) and len(value.encode())<=limit and not any(ord(c)<32 or ord(c)==127 for c in value)
+def token(value): return bool(re.fullmatch(r'[A-Za-z0-9_.+-]{1,128}',value))
+NIC_FIELDS=('NIC_ID','NETWORK_ID','MAC','BRIDGE','VN_MAD','MTU')
+def validate_nics(nics):
+ need(isinstance(nics,list) and len(nics)<=32,'NIC_BOUND');previous=-1;macs=set()
+ for n in nics:
+  need(isinstance(n,dict) and set(n)==set(NIC_FIELDS) and all(isinstance(n[k],str) for k in NIC_FIELDS),'NIC_SHAPE')
+  for k in ('NIC_ID','NETWORK_ID'):
+   need(re.fullmatch(r'0|[1-9][0-9]{0,9}',n[k]) and int(n[k])<=2147483647,'NIC_ID')
+  need(int(n['NIC_ID'])>previous,'NIC_ORDER');previous=int(n['NIC_ID']);mac=n['MAC']
+  need(re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac) and not int(mac[:2],16)&1 and mac!='00:00:00:00:00:00' and mac not in macs,'NIC_MAC');macs.add(mac)
+  need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}',n['BRIDGE']),'NIC_BRIDGE')
+  need(n['VN_MAD']=='dummy','NIC_DRIVER_UNPROVEN')
+  need(re.fullmatch(r'0|[1-9][0-9]{0,4}',n['MTU']) and (int(n['MTU'])==0 or 68<=int(n['MTU'])<=65535),'NIC_MTU')
+ return nics
+def nic_sha(nics):
+ validate_nics(nics);b=bytearray(b'ONEDRS_NIC_MATERIAL_V1\x00');b.extend(struct.pack('>I',len(nics)))
+ for n in nics:
+  for k in NIC_FIELDS:
+   for p in (k.encode(),n[k].encode()):b.extend(struct.pack('>I',len(p)));b.extend(p)
+ return sha(b)
+def ifname(value):return isinstance(value,str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}',value))
+def read_net(name,leaf):
+ need(ifname(name) and leaf in ('ifindex','type','flags','operstate','carrier','mtu'),'NETWORK_PATH')
+ with open('/sys/class/net/'+name+'/'+leaf,encoding='ascii') as f:value=f.read(129)
+ need(len(value)<=128 and value.endswith('\n') and scalar(value[:-1],127),'NETWORK_SCALAR')
+ return value[:-1]
+def bridge(name):
+ need(ifname(name),'NETWORK_PATH')
+ s=os.stat('/sys/class/net/'+name+'/bridge')
+ need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'LINUX_BRIDGE_UNPROVEN')
+ values={k:read_net(name,k) for k in ('ifindex','type','flags','operstate','carrier','mtu')}
+ need(re.fullmatch(r'[1-9][0-9]{0,9}',values['ifindex']) and int(values['ifindex'])<=2147483647 and values['type']=='1','BRIDGE_IDENTITY')
+ need(re.fullmatch(r'0x[0-9a-f]{1,8}',values['flags']) and int(values['flags'],16)&1 and values['operstate']=='up' and values['carrier']=='1','BRIDGE_NOT_UP')
+ need(re.fullmatch(r'[1-9][0-9]{0,4}',values['mtu']) and 68<=int(values['mtu'])<=65535,'BRIDGE_MTU')
+ return dict(name=name,**values)
+def interface(n):
+ need(n.attrib=={'type':'bridge'} and not (n.text or '').strip(),'NIC_INTERFACE_UNPROVEN')
+ allowed={'mac','source','target','model','alias','address','link','mtu','driver','boot'};seen=set()
+ for c in n:
+  need(c.tag in allowed and c.tag not in seen and not list(c) and not (c.text or '').strip() and not (c.tail or '').strip(),'NIC_INTERFACE_UNPROVEN');seen.add(c.tag)
+  if c.tag=='mac':need(set(c.attrib)=={'address'} and re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',c.get('address','')),'DOMAIN_MAC')
+  elif c.tag=='source':need(set(c.attrib)=={'bridge'} and ifname(c.get('bridge','')),'DOMAIN_BRIDGE')
+  elif c.tag=='target':need(set(c.attrib)=={'dev'} and ifname(c.get('dev','')),'DOMAIN_TARGET')
+  elif c.tag=='model':need(c.attrib=={'type':'virtio'},'NIC_MODEL_UNPROVEN')
+  elif c.tag=='alias':need(set(c.attrib)=={'name'} and bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',c.get('name',''))),'DOMAIN_ALIAS')
+  elif c.tag=='address':
+   need(set(c.attrib)=={'type','domain','bus','slot','function'} and c.get('type')=='pci','NIC_ADDRESS_UNPROVEN')
+   for key,maximum in (('domain',65535),('bus',255),('slot',31),('function',7)):
+    need(re.fullmatch(r'0x[0-9a-f]{1,4}',c.get(key,'')) and int(c.get(key),16)<=maximum,'NIC_ADDRESS_UNPROVEN')
+  elif c.tag=='link':need(c.attrib=={'state':'up'},'NIC_LINK_NOT_UP')
+  elif c.tag=='mtu':need(set(c.attrib)=={'size'} and re.fullmatch(r'[1-9][0-9]{0,4}',c.get('size','')) and 68<=int(c.get('size'))<=65535,'DOMAIN_MTU')
+  elif c.tag=='driver':need(set(c.attrib)<=set(('name','queues')) and c.get('name') in ('vhost','qemu') and ('queues' not in c.attrib or (re.fullmatch(r'[1-9][0-9]{0,3}',c.get('queues','')) and int(c.get('queues'))<=1024)),'NIC_DRIVER_UNPROVEN')
+  elif c.tag=='boot':need(set(c.attrib)=={'order'} and re.fullmatch(r'[1-9][0-9]{0,4}',c.get('order','')) and int(c.get('order'))<=65535,'NIC_BOOT_UNPROVEN')
+ need({'mac','source','model'}<=seen,'NIC_INTERFACE_UNPROVEN')
+ return {'mac':one(n,'mac').get('address'),'bridge':one(n,'source').get('bridge'),'mtu':n.find('mtu').get('size') if n.find('mtu') is not None else '0','xml_sha256':sha(ET.tostring(n,encoding='utf-8'))}
+def network_digest(role,native_sha,interfaces,bridges):
+ value={'native_nic_sha256':native_sha,'interfaces':interfaces,'bridges':bridges}
+ return sha(('ONEDRS_'+role+'_NETWORK_V1\x00').encode()+json.dumps(value,sort_keys=True,separators=(',',':')).encode())
+def source_network(d,nics,native_sha):
+ devices=one(d,'devices');need(not devices.findall('hostdev'),'NIC_HOSTDEV_UNPROVEN')
+ raw=devices.findall('interface');need(len(raw)==len(nics),'DOMAIN_NIC_SET')
+ by_mac={}
+ for n in raw:
+  f=interface(n);need(f['mac'] not in by_mac,'DOMAIN_MAC_DUPLICATE');by_mac[f['mac']]=f
+ need(set(by_mac)=={n['MAC'] for n in nics},'DOMAIN_NIC_SET')
+ bridges=[bridge(name) for name in sorted({n['BRIDGE'] for n in nics})]
+ mtus={b['name']:b['mtu'] for b in bridges};interfaces=[]
+ for n in nics:
+  f=by_mac[n['MAC']];need(f['bridge']==n['BRIDGE'],'DOMAIN_BRIDGE_MISMATCH')
+  need(n['MTU']=='0' or n['MTU']==mtus[n['BRIDGE']],'NATIVE_SOURCE_MTU')
+  need(f['mtu']=='0' or f['mtu']==mtus[n['BRIDGE']],'DOMAIN_SOURCE_MTU')
+  interfaces.append(dict(nic_id=n['NIC_ID'],network_id=n['NETWORK_ID'],**f))
+ return {'network_sha256':network_digest('SOURCE',native_sha,interfaces,bridges),'bridge_mtus':mtus}
+def target_network(nics,native_sha,source_mtus):
+ names=sorted({n['BRIDGE'] for n in nics})
+ need(isinstance(source_mtus,dict) and set(source_mtus)==set(names),'SOURCE_NETWORK_PROFILE')
+ need(all(isinstance(v,str) and re.fullmatch(r'[1-9][0-9]{0,4}',v) and 68<=int(v)<=65535 for v in source_mtus.values()),'SOURCE_NETWORK_PROFILE')
+ bridges=[bridge(name) for name in names];mtus={b['name']:b['mtu'] for b in bridges}
+ need(mtus==source_mtus,'SOURCE_TARGET_MTU')
+ for n in nics:need(n['MTU']=='0' or n['MTU']==mtus[n['BRIDGE']],'NATIVE_TARGET_MTU')
+ return {'network_sha256':network_digest('TARGET',native_sha,[],bridges),'bridge_mtus':mtus}
+def safe_emulator(path):
+ allowed=('/usr/libexec/qemu-kvm','/usr/bin/qemu-kvm','/usr/bin/qemu-system-x86_64','/usr/bin/qemu-system-aarch64')
+ need(path in allowed,'EMULATOR_SCOPE')
+ resolved=os.path.realpath(path);need(resolved in allowed,'EMULATOR_SCOPE')
+ s=os.stat(resolved);need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_mode&0o111 and not s.st_mode&0o022,'EMULATOR_CUSTODY')
+ parent=os.path.dirname(resolved)
+ while True:
+  s=os.stat(parent);need(s.st_uid==0 and not s.st_mode&0o022,'EMULATOR_CUSTODY')
+  if parent=='/':break
+  parent=os.path.dirname(parent)
+ return resolved
+def cpu_xml(raw):
+ cpu=xml(raw,'cpu')
+ need(set(cpu.attrib)<=set(('mode','match','check','migratable')) and cpu.get('mode')=='custom' and cpu.get('match')=='exact' and cpu.get('check','full') in ('full','partial') and cpu.get('migratable','on')=='on','CPU_MODE_UNPROVEN')
+ need(not (cpu.text or '').strip(),'CPU_TEXT')
+ model=one(cpu,'model');need(set(model.attrib)<=set(('fallback',)) and model.get('fallback')=='forbid' and token(model.text or '') and not list(model),'CPU_MODEL_UNPROVEN')
+ features=set();seen=set()
+ for c in cpu:
+  need(not list(c) and not (c.tail or '').strip(),'CPU_SHAPE')
+  if c.tag=='feature':
+   need(set(c.attrib)==set(('policy','name')) and c.get('policy') in ('require','disable','forbid') and token(c.get('name','')) and c.get('name') not in features and not (c.text or '').strip(),'CPU_FEATURE')
+   features.add(c.get('name'));need(len(features)<=512,'CPU_FEATURE_BOUND')
+  else:
+   need(c.tag not in seen,'CPU_DUPLICATE');seen.add(c.tag)
+   if c.tag=='model':continue
+   if c.tag=='vendor':need(not c.attrib and token(c.text or ''),'CPU_VENDOR')
+   elif c.tag=='topology':
+    need(set(c.attrib)<=set(('sockets','dies','clusters','cores','threads')) and all(re.fullmatch(r'[1-9][0-9]{0,3}',v) and int(v)<=4096 for v in c.attrib.values()) and not (c.text or '').strip(),'CPU_TOPOLOGY')
+   else:raise Refused('CPU_UNSUPPORTED')
+ return ET.tostring(cpu,encoding='utf-8')
+def versions():
+ raw=virsh('version','--daemon',limit=8192).decode('utf-8')
+ m=re.findall(r'^Running against daemon: ([0-9]+\.[0-9]+\.[0-9]+)$',raw,re.M)
+ need(len(m)==1,'LIBVIRT_VERSION');return m[0]
+def binary_version(path):
+ first=run([safe_emulator(path),'--version'],limit=8192).decode('utf-8').splitlines()[0]
+ m=re.fullmatch(r'QEMU emulator version ([0-9]+\.[0-9]+\.[0-9]+)(?: \((.*)\))?',first)
+ need(m is not None and scalar(m.group(2) or ''),'QEMU_VERSION');return m.group(1),m.group(2) or ''
+def caps(path,arch,machine):
+ raw=virsh('domcapabilities','--emulatorbin',path,'--arch',arch,'--machine',machine,'--virttype','kvm')
+ r=xml(raw,'domainCapabilities')
+ need(text(r,'path')==path and text(r,'domain')=='kvm' and text(r,'arch')==arch and text(r,'machine')==machine,'CAPABILITIES_IDENTITY')
+ return sha(raw)
+def observe(req):
+ need(set(req)==set(('action','host','vm_id','vm_uuid','deploy_id','domain_name','source','live','nics','nic_material_sha256')),'REMOTE_SHAPE')
+ need(req['action'] in ('SOURCE','TARGET') and isinstance(req['vm_id'],int) and not isinstance(req['vm_id'],bool) and 0<=req['vm_id']<=2147483647 and uid(req['vm_uuid']) and req['deploy_id']==req['vm_uuid'] and req['domain_name']=='one-'+str(req['vm_id']),'REMOTE_IDENTITY')
+ need(req['live'] in ('0','1') and isinstance(req['nic_material_sha256'],str) and re.fullmatch(r'[0-9a-f]{64}',req['nic_material_sha256']) and nic_sha(req['nics'])==req['nic_material_sha256'],'REMOTE_NETWORK_IDENTITY')
+ need(socket.gethostname()==req['host'],'HOST_IDENTITY');b=boot();libvirt=versions()
+ if req['action']=='SOURCE':
+  need(req['source'] is None,'REMOTE_SOURCE')
+  domain=req['domain_name']
+  need(virsh('domstate',domain,limit=128).decode().strip()=='running','DOMAIN_NOT_RUNNING')
+  did=virsh('domid',domain,limit=128).decode().strip();need(re.fullmatch(r'[1-9][0-9]*',did),'DOMAIN_ID')
+  need(virsh('domuuid',domain,limit=128).decode().strip()==req['vm_uuid'],'DOMAIN_UUID')
+  raw=virsh('dumpxml','--migratable',domain)
+  d=xml(raw,'domain');need(d.get('type')=='kvm' and text(d,'name')==domain and text(d,'uuid')==req['vm_uuid'],'DOMAIN_IDENTITY')
+  network=source_network(d,req['nics'],req['nic_material_sha256'])
+  cpu=cpu_xml(ET.tostring(one(d,'cpu'),encoding='utf-8'))
+  os_type=one(d,'os/type');arch=os_type.get('arch','');machine=os_type.get('machine','')
+  need(os_type.text=='hvm' and arch in ('x86_64','aarch64') and token(machine),'MACHINE_UNPROVEN')
+  emulator=text(d,'devices/emulator');safe_emulator(emulator)
+  qmp=json.loads(virsh('qemu-monitor-command',domain,'{"execute":"query-version"}',limit=8192),object_pairs_hook=unique)
+  need(isinstance(qmp,dict) and set(qmp)<=set(('return','id')) and isinstance(qmp.get('return'),dict),'QEMU_RUNTIME_VERSION')
+  q=qmp['return'].get('qemu');pkg=qmp['return'].get('package')
+  need(isinstance(q,dict) and set(q)==set(('major','minor','micro')) and all(type(q[k]) is int and 0<=q[k]<=9999 for k in q) and scalar(pkg),'QEMU_RUNTIME_VERSION')
+  version='.'.join(str(q[k]) for k in ('major','minor','micro'))
+  need(binary_version(emulator)==(version,pkg),'QEMU_RUNNING_BINARY_DIFFERS')
+  again=json.loads(virsh('qemu-monitor-command',domain,'{"execute":"query-version"}',limit=8192),object_pairs_hook=unique)
+  need(virsh('dumpxml','--migratable',domain)==raw and isinstance(again,dict) and again.get('return')==qmp['return'] and versions()==libvirt and binary_version(emulator)==(version,pkg) and source_network(d,req['nics'],req['nic_material_sha256'])==network,'SOURCE_MATERIAL_CHANGED')
+  need(virsh('domid',domain,limit=128).decode().strip()==did and virsh('domstate',domain,limit=128).decode().strip()=='running' and boot()==b,'SOURCE_CHANGED')
+  return {'boot_id':b,'domain_id':did,'domain_sha256':sha(raw),'cpu_xml':cpu.decode(),'cpu_sha256':sha(cpu),'emulator':emulator,'arch':arch,'machine':machine,'cpu_mode':'custom','qemu_version':version,'qemu_package':pkg,'libvirt_version':libvirt,**network}
+ s=req['source'];need(isinstance(s,dict) and set(s)==set(('boot_id','domain_id','domain_sha256','cpu_xml','cpu_sha256','emulator','arch','machine','cpu_mode','qemu_version','qemu_package','libvirt_version','network_sha256','bridge_mtus')),'SOURCE_PROFILE')
+ need(isinstance(s['network_sha256'],str) and re.fullmatch(r'[0-9a-f]{64}',s['network_sha256']),'SOURCE_NETWORK_PROFILE')
+ cpu=cpu_xml(s['cpu_xml'].encode());need(sha(cpu)==s['cpu_sha256'] and s['arch'] in ('x86_64','aarch64') and token(s['machine']),'SOURCE_PROFILE')
+ emulator=s['emulator'];safe_emulator(emulator);version,pkg=binary_version(emulator)
+ need(version==s['qemu_version'] and pkg==s['qemu_package'] and libvirt==s['libvirt_version'],'VERSION_COMPATIBILITY_UNPROVEN')
+ network=target_network(req['nics'],req['nic_material_sha256'],s['bridge_mtus'])
+ cap=caps(emulator,s['arch'],s['machine'])
+ compared=b''
+ if req['live']=='1':
+  compared=virsh('hypervisor-cpu-compare','/dev/stdin','--virttype','kvm','--emulator',emulator,'--arch',s['arch'],'--machine',s['machine'],'--error','--validate',stdin=cpu,limit=8192)
+  need(compared.strip(),'CPU_COMPARE_EMPTY')
+ need(boot()==b and versions()==libvirt and binary_version(emulator)==(version,pkg) and caps(emulator,s['arch'],s['machine'])==cap and target_network(req['nics'],req['nic_material_sha256'],s['bridge_mtus'])==network,'TARGET_CHANGED')
+ return {'boot_id':b,'capabilities_sha256':cap,'compare_sha256':sha(compared) if req['live']=='1' else '', 'qemu_version':version,'qemu_package':pkg,'libvirt_version':libvirt,'compatible':True,'network_sha256':network['network_sha256'],'network_compatible':True,'cpu_checked':req['live']=='1'}
+def main():
+ global DEADLINE
+ DEADLINE=time.monotonic()+18
+ raw=sys.stdin.buffer.read(65537);need(len(raw)<=65536,'REMOTE_INPUT_BOUND')
+ request=json.loads(raw,object_pairs_hook=unique)
+ result=observe(request)
+ sys.stdout.write(json.dumps(result,separators=(',',':'),sort_keys=True)+'\n')
+if __name__=='__main__':
+ try:main()
+ except Exception as exc:
+  code=str(exc) if isinstance(exc,Refused) else 'OBSERVATION_UNAVAILABLE'
+  sys.stderr.write(code+'\n');sys.exit(1)
+'''
+
+
+def ssh_observe(host, request, deadline):
+    require(host_name(host), "SSH_HOST")
+    # Keep the existing oneadmin key and known-host custody. No new trust file,
+    # host-key acceptance, agent, tunnel, local command or connection reuse.
+    argv = ["/usr/bin/ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
+            "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+            "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "IdentitiesOnly=yes",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+            "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "LogLevel=ERROR",
+            "oneadmin@" + host, "/usr/bin/python3", "-c", shlex.quote(REMOTE_PROGRAM)]
+    raw = bounded_process(argv, json.dumps(request, separators=(",", ":")).encode(),
+                          deadline, 65536)
+    try:
+        result = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise Unqualified("REMOTE_RESULT")
+    require(isinstance(result, dict), "REMOTE_RESULT")
+    return result
+
+
+def semantic_sha256(values):
+    framed = bytearray(b"ONEDRS_CPU_NETWORK_SEMANTIC_V2\x00")
+    for key in SEMANTIC_FIELDS:
+        value = values[key]
+        require(isinstance(value, str) and len(value.encode()) <= 1024
+                and not any(ord(c) < 32 or ord(c) == 127 for c in value), "RESULT_SCALAR")
+        for part in (key.encode(), value.encode()):
+            framed.extend(struct.pack(">I", len(part)))
+            framed.extend(part)
+    return hashlib.sha256(framed).hexdigest()
+
+
+def collect(request, observe=ssh_observe, now=time.time):
+    deadline = time.monotonic() + 23
+    data = {"action": "SOURCE", "host": request["SOURCE_HOST"], "vm_id": int(request["VM_ID"]),
+            "vm_uuid": request["VM_UUID"], "deploy_id": request["DEPLOY_ID"], "domain_name": request["DOMAIN_NAME"], "source": None,
+            "live": request["LIVE"], "nic_material_sha256": request["NIC_MATERIAL_SHA256"], "nics": request["NICS"]}
+    source = observe(request["SOURCE_HOST"], data, deadline)
+    require(set(source) == {"boot_id", "domain_id", "domain_sha256", "cpu_xml", "cpu_sha256",
+                           "emulator", "arch", "machine", "cpu_mode", "qemu_version",
+                           "qemu_package", "libvirt_version", "network_sha256", "bridge_mtus"}, "SOURCE_RESULT")
+    require(canonical_uuid(source["boot_id"]) and source["cpu_mode"] == "custom"
+            and re.fullmatch(r"[1-9][0-9]*", source["domain_id"]), "SOURCE_RESULT")
+    require(hashlib.sha256(source["cpu_xml"].encode()).hexdigest() == source["cpu_sha256"],
+            "SOURCE_CPU_BINDING")
+    require(isinstance(source["bridge_mtus"], dict)
+            and set(source["bridge_mtus"]) == {n["BRIDGE"] for n in request["NICS"]}
+            and all(isinstance(v, str) and re.fullmatch(r"[1-9][0-9]{0,4}", v)
+                    and 68 <= int(v) <= 65535 for v in source["bridge_mtus"].values()),
+            "SOURCE_NETWORK_BINDING")
+    data.update(action="TARGET", host=request["TARGET_HOST"], source=source)
+    target = observe(request["TARGET_HOST"], data, deadline)
+    require(set(target) == {"boot_id", "capabilities_sha256", "compare_sha256", "qemu_version",
+                           "qemu_package", "libvirt_version", "compatible", "network_sha256",
+                           "network_compatible", "cpu_checked"}
+            and target["compatible"] is True and canonical_uuid(target["boot_id"])
+            and target["network_compatible"] is True
+            and target["cpu_checked"] is (request["LIVE"] == "1"), "TARGET_RESULT")
+    require(source["qemu_version"] == target["qemu_version"]
+            and source["qemu_package"] == target["qemu_package"]
+            and source["libvirt_version"] == target["libvirt_version"], "VERSION_BINDING")
+    values = {k: request[k] for k in INPUT_FIELDS}
+    values.update(SOURCE_BOOT_ID=source["boot_id"], TARGET_BOOT_ID=target["boot_id"],
+                  SOURCE_DOMAIN_ID=source["domain_id"], SOURCE_DOMAIN_SHA256=source["domain_sha256"],
+                  SOURCE_CPU_SHA256=source["cpu_sha256"], TARGET_CAPABILITIES_SHA256=target["capabilities_sha256"],
+                  EMULATOR=source["emulator"], ARCH=source["arch"], MACHINE=source["machine"], CPU_MODE=source["cpu_mode"],
+                  SOURCE_QEMU_VERSION=source["qemu_version"], SOURCE_QEMU_PACKAGE=source["qemu_package"],
+                  TARGET_QEMU_VERSION=target["qemu_version"], TARGET_QEMU_PACKAGE=target["qemu_package"],
+                  SOURCE_LIBVIRT_VERSION=source["libvirt_version"], TARGET_LIBVIRT_VERSION=target["libvirt_version"],
+                  COMPARE_SHA256=target["compare_sha256"], SOURCE_NETWORK_SHA256=source["network_sha256"],
+                  TARGET_NETWORK_SHA256=target["network_sha256"], NETWORK_COMPATIBLE="1",
+                  CPU_CHECKED=request["LIVE"], COMPATIBLE="1")
+    for field in ("SOURCE_DOMAIN_SHA256", "SOURCE_CPU_SHA256", "TARGET_CAPABILITIES_SHA256",
+                  "SOURCE_NETWORK_SHA256", "TARGET_NETWORK_SHA256"):
+        require(re.fullmatch(r"[0-9a-f]{64}", values[field]), "RESULT_DIGEST")
+    require((request["LIVE"] == "1" and re.fullmatch(r"[0-9a-f]{64}", values["COMPARE_SHA256"]))
+            or (request["LIVE"] == "0" and values["COMPARE_SHA256"] == ""), "RESULT_CPU_CHECK")
+    values["SEMANTIC_SHA256"] = semantic_sha256(values)
+    values["ISSUED_AT"] = str(int(now()))
+    root = ET.Element("ONEDRS_CPU_PROOF")
+    for key in (*INPUT_FIELDS, *(k for k in SEMANTIC_FIELDS if k not in INPUT_FIELDS), "ISSUED_AT", "SEMANTIC_SHA256"):
+        ET.SubElement(root, key).text = values[key]
+    raw = ET.tostring(root, encoding="utf-8")
+    require(len(raw) <= 65536, "RESULT_BOUND")
+    return raw
+
+
+def main():
+    require(len(sys.argv) == 1, "ARGUMENTS_NOT_SUPPORTED")
+    raw = sys.stdin.buffer.read(16385)
+    request = parse_request(raw)
+    sys.stdout.buffer.write(collect(request) + b"\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        code = str(exc) if isinstance(exc, Unqualified) else "OBSERVATION_UNAVAILABLE"
+        sys.stderr.write(code + "\n")
+        sys.exit(1)

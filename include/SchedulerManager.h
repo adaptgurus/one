@@ -66,6 +66,8 @@ public:
      */
     void trigger_optimize(int cluster_id, const std::string& request_nonce = "",
                           const std::string& expected_template = "");
+    void trigger_explicit_move(int cluster_id, int vm_id, int target, bool live,
+                               const std::string& nonce, const std::string& policy);
 
     /**
      * Placement finished, if needed start a new placement

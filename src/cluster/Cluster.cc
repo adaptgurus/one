@@ -253,6 +253,19 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
         return -1;
     }
 
+    if (!validate_field("ALLOW_PLACEMENT_OVERRIDE", std::regex(R"(^(|yes|no)$)")) ||
+        !validate_field("MAX_PLACEMENT_OVERRIDE_SECONDS", std::regex(R"(^(|[1-9]\d{0,3})$)")))
+        return -1;
+    const auto override_maximum = one_drs->vector_value("MAX_PLACEMENT_OVERRIDE_SECONDS");
+    int override_seconds = 0;
+    if ((!override_maximum.empty() &&
+         (one_drs->vector_value("MAX_PLACEMENT_OVERRIDE_SECONDS", override_seconds) != 0 || override_seconds > 3600)) ||
+        (one_drs->vector_value("ALLOW_PLACEMENT_OVERRIDE") == "yes" && override_maximum.empty()))
+    {
+        error = "Native placement override requires an explicit finite maximum from 1 to 3600 seconds";
+        return -1;
+    }
+
     static const std::vector<std::string> resilience_percent_attr = {
         "CPU_RESERVE_PERCENT",
         "MEMORY_RESERVE_PERCENT"

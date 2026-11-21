@@ -76,7 +76,8 @@ public:
      */
     int placement_guard(VirtualMachine& vm, int target_hid, bool enforce,
                         std::unique_ptr<VMGroup>& held_group, std::string& error,
-                        int max_group_migrations = -1);
+                        int max_group_migrations = -1,
+                        const std::string& explicit_move_nonce = "");
 
     // Read the current native OneDRS disruption limit for a plan-owned move.
     // This is a policy read, not a second placement authority.

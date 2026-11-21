@@ -19,6 +19,7 @@
 #include "AuthRequest.h"
 #include "Nebula.h"
 #include "ClusterPool.h"
+#include "OneDRSMove.h"
 
 using namespace std;
 
@@ -174,7 +175,7 @@ void VMGroupPool::authorize(const VectorAttribute * va, int uid, AuthRequest* ar
 
 int VMGroupPool::placement_guard(VirtualMachine& vm, int target_hid, bool enforce,
                                   unique_ptr<VMGroup>& held_group, string& error,
-                                  int max_group_migrations)
+                                  int max_group_migrations,const string& explicit_move_nonce)
 {
     if (held_group)
     {
@@ -206,8 +207,22 @@ int VMGroupPool::placement_guard(VirtualMachine& vm, int target_hid, bool enforc
         error.clear();
         return 0;
     }
-    return held_group->check_placement(vm.get_oid(), target_hid,
+    std::set<std::string> waived;
+    if(!one_drs_move::placement_waivers(vm,target_hid,*held_group,explicit_move_nonce,waived,error))
+        return VMGroup::PLACEMENT_INVALID;
+    if(waived.empty())return held_group->check_placement(vm.get_oid(), target_hid,
         membership->vector_value("ROLE"), error, max_group_migrations);
+    std::vector<VMGroup::PlacementViolation> findings;
+    const int rc=held_group->check_placement(vm.get_oid(),target_hid,membership->vector_value("ROLE"),
+                                            error,max_group_migrations,true,nullptr,&findings);
+    if(rc!=0)return rc; // Identity, busy and disruption limits are never waived.
+    std::set<std::string> actual;
+    for(const auto& finding:findings)
+        actual.insert(one_drs_move::violation_id(*held_group,vm.get_oid(),target_hid,
+                                                finding.code,finding.peer_vm_id));
+    if(actual!=waived)
+    {error="Native placement findings differ from the exact original waiver set";return VMGroup::PLACEMENT_INVALID;}
+    return 0;
 }
 
 int VMGroupPool::migration_limit(int cluster_id, int& limit, string& error)

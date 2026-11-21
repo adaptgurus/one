@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "ClusterAPI.h"
+#include "OneDRSMove.h"
 #include "OneDRSCompliance.h"
 
 #include "DatastorePool.h"
@@ -487,6 +488,7 @@ Request::ErrorCode ClusterAPI::OptimizeChecked(int oid,
             att.resp_msg = "Native plan/request changed or is busy; refresh before generating";
             return Request::ACTION;
         }
+        if(!one_drs_move::settle_completed(*plan,att.resp_msg))return Request::ACTION;
         plan->begin_generate(request_nonce, expected_template_sha256,
                              expected_plan_sha256, planm->request_instance());
         if (pool->update(plan.get()) != 0)
@@ -581,6 +583,7 @@ Request::ErrorCode ClusterAPI::PlanDelete(int oid,
         return Request::ACTION;
     }
 
+    if(!one_drs_move::settle_completed(*plan,att.resp_msg))return Request::ACTION;
     plan->clear();
 
     if (plpool->update(plan.get()) != 0)
@@ -601,6 +604,10 @@ int ClusterAPI::drop(std::unique_ptr<PoolObjectSQL> object,
                      RequestAttributes& att)
 {
     int oid = object->get_oid();
+    {
+        auto plan=Nebula::instance().get_planpool()->get(oid);
+        if(plan&&!one_drs_move::settle_completed(*plan,att.resp_msg))return Request::ACTION;
+    }
     int rc = SharedAPI::drop(std::move(object), false, att);
 
     if (rc != 0)

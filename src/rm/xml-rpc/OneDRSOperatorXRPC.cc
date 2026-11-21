@@ -9,6 +9,7 @@
 #include "SchedulerManager.h"
 #include "AclManager.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSMove.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSOperatorInput.h"
 #include "OneDRSOperatorJournal.h"
@@ -134,6 +135,8 @@ bool group_condition(VMGroup& group, const string& expected, RequestAttributes& 
 }
 bool vm_condition(VirtualMachine& vm, const string& expected, RequestAttributes& att)
 {
+    if(!one_drs_move::idle(vm.get_oid()))
+    {att.resp_msg="The original native explicit move remains unresolved";return false;}
     string actual;
     if (!digest(expected) || !vm_digest(vm, actual, att.resp_msg) || actual != expected)
     {
@@ -152,6 +155,33 @@ bool vm_condition(VirtualMachine& vm, const string& expected, RequestAttributes&
 
 enum class GroupAction { CAPABILITIES, INFO, CREATE, UPDATE, DELETE, ROLE_ADD, ROLE_UPDATE, ROLE_DELETE };
 enum class VMAction { INFO, MEMBER_ADD, MEMBER_REMOVE, RECONCILE, BLOCK, RESCHED, ADOPT };
+
+class VMExplicitMove : public RequestXRPC, public VirtualMachineAPI
+{
+public:
+    VMExplicitMove(const string& name,const string& signature,int phase,size_t count):
+        RequestXRPC(name,"Native explicit destination checked move",signature),
+        VirtualMachineAPI(static_cast<Request&>(*this)),phase(phase),arguments(count)
+    {request.auth_op(AuthRequest::MANAGE);}
+    void request_execute(xmlrpc_c::paramList const& params,RequestAttributesXRPC& att) override
+    {
+        if(params.size()!=arguments)
+        {att.resp_msg="Unexpected native checked move arguments";response(Request::RPC_API,-1,att);return;}
+        const int vid=params.getInt(1);
+        att.set_auth_op(VMActions::MIGRATE_ACTION);
+        const auto auth=vm_authorization(vid,0,0,att,0,0,0);
+        if(auth!=Request::SUCCESS){response(auth,vid,att);return;}
+        string body;bool ok=false,rejected_before_claim=false;
+        if(phase==0)ok=one_drs_move::preflight(vid,params.getInt(2),params.getBoolean(3),att,body,att.resp_msg);
+        else if(phase==1)ok=one_drs_move::checked(vid,params.getString(2),params.getString(3),att,att.resp_msg,rejected_before_claim);
+        else ok=one_drs_move::readback(vid,params.getString(2),att,body,att.resp_msg);
+        if(phase==1)response(ok?Request::SUCCESS:(rejected_before_claim?Request::ONEDRS_NO_DISPATCH:Request::ACTION),vid,att);
+        else response(ok?Request::SUCCESS:Request::ACTION,body,att);
+    }
+private:
+    int phase;
+    size_t arguments;
+};
 
 bool template_input(const string& raw, Template& tmpl, bool create, bool role,
                      RequestAttributes& att)
@@ -682,6 +712,12 @@ private:
 
 void register_onedrs_operator_methods(const OneDRSMethodRegistrar& add_method)
 {
+    add_method("one.vm.onedrsmovepreflight",xmlrpc_c::methodPtr(
+        new VMExplicitMove("one.vm.onedrsmovepreflight","A:siib",0,4)));
+    add_method("one.vm.onedrsmovechecked",xmlrpc_c::methodPtr(
+        new VMExplicitMove("one.vm.onedrsmovechecked","A:siss",1,4)));
+    add_method("one.vm.onedrsmovereadback",xmlrpc_c::methodPtr(
+        new VMExplicitMove("one.vm.onedrsmovereadback","A:sis",2,3)));
     const auto group = [&](const char* name, const char* signature, GroupAction action, size_t count)
     { add_method(name, xmlrpc_c::methodPtr(new GroupOperator(name, signature, action, count))); };
     group("one.vmgroup.operatorcapabilities", "A:s", GroupAction::CAPABILITIES, 1);

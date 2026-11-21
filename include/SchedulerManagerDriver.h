@@ -54,6 +54,8 @@ public:
 
     void optimize(int cluster_id, const std::string& request_nonce = "",
                   const std::string& expected_template = "") const;
+    void explicit_move(int cluster_id, int vm_id, int target, bool live,
+                       const std::string& nonce, const std::string& policy) const;
 
     void log_vm(int id, const std::string& msg) const;
 
@@ -75,13 +77,13 @@ protected:
 
     int setup_place_pools(SchedRequest& sr) const;
 
-    int setup_optimize_pools(int cluster_id, SchedRequest& sr) const;
+    int setup_optimize_pools(int cluster_id, SchedRequest& sr, bool read_only = false) const;
 
     /**
      *  Creates a match-making request.
      *    @param sr, includes the set of VMs and resources to generate the match-making
      */
-    void match(SchedRequest& sr, const std::string& ebase) const;
+    void match(SchedRequest& sr, const std::string& ebase, bool read_only = false) const;
 
     /* ---------------------------------------------------------------------- */
     /* Driver Interface                                                       */

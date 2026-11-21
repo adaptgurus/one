@@ -153,6 +153,23 @@ bool read_only_ready();
 // Compare two tokens around all native RO reads; changed/unavailable is UNKNOWN.
 bool read_only_snapshot_token(std::string& token);
 
+// A native caller may retain an already-observed coherent token while publishing
+// only its own plan/journal and acquiring the existing admission lease. Acquire
+// after every object lock and the move-journal lock; never take object locks or
+// perform a driver call while this guard exists. No metadata initialization.
+class SnapshotGuard
+{
+public:
+    explicit SnapshotGuard(const std::string& expected);
+    ~SnapshotGuard();
+    bool ready() const;
+    SnapshotGuard(const SnapshotGuard&) = delete;
+    SnapshotGuard& operator=(const SnapshotGuard&) = delete;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
 std::string status_xml();
 }
 #endif

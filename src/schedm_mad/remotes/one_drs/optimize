@@ -29,6 +29,11 @@ from lib import OptimizerParser, OptimizerSerializer
 
 
 def run(decoded_data: bytes) -> int:
+    from lib.fixed_move import fixed_request, run_fixed
+    fixed = fixed_request(decoded_data)
+    if fixed is not None:
+        sys.stdout.write(run_fixed(decoded_data, fixed))
+        return 0
     from lib.checked_request import request_binding, error_result
     binding = request_binding(decoded_data)
     parser = None

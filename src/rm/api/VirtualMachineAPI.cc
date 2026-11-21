@@ -22,6 +22,7 @@
 #include "HostPool.h"
 #include "OneDRSEligibility.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSMove.h"
 #include "OneDRSNativeContext.h"
 #include "OneDRSFencedRecovery.h"
 #include "ImagePool.h"
@@ -998,6 +999,9 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         return Request::ACTION;
     }
 
+    if(!one_drs_move::dispatch_vm(*vm,hid,live,att,att.resp_msg))
+        return Request::ACTION;
+
     if (!att.checked_plan_generation.empty())
     {
         if (att.checked_action_id < 0 || cluster_id != att.checked_plan_id ||
@@ -1086,7 +1090,7 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         group_pool->migration_limit(vm->get_cid(), group_limit, att.resp_msg) != 0)
         return Request::ACTION;
     const int group_rc = group_pool->placement_guard(*vm, hid, enforce,
-        placement_group, att.resp_msg, group_limit);
+        placement_group, att.resp_msg, group_limit,att.explicit_move_nonce);
     if (group_rc != 0)
     {
         att.group_placement_busy = group_rc == VMGroup::PLACEMENT_BUSY &&
@@ -1282,6 +1286,12 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
     // ------------------------------------------------------------------------
     // Add a new history record and update volatile DISK attributes
     // ------------------------------------------------------------------------
+
+    // Final native-owned CPU observation/expiry and original caller authority
+    // follow ordinary compatibility checks, immediately before VM/history
+    // publication. No caller can set this server-only explicit move nonce.
+    if(!att.explicit_move_nonce.empty()&&
+       !one_drs_move::dispatch_vm(*vm,hid,live,att,att.resp_msg,true))return Request::ACTION;
 
     set_volatile_disk_info(vm.get(), ds_id);
 

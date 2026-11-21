@@ -18,6 +18,7 @@
 #include "SchedulerHostContext.h"
 #include "OneDRSEligibility.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSMove.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSFencedRecovery.h"
 #include "PlanManager.h"
@@ -206,6 +207,55 @@ void SchedulerManagerDriver::optimize(int cluster_id, const std::string& request
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
+
+void SchedulerManagerDriver::explicit_move(int cluster_id, int vm_id, int target, bool live,
+                                           const std::string& nonce, const std::string& policy) const
+{
+    const auto refuse = [&](const std::string& error)
+    { one_drs_move::scheduler_failed(nonce, error); };
+    std::string epoch, error, token;
+    if (!one_drs_admission::read_only_snapshot_token(token) ||
+        one_drs_admission::capture_start(epoch,error)!=one_drs_admission::OK)
+    { refuse("Native material authority is unavailable or busy"); return; }
+    SchedRequest sr(vmpool,hpool,dspool,vnpool,upool,clpool);
+    if (setup_optimize_pools(cluster_id,sr,true)!=0)
+    { refuse("Native fixed-move inventory is unavailable"); return; }
+    auto cluster=sr.clpool.get(cluster_id);
+    if (!cluster || cluster->template_sha256()!=policy)
+    { refuse("Native fixed-move policy changed"); return; }
+    const int protection=one_drs_admission::protection_policy(*cluster,error);
+    if (protection!=one_drs_admission::OK && protection!=one_drs_admission::UNPROTECTED)
+    { refuse(error); return; }
+    match(sr,"",true);
+    const auto selected=sr.match.requirements.find(vm_id);
+    if (!sr.reserve_error.empty() || !sr.match.vms.count(vm_id) ||
+        selected==sr.match.requirements.end() || !selected->second.host_ids.count(target))
+    { refuse("Fixed destination is outside the complete native hard matching input"); return; }
+    std::ostringstream input;
+    if (scheduler_message(sr,input)!=0)
+    { refuse("Native fixed-move input could not be constructed"); return; }
+    auto message=input.str();
+    const auto close=message.rfind("</SCHEDULER_DRIVER_ACTION>");
+    if (close==std::string::npos) { refuse("Invalid native scheduler envelope"); return; }
+    message.insert(close,"<ONE_DRS_REQUEST><NONCE>"+nonce+"</NONCE><CLUSTER_ID>"+
+        std::to_string(cluster_id)+"</CLUSTER_ID><TEMPLATE_SHA256>"+policy+
+        "</TEMPLATE_SHA256></ONE_DRS_REQUEST><ONE_DRS_FIXED_MOVE><NONCE>"+nonce+
+        "</NONCE><VM_ID>"+std::to_string(vm_id)+"</VM_ID><TARGET_HOST_ID>"+
+        std::to_string(target)+"</TARGET_HOST_ID><LIVE>"+(live?"1":"0")+
+        "</LIVE></ONE_DRS_FIXED_MOVE>");
+    std::string closing_token;
+    if (!one_drs_admission::read_only_snapshot_token(closing_token) || closing_token!=token ||
+        !one_drs_move::scheduler_input(nonce,message,error))
+    { refuse(error.empty()?"Native material changed during fixed-move capture":error); return; }
+    one_drs_admission::InputBinding binding;
+    if (one_drs_admission::bind_input("OPTIMIZE",cluster_id,epoch,message,binding,error)!=one_drs_admission::OK)
+    { refuse(error); return; }
+    message.insert(message.rfind("</SCHEDULER_DRIVER_ACTION>"),binding.to_xml());
+    input.str("");input.clear();input<<message;
+    // The normal, packaged native scheduler MAD computes the existing proof.
+    // Its correlated result is intercepted before ordinary plan publication.
+    optimize(cluster_id,input);
+}
 
 int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstream& oss) const
 {
@@ -461,7 +511,7 @@ int SchedulerManagerDriver::setup_place_pools(SchedRequest &sr) const
     return 0;
 }
 
-int SchedulerManagerDriver::setup_optimize_pools(int cluster_id, SchedRequest& sr) const
+int SchedulerManagerDriver::setup_optimize_pools(int cluster_id, SchedRequest& sr, bool read_only) const
 {
     // -------------------------------------------------------------------------
     // Setup VM pool with pending VMs
@@ -481,7 +531,7 @@ int SchedulerManagerDriver::setup_optimize_pools(int cluster_id, SchedRequest& s
     }
     else if ( sr.hpool.ids.empty() )
     {
-        log_cluster(cluster_id, "Optimize: No hosts enabled in cluster");
+        if (!read_only) log_cluster(cluster_id, "Optimize: No hosts enabled in cluster");
         return -1;
     }
 
@@ -518,7 +568,7 @@ int SchedulerManagerDriver::setup_optimize_pools(int cluster_id, SchedRequest& s
 
     if ( sr.dspool.ids.empty() )
     {
-        log_cluster(cluster_id, "Optimize: No system datastores found in cluster");
+        if (!read_only) log_cluster(cluster_id, "Optimize: No system datastores found in cluster");
         return -1;
     }
 
@@ -609,7 +659,7 @@ static int match_networks(SchedRequest& sr, VirtualMachine * vm, std::string& er
 
 static AuthRequest::Operation get_vm_auth_op(VMActions::Action action);
 
-void SchedulerManagerDriver::match(SchedRequest& sr, const std::string& ebase) const
+void SchedulerManagerDriver::match(SchedRequest& sr, const std::string& ebase, bool read_only) const
 {
     int rc;
     std::string error;
@@ -637,7 +687,7 @@ void SchedulerManagerDriver::match(SchedRequest& sr, const std::string& ebase) c
 
         if ( rc == -1 )
         {
-            if (!error.empty())
+            if (!read_only && !error.empty())
             {
                 log_vm(vm_id, ebase + error);
             }
@@ -649,7 +699,7 @@ void SchedulerManagerDriver::match(SchedRequest& sr, const std::string& ebase) c
 
         if ( rc == -1 )
         {
-            if (!error.empty())
+            if (!read_only && !error.empty())
             {
                 log_vm(vm_id, ebase + error);
             }
@@ -661,7 +711,7 @@ void SchedulerManagerDriver::match(SchedRequest& sr, const std::string& ebase) c
 
         if ( rc == -1 )
         {
-            if (!error.empty())
+            if (!read_only && !error.empty())
             {
                 log_vm(vm_id, ebase + error);
             }

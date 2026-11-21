@@ -220,6 +220,9 @@ string Plan::to_xml() const
         oss << action.to_xml();
     }
 
+    if (!_explicit_move_nonce.empty())
+        oss << "<EXPLICIT_MOVE><NONCE>" << _explicit_move_nonce << "</NONCE><LIVE>"
+            << (_explicit_move_live ? 1 : 0) << "</LIVE></EXPLICIT_MOVE>";
     oss << _request.to_xml() << _admission_proof.to_xml() << "</PLAN>";
 
     return oss.str();
@@ -245,6 +248,11 @@ bool Plan::renew_generation()
 
 int Plan::validate_checked(const std::string& expected_sha256, std::string& error) const
 {
+    if (!_explicit_move_nonce.empty())
+    {
+        error = "An explicit move requires its original native checked move authorization";
+        return -1;
+    }
     if (generating())
     {
         error = "Native recommendation generation is in progress";
@@ -291,6 +299,17 @@ int Plan::from_xml(const std::string& xml)
     }
 
     return rebuild_attributes();
+}
+
+bool Plan::start_explicit_move(const std::string& nonce, bool live, std::string& error)
+{
+    if (nonce.size()!=64 || nonce.find_first_not_of("0123456789abcdef")!=std::string::npos ||
+        _actions.size()!=1 || validate_checked(sha256(),error)!=0) return false;
+    _explicit_move_nonce=nonce;
+    _explicit_move_live=live;
+    _checked_execution=true;
+    _state=PlanState::APPLYING;
+    return true;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -395,6 +414,21 @@ int Plan::rebuild_attributes()
         return value.size() == 64 && std::all_of(value.begin(), value.end(),
             [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
     };
+    _explicit_move_nonce.clear();
+    _explicit_move_live=false;
+    if (count_nodes("/PLAN/EXPLICIT_MOVE") > 1) return -1;
+    if (count_nodes("/PLAN/EXPLICIT_MOVE") == 1)
+    {
+        int move_live=-1;
+        if (count_nodes("/PLAN/EXPLICIT_MOVE/*")!=2 ||
+            count_nodes("/PLAN/EXPLICIT_MOVE/NONCE")!=1 ||
+            count_nodes("/PLAN/EXPLICIT_MOVE/LIVE")!=1 ||
+            xpath(_explicit_move_nonce,"/PLAN/EXPLICIT_MOVE/NONCE","") ||
+            xpath(move_live,"/PLAN/EXPLICIT_MOVE/LIVE",-1) ||
+            !valid_digest(_explicit_move_nonce) || (move_live!=0&&move_live!=1) ||
+            !_checked_execution) return -1;
+        _explicit_move_live=move_live==1;
+    }
     const auto scalar = [this](const std::string& path, std::string& value, bool required)
     {
         std::vector<xmlNodePtr> nodes;

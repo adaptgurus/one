@@ -161,6 +161,10 @@ public:
     { return _state != PlanState::NONE || has_request() ? sha256() : ""; }
     const std::string& response_nonce() const { return _response_nonce; }
     const std::string& response_error() const { return _response_error; }
+    const std::string& explicit_move_nonce() const { return _explicit_move_nonce; }
+    bool explicit_move_live() const { return _explicit_move_live; }
+    // Internal checked owner only. Ordinary APPLY cannot authorize this plan.
+    bool start_explicit_move(const std::string& nonce, bool live, std::string& error);
     void begin_generate(const std::string& nonce, const std::string& policy,
                         const std::string& base, const std::string& instance);
     bool accept_generated(const Plan& response);
@@ -205,6 +209,8 @@ public:
         _request = {};
         _response_nonce.clear();
         _response_error.clear();
+        _explicit_move_nonce.clear();
+        _explicit_move_live = false;
         _admission_proof = {};
     }
 
@@ -266,6 +272,8 @@ private:
     one_drs_admission::Proof _admission_proof;
     // Driver response bindings are never written into durable plan identity.
     std::string _response_nonce, _response_error;
+    std::string _explicit_move_nonce;
+    bool _explicit_move_live = false;
 
     /**
      * List of actions which should be exectuted

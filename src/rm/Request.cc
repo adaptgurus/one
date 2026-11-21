@@ -78,6 +78,7 @@ string Request::failure_message(ErrorCode ec,
         case ErrorCode::ACTION:
         case ErrorCode::RPC_API:
         case ErrorCode::INTERNAL:
+        case ErrorCode::ONEDRS_NO_DISPATCH:
             oss << att.resp_msg;
             break;
 
