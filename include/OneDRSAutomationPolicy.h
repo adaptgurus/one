@@ -17,7 +17,7 @@ inline std::string sha256(const VectorAttribute* policy)
     auto values = policy->value();
     values.erase("AUTOMATION"); // The record scopes permitted modes separately.
     for (const auto* name : {
-        "BENEFIT_GATE_ENABLED", "POLICY", "MIGRATION_THRESHOLD",
+        "BENEFIT_GATE_ENABLED", "PRODUCTION_ONLY", "POLICY", "MIGRATION_THRESHOLD",
         "HOST_MIGRATION_THRESHOLD", "DS_MIGRATION_THRESHOLD", "ENABLED",
         "FAILURE_DOMAIN_SPREAD", "REQUIRE_FAILURE_DOMAIN_LABELS",
         "COMBINED_FAILURE_MODES", "HOST_FAILURE_TOLERANCE",
@@ -47,3 +47,4 @@ inline bool benefit_enabled(const VectorAttribute* policy)
 }
 }
 #endif
+

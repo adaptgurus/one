@@ -17,6 +17,7 @@ namespace one_drs_fence_proof
 namespace
 {
 constexpr const char* PROTOCOL = "ONE_DRS_FENCED_RECOVERY_V1";
+constexpr const char* PRODUCTION_PROTOCOL = "ONE_DRS_FENCED_RECOVERY_V2";
 using Doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
 using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
@@ -215,7 +216,7 @@ std::string VMHistory::to_xml() const
 }
 std::string Proof::to_xml() const
 {
-    std::string out = "<ONE_DRS_FENCE_PAYLOAD>" + tag("PROTOCOL", std::string(PROTOCOL)) + tag("KIND", kind) +
+    std::string out = "<ONE_DRS_FENCE_PAYLOAD>" + tag("PROTOCOL", std::string(physical_evidence_sha256.empty() ? PROTOCOL : PRODUCTION_PROTOCOL)) + tag("KIND", kind) +
         tag("REALM", realm) + tag("AUTHORITY_EPOCH", authority_epoch) + tag("SEQUENCE", sequence) +
         tag("EVENT_ID", event_id) + tag("ISSUED_AT", issued_at) + tag("EXPIRES_AT", expires_at) +
         tag("CONFIGURATION_SHA256", configuration_sha256) + tag("CANDIDATE_SHA256", candidate_sha256) +
@@ -223,7 +224,9 @@ std::string Proof::to_xml() const
         tag("SOURCE_BOOT_ID", source_boot_id) + "<SOURCE_POWER_STATE>OFF</SOURCE_POWER_STATE>" +
         tag("CLAIM_SHA256", claim_sha256) + "<AFFECTED_VMS>";
     for (const auto& value : affected) out += value.to_xml();
-    return out + "</AFFECTED_VMS></ONE_DRS_FENCE_PAYLOAD>";
+    out += "</AFFECTED_VMS>";
+    if (!physical_evidence_sha256.empty()) out += tag("PHYSICAL_EVIDENCE_SHA256", physical_evidence_sha256);
+    return out + "</ONE_DRS_FENCE_PAYLOAD>";
 }
 std::string wrap(const std::string& payload, const std::string& signature)
 {
@@ -269,10 +272,18 @@ bool verify(const std::string& envelope, const Configuration& config,
         if (number<int>(outer[0]) != 1 || !hex(sig, 128) || !unbase64(text(outer[1]), p.payload) ||
             wrap(p.payload, sig) != envelope) invalid("Fence envelope is not canonical version 1");
         auto inner = document(p.payload, "ONE_DRS_FENCE_PAYLOAD", MAX_ENVELOPE);
-        const auto f = children(xmlDocGetRootElement(inner.get()), {"PROTOCOL", "KIND", "REALM", "AUTHORITY_EPOCH", "SEQUENCE",
+        const bool production = p.payload.find("<ONE_DRS_FENCE_PAYLOAD><PROTOCOL>ONE_DRS_FENCED_RECOVERY_V2</PROTOCOL>") == 0;
+        std::vector<std::string> fields = {"PROTOCOL", "KIND", "REALM", "AUTHORITY_EPOCH", "SEQUENCE",
             "EVENT_ID", "ISSUED_AT", "EXPIRES_AT", "CONFIGURATION_SHA256", "CANDIDATE_SHA256", "POLICY_SHA256", "HOST",
-            "ERROR_EPOCH", "SOURCE_BOOT_ID", "SOURCE_POWER_STATE", "CLAIM_SHA256", "AFFECTED_VMS"});
-        if (text(f[0]) != PROTOCOL || text(f[14]) != "OFF") invalid("Fence purpose or power assertion is invalid");
+            "ERROR_EPOCH", "SOURCE_BOOT_ID", "SOURCE_POWER_STATE", "CLAIM_SHA256", "AFFECTED_VMS"};
+        if (production) fields.emplace_back("PHYSICAL_EVIDENCE_SHA256");
+        const auto f = children(xmlDocGetRootElement(inner.get()), fields);
+        if (text(f[0]) != (production ? PRODUCTION_PROTOCOL : PROTOCOL) || text(f[14]) != "OFF") invalid("Fence purpose or power assertion is invalid");
+        if (production)
+        {
+            p.physical_evidence_sha256 = text(f[17]);
+            if (!hex64(p.physical_evidence_sha256)) invalid("Production fence lacks independently verified physical evidence binding");
+        }
         p.kind = text(f[1]); p.realm = text(f[2]); p.authority_epoch = text(f[3]);
         p.sequence = number<std::uint64_t>(f[4]); p.event_id = text(f[5]);
         p.issued_at = number<std::int64_t>(f[6]); p.expires_at = number<std::int64_t>(f[7]);
@@ -333,7 +344,8 @@ bool refresh_transition(const Proof& prior, const Proof& incoming, std::string& 
 {
     if ((prior.kind != "CLAIM" && prior.kind != "REFRESH") || incoming.kind != "REFRESH" ||
         !same_hold(prior, incoming) || incoming.sequence <= prior.sequence ||
-        incoming.claim_sha256 != sha256(prior.payload))
+        incoming.claim_sha256 != sha256(prior.payload) ||
+        (!prior.physical_evidence_sha256.empty() && incoming.physical_evidence_sha256.empty()))
     { error = "Refresh must bind the exact active proof and unchanged physical source hold"; return false; }
     bool advanced = false;
     for (const auto& current : incoming.affected)
@@ -348,7 +360,13 @@ bool refresh_transition(const Proof& prior, const Proof& incoming, std::string& 
         { error = "Refresh requires exactly one later canceled native admission pair"; return false; }
         advanced = true;
     }
-    if (!advanced)
+    // A V2 production issuer may renew only after obtaining NEW, independently
+    // signed compute and storage observations. Native exact_affected and
+    // refresh_lineage still reject any pending driver, invented history, added
+    // VM or uncompleted removal. V1 keeps its original nonrenewable semantics.
+    const bool observed_again = hex64(prior.physical_evidence_sha256) && hex64(incoming.physical_evidence_sha256) &&
+        incoming.physical_evidence_sha256 != prior.physical_evidence_sha256 && incoming.issued_at > prior.issued_at;
+    if (!advanced && !observed_again)
     { error = "Refresh requires a current VM with a proven canceled admission; unchanged authority is not renewable"; return false; }
     error.clear(); return true;
 }
@@ -437,3 +455,4 @@ bool append_record(Record& r, const Proof& incoming, const Proof* prior, const P
     error.clear(); return true;
 }
 }
+

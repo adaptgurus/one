@@ -45,6 +45,9 @@ struct Proof
     std::string realm, authority_epoch, event_id, configuration_sha256;
     std::string candidate_sha256, policy_sha256, error_epoch, source_boot_id;
     std::string claim_sha256; // Empty for CLAIM; exact active payload SHA otherwise.
+    // V2 production issuer binds independently signed compute/storage evidence.
+    // Empty retains the original, nonrenewable V1 compatibility protocol.
+    std::string physical_evidence_sha256;
     std::uint64_t sequence = 0;
     std::int64_t issued_at = 0, expires_at = 0;
     HostBinding host;
@@ -89,3 +92,4 @@ bool append_record(Record& record, const Proof& incoming,
 bool refresh_transition(const Proof& prior, const Proof& incoming, std::string& error);
 }
 #endif
+

@@ -23,6 +23,7 @@
 #include "OneDRSMove.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSFencedRecovery.h"
+#include "OneDRSProduction.h"
 #include "PlanManager.h"
 #include "PlanPool.h"
 #include "SchedulerManagerMatch.h"
@@ -99,6 +100,25 @@ void SchedulerManagerDriver::place() const
             if (vmpool->get_cluster_vms(-1, -1, cid, resident) != 0) return;
             for (int vid : resident)
             {
+                // A nonselected VM on a physically fenced failed host is not
+                // surviving demand. Keep its native lifecycle and durable fence
+                // hold intact; this does not stop, delete or recover that VM.
+                if (sr.reserve_recovery_only && !selected.count(vid))
+                {
+                    auto vm = sr.vmpool.get(vid);
+                    auto cluster = sr.clpool.get(cid);
+                    bool only = false;
+                    if (!vm || !cluster || !one_drs_production::policy(*cluster, only, admission_error)) return;
+                    if (only && !one_drs_production::selected(*vm) &&
+                        vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+                    {
+                        int source_hid = -1;
+                        if (one_drs_fenced_recovery::known_source(*vm, source_hid, admission_error) != one_drs_fenced_recovery::KNOWN) return;
+                        auto source = sr.hpool.get(source_hid);
+                        if (!source || source->get_state() != Host::ERROR || source->get_cluster_id() != cid) return;
+                        continue;
+                    }
+                }
                 all.insert(vid);
                 if (!selected.count(vid)) sr.reserve_background.insert(vid);
             }
@@ -481,6 +501,12 @@ int SchedulerManagerDriver::setup_place_pools(SchedRequest &sr) const
             }
             auto source = sr.hpool.get(source_hid);
             if (!source || source->get_state() != Host::ERROR) return -1;
+            auto cluster = clpool->get_ro(source->get_cluster_id());
+            if (!cluster || !one_drs_production::eligible(*vm, *cluster, fence_error))
+            {
+                log_vm(vid, "Production recovery is held: " + fence_error);
+                continue;
+            }
             recovery.push_back(vid);
         }
         else ordinary.push_back(vid);
@@ -1184,3 +1210,4 @@ static AuthRequest::Operation get_vm_auth_op(VMActions::Action action)
 
     return AuthRequest::ADMIN;
 }
+

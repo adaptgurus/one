@@ -1,5 +1,6 @@
 #include "OneDRSFencedRecovery.h"
 #include "OneDRSFenceProof.h"
+#include "OneDRSProduction.h"
 #include "OneDRSAdmission.h"
 #include "ClusterPool.h"
 #include "HostPool.h"
@@ -7,6 +8,7 @@
 #include "VirtualMachinePool.h"
 #include "VirtualMachineManager.h"
 #include "VirtualMachineManagerDriver.h"
+#include "SchedulerManager.h"
 #include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -168,6 +170,10 @@ bool host_matches(const wire::Proof& p, bool registering, std::string& error)
         auto cluster = nd.get_clpool()->get_ro(p.host.cluster_id);
         if (!cluster || cluster->template_sha256() != p.policy_sha256)
         { error = "Native recovery policy changed from the signed fence claim"; return false; }
+        bool production = false;
+        if (!one_drs_production::policy(*cluster, production, error)) return false;
+        if (production && !wire::hex64(p.physical_evidence_sha256))
+        { error = "Production recovery requires the V2 compute and storage evidence producer"; return false; }
     }
     return true;
 }
@@ -302,6 +308,9 @@ Result history_source(const wire::VMHistory& history, wire::Proof& proof, std::s
     if (!load(history.host_id, value, error)) return INVALID;
     if (!value.present || !value.revocation.envelope.empty())
     { error = "No active native fence context for this source"; return ABSENT; }
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    if (now <= 0 || value.claim.issued_at > now + 5 || now >= value.claim.expires_at)
+    { error = "Source hold remains active, but fresh physical evidence is required for new recovery admission"; return INVALID; }
     if (!host_matches(value.claim, true, error)) return INVALID;
     const auto item = std::lower_bound(value.claim.affected.begin(), value.claim.affected.end(), history.id,
         [](const wire::VMHistory& v, int id) { return v.id < id; });
@@ -317,7 +326,7 @@ Result source(const VirtualMachine& vm, wire::Proof& proof, std::string& error)
     return history_source(history, proof, error);
 }
 
-int mutate(int host_id, const std::string& envelope, const std::string& purpose, std::string& out, std::string& error)
+int publish_context(int host_id, const std::string& envelope, const std::string& purpose, std::string& out, std::string& error)
 {
     out.clear();
     if (configured(error) != KNOWN) return -1;
@@ -365,6 +374,63 @@ int mutate(int host_id, const std::string& envelope, const std::string& purpose,
     if (mutation.finish(0) != 0)
     { error = "Native fence material publication is uncertain; retain the source power hold and do not replay"; return -1; }
     out = receipt(after, host_id); error.clear(); return 0;
+}
+
+bool queue_production_recovery(const wire::Proof& incoming, std::string& error)
+{
+    auto& nd = Nebula::instance();
+    auto pool = nd.get_vmpool();
+    bool queued = false;
+    for (const auto& history : incoming.affected)
+    {
+        // Acquire each VM before the fence/material guards, exactly as native
+        // admission does. Publication holds neither guard when calling here.
+        auto vm = pool->get(history.id);
+        if (!vm)
+        { error = "Affected VM disappeared before recovery queueing; reconcile the original hold"; return false; }
+        if (!one_drs_production::selected(*vm)) continue;
+        std::lock_guard<std::mutex> lock(authority_guard);
+        one_drs_admission::MutationScope mutation;
+        if (!mutation.ready())
+        { error = "Native material authority cannot queue recovery; retain the source hold"; return false; }
+        wire::Proof current;
+        if (source(*vm, current, error) != KNOWN || current.payload != incoming.payload)
+        { error = "Original fresh fence/history changed before recovery queueing; reconcile without replay"; return false; }
+        // RESCHED is only a request to the existing scheduler. The native
+        // recovery path still checks freshness, eligibility, reserves and epoch
+        // before selecting or dispatching any destination.
+        if (!vm->is_resched())
+        {
+            vm->set_resched(true);
+            if (pool->update(vm.get()) != 0)
+            { error = "Native recovery queue persistence is uncertain; do not replay the fence claim"; return false; }
+        }
+        if (mutation.finish(0) != 0)
+        { error = "Native recovery queue publication is uncertain; retain the source hold"; return false; }
+        queued = true;
+    }
+    if (queued) nd.get_sm()->trigger_place();
+    return true;
+}
+
+int mutate(int host_id, const std::string& envelope, const std::string& purpose, std::string& out, std::string& error)
+{
+    const int rc = publish_context(host_id, envelope, purpose, out, error);
+    if (rc != 0 || purpose == "REVOKE") return rc;
+    // Publish the durable fence first, then enter the normal VM lock order.
+    // A partial queue acknowledgement never undoes the physical hold.
+    wire::Proof incoming;
+    if (!wire::verify(envelope, configuration, configuration_sha,
+                      static_cast<std::int64_t>(std::time(nullptr)), true, incoming, error))
+    { out.clear(); return -1; }
+    auto cluster = Nebula::instance().get_clpool()->get_ro(incoming.host.cluster_id);
+    bool production = false;
+    if (!cluster || !one_drs_production::policy(*cluster, production, error))
+    { out.clear(); return -1; }
+    cluster.reset();
+    if (production && !queue_production_recovery(incoming, error))
+    { out.clear(); return -1; }
+    error.clear(); return 0;
 }
 }
 
@@ -472,3 +538,4 @@ int info(int hid, std::string& out, std::string& error)
     out = receipt(value, hid); error.clear(); return 0;
 }
 }
+

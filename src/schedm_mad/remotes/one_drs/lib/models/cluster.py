@@ -66,6 +66,10 @@ class Cluster:
         default=None,
         metadata={"name": "ONE_DRS_FENCED_RECOVERY_CAPABILITIES", "type": "Element"},
     )
+    one_drs_production_capabilities: Optional["Cluster.OneDrsProductionCapabilities"] = field(
+        default=None,
+        metadata={"name": "ONE_DRS_PRODUCTION_CAPABILITIES", "type": "Element"},
+    )
     one_drs_compliance_capabilities: Optional["Cluster.OneDrsComplianceCapabilities"] = field(
         default=None,
         metadata={"name": "ONE_DRS_COMPLIANCE_CAPABILITIES", "type": "Element"},
@@ -107,6 +111,15 @@ class Cluster:
         driver_correlation: Optional[str] = field(default=None, metadata={"name": "DRIVER_CORRELATION", "type": "Element"})
         fencing: Optional[str] = field(default=None, metadata={"name": "FENCING", "type": "Element"})
         automation: Optional[str] = field(default=None, metadata={"name": "AUTOMATION", "type": "Element"})
+
+    @dataclass
+    class OneDrsProductionCapabilities:
+        version: Optional[int] = field(default=None, metadata={"name": "VERSION", "type": "Element"})
+        selector: Optional[str] = field(default=None, metadata={"name": "SELECTOR", "type": "Element"})
+        accounting: Optional[str] = field(default=None, metadata={"name": "ACCOUNTING", "type": "Element"})
+        recovery: Optional[str] = field(default=None, metadata={"name": "RECOVERY", "type": "Element"})
+        cascade: Optional[str] = field(default=None, metadata={"name": "CASCADE", "type": "Element"})
+        fencing: Optional[str] = field(default=None, metadata={"name": "FENCING", "type": "Element"})
 
     @dataclass
     class OneDrsFencedRecoveryCapabilities:
@@ -324,3 +337,4 @@ class Cluster:
                     "required": True,
                 },
             )
+

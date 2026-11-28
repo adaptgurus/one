@@ -19,6 +19,7 @@
 #include "OneDRSAutomation.h"
 #include "OneDRSAutomationPolicy.h"
 #include "OneDRSBenefitPolicy.h"
+#include "OneDRSProduction.h"
 #include "GroupPool.h"
 #include "Nebula.h"
 #include "OneDB.h"
@@ -236,6 +237,7 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
     // malformed policy cannot be persisted and fail later in the scheduler.
     static const std::vector<std::string> resilience_boolean_attr = {
         "ENABLED",
+        "PRODUCTION_ONLY",
         "FAILURE_DOMAIN_SPREAD",
         "REQUIRE_FAILURE_DOMAIN_LABELS",
         "COMBINED_FAILURE_MODES"
@@ -523,6 +525,7 @@ string& Cluster::to_xml(string& xml) const
         "<SCOPE>NATIVE_VMGROUP_CURRENT_PLACEMENT</SCOPE>"
         "<HEALING>NATIVE_CHECKED_GENERATE_REVIEW_APPLY</HEALING>"
         "</ONE_DRS_COMPLIANCE_CAPABILITIES>" <<
+        one_drs_production::capability_xml() <<
         one_drs_benefit::capability_xml() <<
         one_drs_automation::status_xml(oid, automation_policy_sha256(),
             optimization_quality_enabled()) <<
@@ -806,3 +809,4 @@ bool Cluster::recommendations_qualified(std::string& error) const
     }
     return automation_qualified(error);
 }
+

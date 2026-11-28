@@ -531,6 +531,22 @@ class OptimizerParser:
             resilience_anti_affined_hosts,
         ) = self._parse_vm_groups()
         vm_reqs_dict = self._parse_vm_requirements()
+        production_only = self._parse_cluster().get("PRODUCTION_ONLY", False)
+        if production_only:
+            for cluster in self.scheduler_driver_action.cluster_pool.cluster:
+                capability = cluster.one_drs_production_capabilities
+                if capability is None or (
+                    capability.version, capability.selector, capability.accounting,
+                    capability.recovery, capability.cascade, capability.fencing,
+                ) != (
+                    1, "EXACT_USER_TEMPLATE_PRODUCTION", "ALL_SURVIVING_RESIDENTS",
+                    "NATIVE_FENCED_PRODUCTION_ONLY", "HOLD_OPTIMIZATION_REVALIDATE_RECOVERY",
+                    "DUAL_AUTHORITY_PHYSICAL_EVIDENCE_V2",
+                ):
+                    raise ValueError("Native production selector/fencing capability is unavailable")
+        vm_pool_by_id = {
+            int(vm.id): vm for vm in self.scheduler_driver_action.vm_pool.vm
+        }
 
         # Recovery admission must preserve explicit VMGroup host policies, but
         # it must not inherit optimizer-only exclusions derived from the
@@ -559,8 +575,19 @@ class OptimizerParser:
             resilience_anti_affined_hosts,
         )
 
+        fixed_residents = set()
         if self._reserve_input is not None and self.mode.upper() == "PLACE":
-            for vid in self._reserve_input.background_ids:
+            fixed_residents.update(self._reserve_input.background_ids)
+            if production_only and self._reserve_input.recovery_only:
+                for vid in set(vm_reqs_dict) - fixed_residents:
+                    if not self._production_vm(vm_pool_by_id[vid]):
+                        raise ValueError("Native recovery requires an explicit production tag")
+        if production_only and self.mode.upper() == "OPTIMIZE":
+            fixed_residents.update(
+                vid for vid in vm_reqs_dict if not self._production_vm(vm_pool_by_id[vid])
+            )
+        if fixed_residents:
+            for vid in fixed_residents:
                 requirement = vm_reqs_dict.get(vid)
                 current_host = self._curr_alloc.get(vid)
                 if requirement is None or current_host is None or requirement.state is VMState.PENDING:
@@ -760,13 +787,16 @@ class OptimizerParser:
                 1, int(resilience_config["MAX_FAILURE_SCENARIOS"])
             ),
         )
-        vm_pool_by_id = {
-            int(vm.id): vm for vm in self.scheduler_driver_action.vm_pool.vm
-        }
+        if production_only and self.mode.upper() == "OPTIMIZE" and any(
+            not host.healthy for host in host_capacities
+        ):
+            raise ValueError("Production optimization is held until every cluster host is admitted healthy; only fenced recovery may proceed during a cascade")
         resilience_vm_requirements = []
         for vm_req in resilience_vm_reqs_dict.values():
             vm_obj = vm_pool_by_id.get(vm_req.id)
             if vm_obj is not None and self._vm_resilience_exempt(vm_obj):
+                if production_only:
+                    raise ValueError("Production policy accounts for all resident commitments; resilience exemptions are unsupported")
                 if self._reserve_input is not None and resilience_policy.enabled:
                     raise ValueError("Native protected outcome cannot yet certify resilience-exempt resident custody")
                 self.log_vm(
@@ -1261,7 +1291,11 @@ class OptimizerParser:
 
         for child in one_drs.children:
             name = child.qname.upper()
-            if name in BENEFIT_FIELDS:
+            if name == "PRODUCTION_ONLY":
+                if name in result or str(child.text).strip().upper() not in {"YES", "NO"}:
+                    raise ValueError("Ambiguous native production workload policy")
+                result[name] = str(child.text).strip().upper() == "YES"
+            elif name in BENEFIT_FIELDS:
                 if name in result:
                     raise ValueError("Duplicate native benefit policy field: " + name)
                 result[name] = child.text.strip() if isinstance(child.text, str) else child.text
@@ -1500,6 +1534,16 @@ class OptimizerParser:
         # is commented out in that version. Retain older unbound fixture
         # behavior only; it cannot authorize a native reserve proof.
         return int(state) in ({2} if qualified else {1, 2}) and bool(drs_ready)
+
+    @staticmethod
+    def _production_vm(vm):
+        if vm.user_template is None:
+            return False
+        values = [item.text for item in vm.user_template.any_element
+                  if item.qname == "LAYERSENTRY_ENVIRONMENT"]
+        if len(values) > 1:
+            raise ValueError("Ambiguous production tag on native VM")
+        return values == ["production"]
 
     @staticmethod
     def _vm_resilience_exempt(vm):
@@ -1810,3 +1854,4 @@ class OptimizerParser:
             if str(vm.id) in map(str, cluster_placement[host.cluster_id])
         )
         return net
+
