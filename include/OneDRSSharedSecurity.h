@@ -34,11 +34,21 @@ Result writer_released(const VirtualMachine& vm, const one_drs_fence_proof::VMHi
 // exact fresh registered physical claim. No host capacity or guest operation.
 Result reconcile_fenced_attempt(VirtualMachine& vm, const one_drs_fence_proof::Proof& claim,
                                const one_drs_fence_proof::VMHistory& history, std::string& error);
+// Exact, durable physical closure of an existing native power-off intent.
+// Identity reads require the VM lock; commits additionally hold the material
+// guard. Resumption requires both. This never synthesizes a MAD result.
+Result fenced_poweroff_identity(const VirtualMachine& vm, std::string& identity, std::string& error);
+Result resume_fenced_poweroff(VirtualMachine& vm, std::string& identity, std::string& error);
+// Close retained ancestors of an already powered-off placement using exact
+// registered physical evidence. Same lock order as reconcile_fenced_attempt.
+Result reconcile_closed_writers(const VirtualMachine& vm, const one_drs_fence_proof::Proof& claim,
+                               const one_drs_fence_proof::VMHistory& history, std::string& error);
 // No transfer or guest ticket exists on this exact native shared handoff.
 // Only the existing idempotent capacity/history cancellation may consume it.
 Result cancelable_handoff(const VirtualMachine& vm, std::string& error);
 // Bounded leader maintenance. Cancels only exact no-driver handoffs whose
-// target is ERROR, including interrupted capacity/history publication windows.
+// target is ERROR, including interrupted capacity/history publication windows,
+// and resumes already-recorded physical power-off closure after a restart.
 void reconcile_unstarted_handoffs();
 bool rebase_canceled_writer(const VirtualMachine& vm, int old_sequence,
                            std::int64_t old_history_stime, std::string& error);

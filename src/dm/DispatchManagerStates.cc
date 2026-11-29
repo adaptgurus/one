@@ -21,8 +21,27 @@
 #include "VirtualMachinePool.h"
 #include "SchedulerManager.h"
 #include "PlanManager.h"
+#include "OneDRSAdmission.h"
+#include "OneDRSSharedSecurity.h"
+#include <memory>
+#include <sstream>
 
 using namespace std;
+
+namespace
+{
+std::string poweroff_request_identity(const VirtualMachine& vm)
+{
+    const auto& request = vm.driver_request();
+    std::ostringstream out;
+    out << vm.get_oid() << ':' << vm.get_stime() << ':' << vm.get_hid() << ':' << vm.history_sequence() << ':'
+        << vm.get_history_stime() << ':' << vm.get_state() << ':' << vm.get_lcm_state() << ':' << vm.get_action() << ':'
+        << request.token << ':' << request.owner << ':' << request.operation << ':' << request.result << ':'
+        << request.state << ':' << request.lcm_state << ':' << request.pending << ':'
+        << vm.plan_id() << ':' << vm.action_id() << ':' << vm.plan_action_generation();
+    return out.str();
+}
+}
 
 
 void DispatchManager::trigger_suspend_success(int vid)
@@ -207,13 +226,65 @@ void DispatchManager::trigger_undeploy_success(int vid)
 
 void DispatchManager::trigger_poweroff_success(int vid)
 {
-    trigger([this, vid]
+    trigger_poweroff_completion(vid, "");
+}
+
+void DispatchManager::trigger_poweroff_success(const VirtualMachine& vm)
+{
+    trigger_poweroff_completion(vm.get_oid(), "", poweroff_request_identity(vm));
+}
+
+void DispatchManager::trigger_fenced_poweroff(int vid, const std::string& identity)
+{
+    if (identity.empty()) return;
+    trigger_poweroff_completion(vid, identity);
+}
+
+void DispatchManager::trigger_poweroff_completion(int vid, const std::string& physical_identity,
+                                                 const std::string& request_identity)
+{
+    trigger([this, vid, physical_identity, request_identity]
     {
         auto vm = vmpool->get(vid);
 
         if (!vm)
         {
             return;
+        }
+        if (!request_identity.empty() && poweroff_request_identity(*vm) != request_identity) return;
+        // Remaining integer-only callers complete offline device operations.
+        // A delayed device callback cannot consume a later shutdown intent.
+        if (request_identity.empty() && physical_identity.empty() &&
+            vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF) return;
+
+        auto closure_identity = physical_identity;
+        if (closure_identity.empty() && vm->get_state() == VirtualMachine::ACTIVE &&
+            vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF)
+        {
+            // A real MAD success can already be queued when physical closure
+            // wins the VM lock. That stale queue entry must use the recorded
+            // closure too; it cannot mark a fenced protected plan successful.
+            std::string error;
+            if (one_drs_shared_security::fenced_poweroff_identity(*vm, closure_identity, error) == one_drs_shared_security::INVALID)
+            {
+                NebulaLog::log("DiM", Log::WARNING, "Power-off custody is unresolved: " + error);
+                return;
+            }
+        }
+        std::unique_ptr<one_drs_admission::MutationScope> mutation;
+        if (!closure_identity.empty())
+        {
+            // VM precedes the low material guard. Delayed or duplicate queue
+            // entries cannot close a replacement history, request or guest.
+            mutation.reset(new one_drs_admission::MutationScope());
+            if (!mutation->ready()) return;
+            std::string actual, error;
+            if (one_drs_shared_security::fenced_poweroff_identity(*vm, actual, error) != one_drs_shared_security::PRESENT ||
+                actual != closure_identity)
+            {
+                mutation->finish(0);
+                return;
+            }
         }
 
         if ((vm->get_state() == VirtualMachine::ACTIVE) &&
@@ -240,7 +311,7 @@ void DispatchManager::trigger_poweroff_success(int vid)
 
             vm->set_running_etime(the_time);
 
-            const bool durable = vm->capacity_enforced() || !vm->plan_action_generation().empty();
+            const bool durable = mutation || vm->capacity_enforced() || !vm->plan_action_generation().empty();
             if (vmpool->update_history(vm.get()) != 0 && durable) return;
             if (vmpool->update(vm.get()) != 0 && durable) return;
 
@@ -249,6 +320,8 @@ void DispatchManager::trigger_poweroff_success(int vid)
             int plan_id   = vm->plan_id();
             int action_id = vm->action_id();
             const auto generation = vm->plan_action_generation();
+
+            if (mutation && mutation->finish(0) != 0) return;
 
             vm.reset();
 
@@ -260,7 +333,8 @@ void DispatchManager::trigger_poweroff_success(int vid)
             if (plan_id >= -1)
             {
                 auto planm = Nebula::instance().get_planm();
-                planm->action_success(plan_id, action_id, generation);
+                if (closure_identity.empty()) planm->action_success(plan_id, action_id, generation);
+                else planm->action_failure(plan_id, action_id, generation);
             }
         }
         else

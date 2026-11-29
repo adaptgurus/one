@@ -12,6 +12,7 @@
 #include "SchedulerManager.h"
 #include "PlanManager.h"
 #include "LifeCycleManager.h"
+#include "DispatchManager.h"
 #include "RaftManager.h"
 #include <openssl/evp.h>
 #include <fcntl.h>
@@ -459,12 +460,21 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
         return target && target->get_state() == Host::ERROR &&
             one_drs_shared_security::cancelable_handoff(vm, error) == one_drs_shared_security::PRESENT;
     };
+    const auto eligible = [](const VirtualMachine& vm)
+    {
+        // Completing an existing explicit power-off does not select a guest
+        // for restart. Nonproduction guests still cannot enter RESCHED here.
+        return vm.get_state() == VirtualMachine::POWEROFF ||
+            (vm.get_state() == VirtualMachine::ACTIVE &&
+             (one_drs_production::selected(vm) || vm.get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF));
+    };
     if (repair)
     {
         auto observed = pool->get_ro(history.id);
-        if (!observed || !one_drs_production::selected(*observed) ||
+        if (!observed || !eligible(*observed) ||
             observed->get_lock_state() != PoolObjectSQL::ST_NONE ||
-            (!matches(*observed) && !(retained(*observed) && cancelable(*observed))))
+            (!matches(*observed) && !(retained(*observed) &&
+                (observed->get_state() == VirtualMachine::POWEROFF || cancelable(*observed)))))
             return QueueResult::SKIPPED;
         // Existing pending work can wake a new leader without rewriting it.
         if (observed->is_resched() && !observed->driver_request_pending() &&
@@ -483,13 +493,23 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
             if (active) Nebula::instance().get_planm()->action_failure(plan, action, generation);
         }
     } failed_plan;
+    struct ClosedPoweroff
+    {
+        int vid = -1;
+        std::string identity;
+        ~ClosedPoweroff()
+        {
+            if (!identity.empty()) Nebula::instance().get_dm()->trigger_fenced_poweroff(vid, identity);
+        }
+    } closed_poweroff;
     // Lock order: VM, fence authority, native material guard. No mutable
     // peer object locks or driver calls are made under the last two guards.
     auto vm = pool->get(history.id);
     if (!vm)
     { error = "Affected VM is unavailable before recovery queueing"; return repair ? QueueResult::SKIPPED : QueueResult::HELD; }
-    if (!one_drs_production::selected(*vm) || vm->get_lock_state() != PoolObjectSQL::ST_NONE)
+    if (!eligible(*vm) || vm->get_lock_state() != PoolObjectSQL::ST_NONE)
         return QueueResult::SKIPPED;
+    const bool closed = vm->get_state() == VirtualMachine::POWEROFF;
     if (!matches(*vm))
     {
         if (retained(*vm))
@@ -498,12 +518,18 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
             // -> host capacity cancellation order. This exact shared transfer
             // sent no guest/transfer ticket and can only restore UNKNOWN source
             // accounting. A fresh +2 claim is still required before placement.
-            if (cancelable(*vm) && !Nebula::instance().get_lcm()->cancel_enforced_admission(vm, error))
-                return QueueResult::HELD;
-            return QueueResult::SKIPPED;
+            if (!closed)
+            {
+                if (cancelable(*vm) && !Nebula::instance().get_lcm()->cancel_enforced_admission(vm, error))
+                    return QueueResult::HELD;
+                return QueueResult::SKIPPED;
+            }
         }
-        error = "Original affected history changed before recovery queueing";
-        return repair ? QueueResult::SKIPPED : QueueResult::HELD;
+        else
+        {
+            error = "Original affected history changed before recovery queueing";
+            return repair ? QueueResult::SKIPPED : QueueResult::HELD;
+        }
     }
     std::lock_guard<std::mutex> lock(authority_guard);
     one_drs_admission::MutationScope mutation;
@@ -517,9 +543,23 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
         static_cast<std::int64_t>(std::time(nullptr)) >= registered.claim.expires_at)
     { error = "Original fresh fence/history changed before recovery queueing; retain the source hold"; return QueueResult::HELD; }
     const auto& current = registered.claim;
+    if (closed)
+    {
+        if (one_drs_shared_security::reconcile_closed_writers(*vm, current, history, error) == one_drs_shared_security::INVALID ||
+            mutation.finish(0) != 0) return QueueResult::HELD;
+        return QueueResult::SKIPPED;
+    }
     const bool unsettled = vm->driver_request_pending() || vm->get_lcm_state() != VirtualMachine::UNKNOWN;
     const auto normalized = one_drs_shared_security::reconcile_fenced_attempt(*vm, current, history, error);
     if (normalized == one_drs_shared_security::INVALID) return QueueResult::HELD;
+    if (normalized == one_drs_shared_security::PRESENT && vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF)
+    {
+        std::string identity;
+        if (one_drs_shared_security::fenced_poweroff_identity(*vm, identity, error) != one_drs_shared_security::PRESENT ||
+            mutation.finish(0) != 0) return QueueResult::HELD;
+        closed_poweroff.vid = vm->get_oid(); closed_poweroff.identity = std::move(identity);
+        return QueueResult::SKIPPED;
+    }
     if (normalized == one_drs_shared_security::PRESENT && unsettled && vm->plan_id() >= -1)
     {
         failed_plan.active = true; failed_plan.plan = vm->plan_id(); failed_plan.action = vm->action_id();
@@ -767,6 +807,20 @@ bool physical_hold(int hid, const std::string& boot_id, int target_hid,
     if (!target || !target_permitted(p, *target))
     { error = "Shared-state target is outside a prior writer's current signed survivor scope"; return false; }
     expires_at = p.expires_at; error.clear(); return true;
+}
+
+bool physical_closure(const wire::VMHistory& history, const std::string& boot_id,
+                      std::string& claim_sha256, std::int64_t& expires_at, std::string& error)
+{
+    claim_sha256.clear(); expires_at = 0;
+    if (configured(error) != KNOWN) return false;
+    wire::Proof proof;
+    if (history_source(history, proof, error) != KNOWN) return false;
+    if (!proof.survivor_scope || !wire::hex64(proof.physical_evidence_sha256) ||
+        !wire::uuid(boot_id) || proof.source_boot_id != boot_id)
+    { error = "Original writer lacks independent physical closure of its exact boot and History"; return false; }
+    claim_sha256 = wire::sha256(proof.payload); expires_at = proof.expires_at;
+    error.clear(); return true;
 }
 
 bool configured_host_identity(int hid, const std::string& uuid,

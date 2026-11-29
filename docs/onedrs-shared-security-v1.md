@@ -327,13 +327,88 @@ claim is absent or expired. It does not replay a driver or grant a new lease.
 An original target claim racing with this cancellation can be released only
 after native verification of that exact closed no-driver History.
 
-Original shutdown/retirement intent is not converted to a new start by this
-recovery path. Unsupported hardware or changed custody remains an explicit
+Original shutdown/retirement intent is preserved as described below. Unsupported hardware or changed custody remains an explicit
 refusal, and no VMGroup, reserve, survivor or physical exclusion check is
 removed. A stopped or independently fenced predecessor retains historical
 runtime identity; a powered-off ancestor is not required to renew a runtime
 execution qualification. Every host allowed to execute still needs a current
 qualified runtime and the exact original guest assets.
+
+## R19 lifecycle intent and physical power-off closure
+
+Writer ownership and the latest native lifecycle ticket are distinct. A failed
+SHUTDOWN or CANCEL leaves its actual FAILURE tombstone in the same History,
+while the original DEPLOY token continues to identify the writer. Fenced
+recovery accepts this combination only after the stop intent was cleared and
+the native VM returned to RUNNING or UNKNOWN. The request must be settled, have
+its original token/owner and name the original SHUTDOWN_POWEROFF state. The
+writer, boot, physical claim and current History must still match exactly.
+The failure ticket is retained; it is never replaced with a DEPLOY result.
+
+For an existing SHUTDOWN_POWEROFF intent (power-off, force power-off or the
+native monitor's original powered-off transition), physical fencing finishes power-off
+instead of publishing UNKNOWN or RESCHED. Native verifies fresh registered V3
+compute/storage closure for the current writer and every required ancestor,
+with each exact boot and History. This closure check grants no destination.
+All evidence is checked before one custody CAS. An unavailable or expired
+ancestor proof leaves the record unchanged and retains the original intent.
+
+Physically closed attempts retain their original driver token or no-driver
+placement identity and gain `phase=STOPPED`, `closure_source=PHYSICAL` and the
+actual registered claim digest. The optional native `poweroff_closure` binds
+the VM generation/profile, current History, writer, power-off action, original
+request fields, native plan/action/generation, closure time and every consumed
+physical-claim digest. Its canonical SHA256 is the completion identity. It
+does not manufacture a host observation or a MAD SUCCESS. Root STOPPED and
+generic recovery cannot overwrite or reclassify this physical evidence.
+
+Native retires the original pending request without changing its token,
+operation, owner or actual result. After the VM/authority/material locks are
+released, DispatchManager receives the closure identity. Under the VM and
+material locks it rechecks the exact intent, request and plan identity before
+performing ordinary native POWEROFF/LCM_INIT, running-time and quota accounting.
+It reports protected-plan failure, not action success. A queued ordinary MAD
+completion that races with physical closure must consume the same closure
+path. Duplicate or delayed completion cannot mutate a later History or start.
+
+The bounded leader scan resumes a durable closure after restart, including a
+crash before native ticket retirement or callback queueing. It needs the
+already-recorded physical fact, not a renewed proof or a second physical
+command. A later DEPLOY reservation removes only the completed power-off
+continuation; original writer and closure tombstones remain. The qualified
+profile's existing prohibition on independent guest autostart remains required.
+
+## R19 powered-off placement and retained-writer cleanup
+
+An enrolled VM that remains POWEROFF after an offline move has a real current
+native placement but no new guest writer. Fencing inventory projects that
+exact History alongside any retained original writers. It does not invent a
+driver ticket, reservation, runtime observation or running workload. Physical
+claim registration can therefore cover every capacity resident of this host.
+These guests are not queued for restart. Existing native power-off intents
+may complete even for nonproduction residents; this grants no production tag
+or restart eligibility.
+
+For a settled powered-off placement whose earlier failed start still guards
+ancestors, registered fresh physical claims can close every required original
+writer. The entire closure is validated before custody publication; no guest,
+capacity, driver or quota action occurs in this reconciliation. Retirement,
+cleanup and epilog authorization require all original writers to be closed,
+including ancestors. The original clean enrollment, before any first start,
+can also be retired without inventing a writer. Existing first-start and cold
+movement qualification rules remain in force.
+
+After an offline placement is moved away, native release verification requires
+a settled later powered-off placement or exact observed RUNNING successor,
+unchanged VM/UUID/datastore identity and no pending request, capacity admission,
+cleanup, open predecessor or required writer on the old host. The independent
+host-wide release still refuses any remaining current or open previous native
+placement. Signed claim refresh/removal uses these same native facts.
+
+R19 adds optional fields only to native replicated custody. The external C3
+proof and shared inventory wire versions are unchanged. Deploying this source
+requires the updated native consumers together; this code-only increment does
+not assert native compilation, crash testing or runtime qualification.
 
 ## Installation and qualification boundary
 

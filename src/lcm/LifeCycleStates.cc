@@ -701,7 +701,7 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
 
             //----------------------------------------------------
 
-            dm->trigger_poweroff_success(vid);
+            dm->trigger_poweroff_success(*vm);
         }
         else if (vm->get_lcm_state() == VirtualMachine::SHUTDOWN_UNDEPLOY)
         {
@@ -959,7 +959,7 @@ void LifeCycleManager::trigger_prolog_success(int vid, const NativeDriverReply& 
                 if (lcm_state == VirtualMachine::PROLOG_MIGRATE_POWEROFF||
                     lcm_state == VirtualMachine::PROLOG_MIGRATE_POWEROFF_FAILURE)
                 {
-                    dm->trigger_poweroff_success(vid);
+                    dm->trigger_poweroff_success(*vm);
                 }
                 else //PROLOG_MIGRATE_SUSPEND, PROLOG_MIGRATE_SUSPEND_FAILURE
                 {
@@ -1537,7 +1537,7 @@ void LifeCycleManager::trigger_monitor_poweroff(int vid)
 
             //----------------------------------------------------
 
-            dm->trigger_poweroff_success(vid);
+            dm->trigger_poweroff_success(*vm);
 
         }
         else if ( vm->get_lcm_state() == VirtualMachine::SHUTDOWN ||

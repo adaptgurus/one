@@ -211,6 +211,22 @@ The existing security-state admission restriction is retained. R15 does not
 claim that a stopped-VM backup receipt or a later physical fence recovers state
 that was lost with the failed host.
 
+## R19 native lifecycle closure
+
+Continuous shared-state custody now separates original writer identity from a
+later failed SHUTDOWN/CANCEL ticket. The exact settled failure can enter fenced
+UNKNOWN recovery while its real reply remains an immutable tombstone.
+
+An original pending power-off instead consumes independently registered
+physical closure of all required writers. A durable intent/request/plan identity
+drives native power-off completion and restart continuation without a new
+guest command, synthetic MAD SUCCESS or protected-plan success. Powered-off
+placements remain visible in fencing inventory after offline movement, and
+fresh physical claims can reconcile their retained ancestors before cleanup.
+Neither this bookkeeping nor nonproduction power-off completion selects an
+additional recovery workload. See `onedrs-shared-security-v1.md` for the exact
+closure, inventory and release rules.
+
 ## Verification boundary
 
 `tools/onedrs_qualification/fence_proof_contract.cc` exercises real Ed25519 and

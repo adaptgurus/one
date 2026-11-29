@@ -597,6 +597,12 @@ public:
 
     void trigger_poweroff_success(int vid);
 
+    // Capture the original History and request while LCM still holds the VM.
+    void trigger_poweroff_success(const VirtualMachine& vm);
+
+    // Complete only the original power-off intent closed by native fencing.
+    void trigger_fenced_poweroff(int vid, const std::string& identity);
+
     void trigger_done(int vid);
 
     void trigger_resubmit(int vid);
@@ -605,6 +611,9 @@ public:
                                  VMActions::Action action, const RequestAttributes& ra);
 
 private:
+    void trigger_poweroff_completion(int vid, const std::string& physical_identity,
+                                    const std::string& request_identity = "");
+
     /**
      *  Pointer to the Host Pool, to access hosts
      */

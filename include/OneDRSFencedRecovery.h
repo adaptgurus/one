@@ -26,6 +26,10 @@ bool configured_host_identity(int host_id, const std::string& uuid,
                               const std::string& incarnation, std::string& error);
 bool physical_hold(int host_id, const std::string& boot_id, int target_host_id,
                    std::int64_t& expires_at, std::string& error);
+// Closure-only evidence for this exact original History and boot. It grants
+// no survivor, guest execution or destination admission.
+bool physical_closure(const one_drs_fence_proof::VMHistory& history, const std::string& boot_id,
+                      std::string& claim_sha256, std::int64_t& expires_at, std::string& error);
 
 // Read-only native snapshots, safe while the caller holds VM -> VMGroup. No
 // mutable peer VM/host lock is acquired. KNOWN is a source placement fact only;
