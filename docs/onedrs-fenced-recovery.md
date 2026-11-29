@@ -1,3 +1,7 @@
+> R18 extends the settled-history rules below for the enrolled continuous
+> shared-state profile. See [shared custody and cascading recovery](onedrs-shared-security-v1.md).
+> Legacy BIOS and historical V1/V2/V3 verification retain their existing rules.
+
 # Native authenticated fenced recovery
 
 ## Authority and scope

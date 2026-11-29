@@ -3528,6 +3528,12 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
         return Request::ACTION;
     }
 
+    if (op == 0 && one_drs_shared_security::cancelable_handoff(*vm, error) == one_drs_shared_security::PRESENT)
+    {
+        if (!Nebula::instance().get_lcm()->cancel_enforced_admission(vm, att.resp_msg)) return Request::ACTION;
+        return Request::SUCCESS;
+    }
+
     if (op == 0 && !vm->has_cleanup_identity() && vm->hasHistory() &&
         !vm->capacity_admission_pending() && !vm->is_previous_history_open())
     {

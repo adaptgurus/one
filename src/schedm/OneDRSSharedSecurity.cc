@@ -4,6 +4,8 @@
 #include "OneDRSAdmission.h"
 #include "OneDRSNativeContext.h"
 #include "NativeDriverRequest.h"
+#include "LifeCycleManager.h"
+#include "RaftManager.h"
 #include "Nebula.h"
 #include "HostPool.h"
 #include "VirtualMachinePool.h"
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <climits>
+#include <chrono>
 #include <ctime>
 #include <fcntl.h>
 #include <map>
@@ -58,6 +61,12 @@ std::int64_t number(const JSON& j, const char* name, std::int64_t minimum = 0)
     const auto n = v.get<std::int64_t>();
     require(n >= minimum, "Integer below allowed range");
     return n;
+}
+
+std::string attempt_identity(const JSON& a)
+{
+    const auto driver = text(a, "driver_token");
+    return driver.empty() ? text(a, "placement_id") : driver;
 }
 
 int identifier(const JSON& j, const char* name)
@@ -300,18 +309,25 @@ JSON load(const VirtualMachine& vm)
     int sequence = -1;
     for (const auto& a : j["attempts"])
     {
-        require(keys(a, {"host_id", "host_boot_id", "history_sequence", "history_stime", "current_sequence",
+        auto shape = a;
+        shape.erase("placement_id");
+        require(keys(shape, {"host_id", "host_boot_id", "history_sequence", "history_stime", "current_sequence",
                         "current_history_stime", "driver_token", "phase", "runtime_sha256", "guard_tokens", "guard_complete",
                         "observed_at", "closure_sha256"}) &&
                 identifier(a, "history_sequence") >= sequence && identifier(a, "current_sequence") >= identifier(a, "history_sequence") &&
-                wire::uuid(text(a, "host_boot_id")) && wire::hex64(text(a, "driver_token")) &&
-                tokens.insert(text(a, "driver_token")).second &&
-                (text(a, "phase") == "STARTING" || text(a, "phase") == "RUNNING" ||
-                 text(a, "phase") == "STOPPED" || text(a, "phase") == "EXCLUDED") &&
+                (wire::uuid(text(a, "host_boot_id")) ||
+                 (text(a, "phase") == "RESERVED" && text(a, "host_boot_id").empty())) &&
+                ((wire::hex64(text(a, "driver_token")) && !a.contains("placement_id")) ||
+                 (text(a, "driver_token").empty() && a.contains("placement_id") && wire::hex64(text(a, "placement_id")) &&
+                  (text(a, "phase") == "FENCED" || text(a, "phase") == "EXCLUDED") &&
+                  wire::hex64(text(a, "closure_sha256")) && text(a, "runtime_sha256").empty() && a["guard_complete"] == false)) &&
+                tokens.insert(attempt_identity(a)).second &&
+                (text(a, "phase") == "RESERVED" || text(a, "phase") == "STARTING" || text(a, "phase") == "RUNNING" ||
+                 text(a, "phase") == "STOPPED" || text(a, "phase") == "EXCLUDED" || text(a, "phase") == "FENCED") &&
                 (text(a, "runtime_sha256").empty() || wire::hex64(text(a, "runtime_sha256"))) &&
                 number(a, "observed_at") >= 0 &&
                 (text(a, "closure_sha256").empty() || wire::hex64(text(a, "closure_sha256"))) &&
-                (text(a, "phase") != "STOPPED" || wire::hex64(text(a, "closure_sha256"))) &&
+                ((text(a, "phase") != "STOPPED" && text(a, "phase") != "FENCED") || wire::hex64(text(a, "closure_sha256"))) &&
                 a["guard_complete"].is_boolean() &&
                 (text(a, "phase") != "RUNNING" || (wire::hex64(text(a, "runtime_sha256")) && a["guard_complete"] == true)) &&
                 a["guard_tokens"].is_array() && a["guard_tokens"].size() <= MAX_ATTEMPTS,
@@ -320,7 +336,7 @@ JSON load(const VirtualMachine& vm)
         number(a, "current_history_stime", 1);
         std::set<std::string> guards;
         for (const auto& guard : a["guard_tokens"])
-            require(guard.is_string() && tokens.count(guard.get<std::string>()) && guard != a["driver_token"] &&
+            require(guard.is_string() && tokens.count(guard.get<std::string>()) && guard != attempt_identity(a) &&
                     guards.insert(guard.get<std::string>()).second, "Writer guard does not name an earlier original attempt");
     }
     return j;
@@ -369,15 +385,17 @@ void native_host(int hid, const JSON& p, bool target)
             "Native shared-state host incarnation or driver changed");
     std::string error;
     require(one_drs_fenced_recovery::configured_host_identity(hid, text(*hp, "uuid"), text(*hp, "incarnation"), error), error.c_str());
-    require(number(hp->at("runtime"), "qualified_until", 1) > std::time(nullptr),
-            "Host shared-state runtime qualification expired");
+    // An excluded source retains its original runtime identity as historical
+    // custody. Only an available/executing host needs a current runtime grant;
+    // requiring a powered-off ancestor to renew would strand valid survivors.
+    if (target || h->get_state() == Host::MONITORED)
+        require(number(hp->at("runtime"), "qualified_until", 1) > std::time(nullptr),
+                "Host shared-state runtime qualification expired");
     if (target) require(h->get_state() == Host::MONITORED, "Shared-state target is not MONITORED");
 }
 
-std::int64_t excluded_writers(const JSON& record, int target, const std::string& token)
+std::set<std::string> required_writers(const JSON& record)
 {
-    auto until = number(catalog, "valid_until", 1);
-    std::map<int, std::string> required;
     std::set<std::string> guarded;
     // A failed start does not discharge its own predecessor barriers. Keep
     // those original writers in the next transfer until a target has actually
@@ -385,14 +403,27 @@ std::int64_t excluded_writers(const JSON& record, int target, const std::string&
     for (auto it = record.at("attempts").rbegin(); it != record.at("attempts").rend(); ++it)
     {
         const auto& a = *it;
-        if ((text(a, "phase") != "EXCLUDED" || guarded.count(text(a, "driver_token"))) && a["guard_complete"] == false)
+        if ((text(a, "phase") != "EXCLUDED" || guarded.count(attempt_identity(a))) && a["guard_complete"] == false)
             for (const auto& g : a["guard_tokens"]) guarded.insert(g.get<std::string>());
     }
+    std::set<std::string> required;
     for (const auto& a : record.at("attempts"))
     {
         const auto phase = text(a, "phase");
-        if (phase == "STOPPED" || (phase == "EXCLUDED" && !guarded.count(text(a, "driver_token"))) ||
-            text(a, "driver_token") == token) continue;
+        if (phase != "STOPPED" && (phase != "EXCLUDED" || guarded.count(attempt_identity(a))))
+            required.insert(attempt_identity(a));
+    }
+    return required;
+}
+
+std::int64_t excluded_writers(const JSON& record, int target, const std::string& token)
+{
+    auto until = number(catalog, "valid_until", 1);
+    std::map<int, std::string> required;
+    const auto tokens = required_writers(record);
+    for (const auto& a : record.at("attempts"))
+    {
+        if (!tokens.count(attempt_identity(a)) || attempt_identity(a) == token) continue;
         const int hid = identifier(a, "host_id");
         require(hid != target, "An unresolved earlier writer on this target needs explicit stopped reconciliation");
         const auto boot = text(a, "host_boot_id");
@@ -441,6 +472,7 @@ JSON status(const VirtualMachine& vm, const JSON* p, const JSON& record, std::in
         {"history_sequence", vm.history_sequence()}, {"history_stime", vm.hasHistory() ? vm.get_history_stime() : 0},
         {"datastore_id", vm.hasHistory() ? vm.get_ds_id() : -1}, {"state", static_cast<int>(vm.get_state())},
         {"lcm_state", static_cast<int>(vm.get_lcm_state())}, {"driver_token", vm.driver_request().token},
+        {"driver_operation", vm.driver_request().operation},
         {"driver_pending", vm.driver_request_pending()}, {"deploy_id", vm.get_deploy_id()},
         {"profile_sha256", p ? wire::sha256(p->dump()) : ""}, {"expires_at", expires}, {"record", record}};
 }
@@ -453,6 +485,396 @@ void save(const VirtualMachine& vm, const JSON& before, const JSON& after, bool 
     require(one_drs_admission::persist_shared_security(vm, before.is_null() ? "" : before.dump(), raw,
                                                       boot_transition, error), error.c_str());
 }
+
+bool unrecorded_target(const VirtualMachine& vm, const JSON& p, const JSON& record, wire::VMHistory& h)
+{
+    if (!vm.hasHistory() || !vm.is_history_open() || vm.is_previous_history_open() ||
+        vm.cleanup_pending() || vm.capacity_admission_pending() || vm.get_history_stime() <= 0 ||
+        vm.get_state() != VirtualMachine::ACTIVE) return false;
+    const auto& request = vm.driver_request();
+    if ((!request.token.empty() && (request.operation != "DEPLOY" || !wire::hex64(request.token) || !wire::hex64(request.owner))) ||
+        (request.pending && request.token.empty())) return false;
+    bool handoff = false;
+    if (record.at("attempts").empty())
+    {
+        // The first resumed History can be durable before its first reservation.
+        // Enrollment still identifies the exact original, cleanly stopped VM.
+        if (vm.get_hid() != identifier(p, "source_host_id") ||
+            static_cast<std::int64_t>(identifier(p, "source_history_sequence")) + 1 != vm.history_sequence()) return false;
+    }
+    else
+    {
+        const auto& last = record.at("attempts").back();
+        if (identifier(last, "host_id") == vm.get_hid() && identifier(last, "current_sequence") == vm.history_sequence() &&
+            (text(last, "phase") != "STOPPED" || request.token.empty() || request.token == text(last, "driver_token"))) return false;
+        // Source and target bookkeeping must already be settled. The immutable
+        // native handoff, or an actually closed predecessor, identifies this gap.
+        handoff = vm.fenced_handoff_source() && identifier(last, "host_id") == vm.get_previous_hid() &&
+            static_cast<std::int64_t>(identifier(last, "current_sequence")) + 1 == vm.history_sequence() &&
+            number(last, "current_history_stime", 1) == vm.previous_history_stime();
+        const bool closed = text(last, "phase") == "STOPPED" &&
+            (identifier(last, "current_sequence") < vm.history_sequence() ||
+             (identifier(last, "current_sequence") == vm.history_sequence() && identifier(last, "host_id") == vm.get_hid() &&
+              number(last, "current_history_stime", 1) == vm.get_history_stime()));
+        if (!handoff && !closed) return false;
+    }
+    switch (vm.get_lcm_state())
+    {
+        case VirtualMachine::PROLOG_MIGRATE_UNKNOWN: case VirtualMachine::PROLOG_MIGRATE_UNKNOWN_FAILURE:
+            if (!handoff) return false;
+            break;
+        case VirtualMachine::BOOT: case VirtualMachine::BOOT_FAILURE:
+        case VirtualMachine::BOOT_POWEROFF: case VirtualMachine::BOOT_UNKNOWN:
+        case VirtualMachine::BOOT_STOPPED: case VirtualMachine::BOOT_STOPPED_FAILURE:
+        case VirtualMachine::BOOT_UNDEPLOY: case VirtualMachine::BOOT_UNDEPLOY_FAILURE:
+        case VirtualMachine::BOOT_MIGRATE: case VirtualMachine::BOOT_MIGRATE_FAILURE: break;
+        default: return false;
+    }
+    h.id = vm.get_oid(); h.vm_stime = vm.get_stime(); h.host_id = vm.get_hid(); h.cluster_id = vm.get_cid();
+    h.sequence = vm.history_sequence(); h.history_stime = vm.get_history_stime(); h.datastore_id = vm.get_ds_id();
+    h.deploy_id = vm.get_deploy_id();
+    return h.deploy_id == text(p, "uuid") && h.datastore_id == identifier(p, "datastore_id");
+}
+
+std::vector<wire::VMHistory> histories(const VirtualMachine& vm, const JSON& p, const JSON& record)
+{
+    const auto required = required_writers(record);
+    std::map<int, wire::VMHistory> by_host;
+    for (const auto& a : record.at("attempts"))
+    {
+        const bool current = identifier(a, "host_id") == vm.get_hid() &&
+            identifier(a, "current_sequence") == vm.history_sequence() &&
+            number(a, "current_history_stime", 1) == vm.get_history_stime();
+        bool committed_source = false;
+        if (text(a, "phase") == "STOPPED" && vm.fenced_handoff_source() &&
+            identifier(a, "host_id") == vm.get_previous_hid() &&
+            static_cast<std::int64_t>(identifier(a, "current_sequence")) + 1 == vm.history_sequence())
+        {
+            const auto source = Nebula::instance().get_hpool()->get_ro(vm.get_previous_hid());
+            require(static_cast<bool>(source), "Stopped source capacity observation is unavailable");
+            committed_source = vm.is_previous_history_open() || source->get_vm_ids().count(vm.get_oid()) != 0;
+        }
+        if (!required.count(attempt_identity(a)) && !current && !committed_source) continue;
+        wire::VMHistory h;
+        h.id = vm.get_oid(); h.vm_stime = vm.get_stime();
+        h.host_id = identifier(a, "host_id"); h.sequence = identifier(a, "current_sequence");
+        h.history_stime = number(a, "current_history_stime", 1);
+        if (&a == &record.at("attempts").back() && h.host_id == vm.get_hid() &&
+            vm.fenced_canceled_source(h.sequence, static_cast<time_t>(h.history_stime)))
+        {
+            // Read-only projection of the existing canonical +2 cancellation.
+            // REFRESH persists the custody cursor only after signed native CAS.
+            h.sequence = vm.history_sequence(); h.history_stime = vm.get_history_stime();
+        }
+        h.datastore_id = identifier(p, "datastore_id"); h.deploy_id = text(p, "uuid");
+        const auto host = Nebula::instance().get_hpool()->get_ro(h.host_id);
+        const auto hp = host_profile(h.host_id);
+        require(host && hp && host->get_fence_incarnation() == text(*hp, "incarnation"),
+                "Original writer host incarnation changed during fence inventory");
+        std::string error;
+        require(one_drs_fenced_recovery::configured_host_identity(h.host_id, text(*hp, "uuid"),
+                    text(*hp, "incarnation"), error), error.c_str());
+        h.cluster_id = host->get_cluster_id();
+        const auto existing = by_host.find(h.host_id);
+        require(existing == by_host.end() || existing->second == h,
+                "Multiple unresolved histories on one writer host require original-attempt reconciliation");
+        by_host[h.host_id] = h;
+    }
+    wire::VMHistory pending;
+    if (unrecorded_target(vm, p, record, pending))
+    {
+        require(!by_host.count(pending.host_id) || by_host.at(pending.host_id) == pending,
+                "Pre-dispatch target overlaps another unresolved prior writer history");
+        const auto host = Nebula::instance().get_hpool()->get_ro(pending.host_id);
+        const auto hp = host_profile(pending.host_id);
+        std::string error;
+        require(host && hp && host->get_cluster_id() == pending.cluster_id &&
+                host->get_fence_incarnation() == text(*hp, "incarnation") &&
+                std::find(p.at("host_ids").begin(), p.at("host_ids").end(), pending.host_id) != p.at("host_ids").end() &&
+                one_drs_fenced_recovery::configured_host_identity(pending.host_id, text(*hp, "uuid"), text(*hp, "incarnation"), error),
+                "Original pre-dispatch target differs from its configured physical host");
+        by_host[pending.host_id] = pending;
+    }
+    std::vector<wire::VMHistory> out;
+    for (const auto& item : by_host) out.push_back(item.second);
+    return out;
+}
+}
+
+Result fence_histories(const VirtualMachine& vm, std::vector<wire::VMHistory>& out, std::string& error)
+{
+    out.clear();
+    try
+    {
+        JSON record;
+        const auto p = profile(vm, record);
+        if (!p || record.is_null()) return ABSENT;
+        wire::VMHistory pending;
+        if (record["attempts"].empty() && !unrecorded_target(vm, *p, record, pending)) return ABSENT;
+        out = histories(vm, *p, record);
+        error.clear(); return PRESENT;
+    }
+    catch (const std::exception& e) { error = e.what(); return INVALID; }
+}
+
+Result fence_projection(const VirtualMachine& vm, std::string& xml, std::string& error)
+{
+    xml.clear();
+    try
+    {
+        JSON record;
+        const auto p = profile(vm, record);
+        if (!p || record.is_null()) return ABSENT;
+        wire::VMHistory pending;
+        if (record["attempts"].empty() && !unrecorded_target(vm, *p, record, pending)) return ABSENT;
+        const auto writers = histories(vm, *p, record);
+        std::set<int> commitments{vm.get_hid()};
+        if (vm.fenced_handoff_source()) commitments.insert(vm.get_previous_hid());
+        require(!vm.cleanup_pending() && !commitments.count(-1), "Shared-state placement custody is unresolved");
+        xml = "<ONE_DRS_SHARED_CUSTODY><VERSION>1</VERSION><RECORD_SHA256>" + wire::sha256(record.dump()) +
+            "</RECORD_SHA256><COMMITMENTS>";
+        for (int hid : commitments) xml += "<HOST_ID>" + std::to_string(hid) + "</HOST_ID>";
+        xml += "</COMMITMENTS><FENCE_HISTORIES>";
+        for (const auto& h : writers) xml += h.to_xml();
+        xml += "</FENCE_HISTORIES></ONE_DRS_SHARED_CUSTODY>";
+        error.clear(); return PRESENT;
+    }
+    catch (const std::exception& e) { error = e.what(); return INVALID; }
+}
+
+Result writer_released(const VirtualMachine& vm, const wire::VMHistory& source, std::string& error)
+{
+    try
+    {
+        JSON record;
+        const auto p = profile(vm, record);
+        if (!p || record.is_null() || record["attempts"].empty()) return ABSENT;
+        require(source.id == vm.get_oid() && source.vm_stime == vm.get_stime() &&
+                source.datastore_id == identifier(*p, "datastore_id") && source.deploy_id == text(*p, "uuid"),
+                "Released writer identity differs from the original custody");
+        if (vm.hasPreviousHistory() && source.host_id == vm.get_previous_hid() &&
+            vm.shared_canceled_target(source.sequence, static_cast<time_t>(source.history_stime)))
+        {
+            // A concurrent physical claim may have covered the target before
+            // its acknowledged no-driver cancellation. Its canonical closed
+            // History proves that target was never granted guest execution.
+            error.clear(); return PRESENT;
+        }
+        const auto required = required_writers(record);
+        bool found = false;
+        for (const auto& a : record["attempts"])
+            if (identifier(a, "host_id") == source.host_id && identifier(a, "current_sequence") == source.sequence &&
+                number(a, "current_history_stime", 1) == source.history_stime)
+            {
+                require(!required.count(attempt_identity(a)), "Original writer is still a required recovery predecessor");
+                found = true;
+            }
+        require(found && vm.get_hid() != source.host_id, "Original writer release is not established");
+        error.clear(); return PRESENT;
+    }
+    catch (const std::exception& e) { error = e.what(); return INVALID; }
+}
+
+Result cancelable_handoff(const VirtualMachine& vm, std::string& error)
+{
+    try
+    {
+        JSON record;
+        const auto p = profile(vm, record);
+        if (!p) return ABSENT;
+        require(!record.is_null() && !record["attempts"].empty() && vm.hasHistory() &&
+                vm.get_state() == VirtualMachine::ACTIVE && vm.fenced_handoff_source() && vm.get_tm_mad() == "shared" &&
+                !vm.cleanup_pending() && !vm.driver_request_pending() && vm.driver_request().token.empty(),
+                "Shared handoff has no cancellable original no-driver boundary");
+        switch (vm.get_lcm_state())
+        {
+            case VirtualMachine::UNKNOWN:
+            case VirtualMachine::PROLOG_MIGRATE_UNKNOWN: case VirtualMachine::PROLOG_MIGRATE_UNKNOWN_FAILURE:
+            case VirtualMachine::BOOT: case VirtualMachine::BOOT_FAILURE: break;
+            default: throw std::runtime_error("Shared handoff is outside no-driver cold placement");
+        }
+        const auto& a = record["attempts"].back();
+        require(identifier(a, "host_id") == vm.get_previous_hid() &&
+                static_cast<std::int64_t>(identifier(a, "current_sequence")) + 1 == vm.history_sequence() &&
+                number(a, "current_history_stime", 1) == vm.previous_history_stime() &&
+                text(a, "phase") != "RESERVED" && text(a, "phase") != "EXCLUDED" &&
+                vm.get_ds_id() == identifier(*p, "datastore_id"),
+                "Target reservation or changed source custody prevents no-driver cancellation");
+        error.clear(); return PRESENT;
+    }
+    catch (const std::exception& e) { error = e.what(); return INVALID; }
+}
+
+void reconcile_unstarted_handoffs()
+{
+    static std::mutex scan_guard;
+    static std::size_t cursor = 0;
+    std::unique_lock<std::mutex> scan(scan_guard, std::try_to_lock);
+    if (!scan.owns_lock()) return;
+    try
+    {
+        configured();
+        auto& nd = Nebula::instance();
+        auto raft = nd.get_raftm();
+        if (!enabled || !raft || (!raft->is_leader() && !raft->is_solo()) || catalog["vms"].empty()) return;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        const auto size = catalog["vms"].size();
+        for (std::size_t count = 0; count < size && count < 64 && std::chrono::steady_clock::now() < deadline; ++count)
+        {
+            const int vid = identifier(catalog["vms"][cursor++ % size], "vm_id");
+            std::string error;
+            {
+                auto observed = nd.get_vmpool()->get_ro(vid);
+                if (!observed || observed->get_lock_state() != PoolObjectSQL::ST_NONE ||
+                    cancelable_handoff(*observed, error) != PRESENT) continue;
+                auto target = nd.get_hpool()->get_ro(observed->get_hid());
+                if (!target || target->get_state() != Host::ERROR) continue;
+            }
+            auto vm = nd.get_vmpool()->get(vid);
+            if (!vm || vm->get_lock_state() != PoolObjectSQL::ST_NONE || cancelable_handoff(*vm, error) != PRESENT) continue;
+            auto target = nd.get_hpool()->get_ro(vm->get_hid());
+            if (!target || target->get_state() != Host::ERROR) continue;
+            target.reset();
+            // This existing native operation acquires VMGroup/host locks in
+            // their normal order. It restores accounting, never a guest or a
+            // driver callback. Its durable cancellation marker survives retries.
+            const int id = vm->get_oid();
+            if (!nd.get_lcm()->cancel_enforced_admission(vm, error) && vm)
+                vm->log("LCM", Log::WARNING, "Shared-state no-driver cancellation for VM " + std::to_string(id) + ": " + error);
+        }
+    }
+    catch (const std::exception&) { return; } // No uncertain observation may dispatch or replace a record.
+}
+
+Result reserve_driver(const VirtualMachine& vm, std::string& error)
+{
+    try
+    {
+        configured();
+        if (!vm_profile(vm.get_oid()) && load(vm).is_null()) return ABSENT;
+        one_drs_admission::MutationScope mutation;
+        require(mutation.ready(), "Native material authority is unavailable for writer reservation");
+        JSON record;
+        const auto p = profile(vm, record);
+        if (!p) { require(mutation.finish(0) == 0, "Native reservation read is unresolved"); return ABSENT; }
+        fresh_profile(); native_host(vm.get_hid(), *p, true);
+        require(!record.is_null() && record["attempts"].size() < MAX_ATTEMPTS,
+                "Shared-state reservation lacks enrollment or exceeds its bound");
+        const auto token = vm.driver_request().token;
+        const JSON in = {{"driver_token", token}, {"history_sequence", vm.history_sequence()}};
+        current_boot(vm, *p, vm.get_hid(), in);
+        require(wire::hex64(token), "Original native reservation token is invalid");
+        for (const auto& a : record["attempts"])
+            require(text(a, "driver_token") != token, "Original writer reservation already exists; do not replay dispatch");
+        if (record["attempts"].empty())
+            require(vm.get_hid() == identifier(*p, "source_host_id") &&
+                    vm.history_sequence() == identifier(*p, "source_history_sequence") + 1,
+                    "First writer reservation must consume the original stopped-source enrollment");
+        else require(vm.history_sequence() >= identifier(record["attempts"].back(), "current_sequence"),
+                     "Writer reservation cannot move native history backwards");
+        const auto before = record;
+        auto guards = JSON::array();
+        for (const auto& a : record["attempts"])
+            if (text(a, "phase") != "STOPPED" && text(a, "phase") != "EXCLUDED")
+                guards.push_back(attempt_identity(a));
+        record["attempts"].push_back({{"host_id", vm.get_hid()}, {"host_boot_id", ""},
+            {"history_sequence", vm.history_sequence()}, {"history_stime", vm.get_history_stime()},
+            {"current_sequence", vm.history_sequence()}, {"current_history_stime", vm.get_history_stime()},
+            {"driver_token", token}, {"phase", "RESERVED"}, {"runtime_sha256", ""},
+            {"guard_tokens", guards}, {"guard_complete", false}, {"observed_at", 0}, {"closure_sha256", ""}});
+        // This publishes before the MAD call. BEGIN alone can bind the actual
+        // host boot and consume the reservation; no predecessor is discharged.
+        save(vm, before, record, true);
+        require(mutation.finish(0) == 0, "Native writer reservation publication is uncertain");
+        error.clear(); return PRESENT;
+    }
+    catch (const std::exception& e) { error = e.what(); return INVALID; }
+}
+
+Result reconcile_fenced_attempt(VirtualMachine& vm, const wire::Proof& claim,
+                               const wire::VMHistory& history, std::string& error)
+{
+    try
+    {
+        JSON record;
+        const auto p = profile(vm, record);
+        if (!p) return ABSENT;
+        require(!record.is_null() && vm.hasHistory() &&
+                vm.is_history_open() && !vm.is_previous_history_open() && !vm.capacity_admission_pending() &&
+                !vm.cleanup_pending() && vm.get_state() == VirtualMachine::ACTIVE &&
+                claim.host.id == vm.get_hid() && history.host_id == vm.get_hid() &&
+                history.id == vm.get_oid() && history.vm_stime == vm.get_stime() &&
+                history.sequence == vm.history_sequence() && history.history_stime == vm.get_history_stime() &&
+                history.datastore_id == vm.get_ds_id() && history.deploy_id == text(*p, "uuid") &&
+                claim.survivor_scope && wire::hex64(claim.physical_evidence_sha256) &&
+                claim.expires_at > std::time(nullptr), "Physical exclusion does not cover the exact original target history");
+        switch (vm.get_lcm_state())
+        {
+            case VirtualMachine::BOOT: case VirtualMachine::BOOT_FAILURE:
+            case VirtualMachine::BOOT_POWEROFF: case VirtualMachine::BOOT_UNKNOWN:
+            case VirtualMachine::BOOT_STOPPED: case VirtualMachine::BOOT_STOPPED_FAILURE:
+            case VirtualMachine::BOOT_UNDEPLOY: case VirtualMachine::BOOT_UNDEPLOY_FAILURE:
+            case VirtualMachine::BOOT_MIGRATE: case VirtualMachine::BOOT_MIGRATE_FAILURE:
+            case VirtualMachine::PROLOG_MIGRATE_UNKNOWN: case VirtualMachine::PROLOG_MIGRATE_UNKNOWN_FAILURE:
+            case VirtualMachine::RUNNING: case VirtualMachine::UNKNOWN: break;
+            default: throw std::runtime_error("Original guest intent needs separate native lifecycle reconciliation");
+        }
+        const auto before = record;
+        auto request = vm.driver_request();
+        if (record["attempts"].empty() || identifier(record["attempts"].back(), "host_id") != vm.get_hid() ||
+            identifier(record["attempts"].back(), "current_sequence") != vm.history_sequence() ||
+            (!request.token.empty() && text(record["attempts"].back(), "driver_token") != request.token))
+        {
+            wire::VMHistory pending;
+            require(unrecorded_target(vm, *p, record, pending) && pending == history && record["attempts"].size() < MAX_ATTEMPTS,
+                    "Unrecorded target is not the exact settled native start History");
+            auto guards = JSON::array();
+            for (const auto& prior : record["attempts"])
+                if (text(prior, "phase") != "STOPPED" && text(prior, "phase") != "EXCLUDED")
+                    guards.push_back(attempt_identity(prior));
+            JSON attempt = {{"host_id", vm.get_hid()}, {"host_boot_id", claim.source_boot_id},
+                {"history_sequence", vm.history_sequence()}, {"history_stime", vm.get_history_stime()},
+                {"current_sequence", vm.history_sequence()}, {"current_history_stime", vm.get_history_stime()},
+                {"driver_token", request.token}, {"phase", "FENCED"}, {"runtime_sha256", ""},
+                {"guard_tokens", guards}, {"guard_complete", false}, {"observed_at", claim.issued_at},
+                {"closure_sha256", wire::sha256(claim.payload)}};
+            if (request.token.empty())
+                attempt["placement_id"] = wire::sha256("onedrs.fenced-native-placement/v1:" + history.to_xml() + claim.host.incarnation);
+            record["attempts"].push_back(std::move(attempt));
+        }
+        auto& a = record["attempts"].back();
+        require(identifier(a, "host_id") == vm.get_hid() && identifier(a, "current_sequence") == vm.history_sequence() &&
+                number(a, "current_history_stime", 1) == vm.get_history_stime() &&
+                text(a, "phase") != "EXCLUDED" &&
+                (text(a, "host_boot_id") == claim.source_boot_id ||
+                 (text(a, "phase") == "RESERVED" && text(a, "host_boot_id").empty())),
+                "Registered physical hold differs from the original target writer or boot");
+        require((request.operation == "DEPLOY" && request.token == text(a, "driver_token")) ||
+                (a.contains("placement_id") && request.operation.empty() && request.token.empty() && !request.pending),
+                "Physical reconciliation cannot supersede another native operation family");
+        if (text(a, "phase") != "FENCED")
+        {
+            a["phase"] = "FENCED"; a["host_boot_id"] = claim.source_boot_id;
+            a["closure_sha256"] = wire::sha256(claim.payload); a["observed_at"] = claim.issued_at;
+            // Guard completion stays unchanged. A target that never reached
+            // observed RUNNING continues to retain every ancestor barrier.
+        }
+        if (record != before) save(vm, before, record, false);
+        if (vm.get_lcm_state() != VirtualMachine::UNKNOWN || request.pending)
+        {
+            // A physical fence retires dispatch authority, not a MAD result.
+            // Keep the token and any actual prior reply as immutable tombstones.
+            request.pending = false;
+            vm.driver_request(request);
+            vm.set_state(VirtualMachine::UNKNOWN);
+            vm.clear_action();
+            auto pool = Nebula::instance().get_vmpool();
+            require(pool->update_history(&vm) == 0 && pool->update(&vm) == 0,
+                    "Fenced target history publication is uncertain; retain all physical holds");
+        }
+        error.clear(); return PRESENT;
+    }
+    catch (const std::exception& e) { error = e.what(); return INVALID; }
 }
 
 Result security_supported(const VirtualMachine& vm, int hid, std::string& error)
@@ -471,8 +893,12 @@ Result security_supported(const VirtualMachine& vm, int hid, std::string& error)
         const int expected_seq = admitted ? source_seq : vm.history_sequence();
         const int expected_hid = admitted ? vm.get_previous_hid() : vm.get_hid();
         require(identifier(owner, "current_sequence") == expected_seq && identifier(owner, "host_id") == expected_hid &&
-                (text(owner, "phase") == "RUNNING" || text(owner, "phase") == "STARTING" || text(owner, "phase") == "STOPPED") &&
+                (text(owner, "phase") == "RUNNING" || text(owner, "phase") == "STARTING" ||
+                 text(owner, "phase") == "FENCED" || text(owner, "phase") == "STOPPED") &&
                 vm.get_deploy_id() == text(*p, "uuid"), "Native recovery does not match the latest durable writer history");
+        if (hid != expected_hid && vm.get_state() == VirtualMachine::ACTIVE &&
+            vm.get_lcm_state() == VirtualMachine::UNKNOWN)
+            excluded_writers(record, hid, "");
         error.clear(); return PRESENT;
     }
     catch (const std::exception& e) { error = e.what(); return INVALID; }
@@ -575,6 +1001,7 @@ bool recovery_allowed(const VirtualMachine& vm, int operation, std::string& erro
         configured();
         const auto record = load(vm);
         if (!vm_profile(vm.get_oid()) && record.is_null()) return true;
+        if (operation == 0 && cancelable_handoff(vm, error) == PRESENT) return true;
         // The existing canonical no-driver cancellation remains available.
         if (operation == 0 && vm.capacity_admission_pending() && !vm.driver_request_pending()) return true;
         require(!record.is_null() && !record["attempts"].empty(), "Recovery cannot invent an enrolled writer outcome");
@@ -619,7 +1046,8 @@ bool rebase_canceled_writer(const VirtualMachine& vm, int old_sequence,
         const auto before = record;
         auto& owner = record["attempts"].back();
         require(identifier(owner, "host_id") == vm.get_hid() &&
-                (text(owner, "phase") == "RUNNING" || text(owner, "phase") == "STARTING"),
+                (text(owner, "phase") == "RUNNING" || text(owner, "phase") == "STARTING" ||
+                 text(owner, "phase") == "STOPPED" || text(owner, "phase") == "FENCED"),
                 "No current shared-state source writer to rebase");
         if (identifier(owner, "current_sequence") == vm.history_sequence() &&
             number(owner, "current_history_stime", 1) == vm.get_history_stime()) return true;
@@ -668,6 +1096,35 @@ int host_request(int hid, int vid, int uid, const std::string& action, const std
         if (action != "STOPPED") profile(*vm, record);
         else require(!record.is_null() && text(record, "profile_sha256") == wire::sha256(p->dump()),
                      "Stopped reconciliation requires the original protected profile");
+        if (action == "AUTHORIZE_STOP")
+        {
+            // This grants only original-command closure under the host's VM
+            // lock. It cannot acknowledge a stop or authorize a new writer.
+            const auto& request = vm->driver_request();
+            require(!record.is_null() && !record["attempts"].empty() && vm->hasHistory() &&
+                    vm->get_state() == VirtualMachine::ACTIVE && vm->get_hid() == hid &&
+                    vm->is_history_open() && vm->get_history_stime() > 0 &&
+                    !vm->cleanup_pending() && !vm->capacity_admission_pending() &&
+                    request.pending && request.owner == one_drs_driver::instance() &&
+                    request.token == text(in, "driver_token") &&
+                    request.state == vm->get_state() && request.lcm_state == vm->get_lcm_state() &&
+                    (request.operation == "DEPLOY" || request.operation == "SHUTDOWN" || request.operation == "CANCEL") &&
+                    vm->history_sequence() == identifier(in, "history_sequence"),
+                    "Stop does not name the original current native driver request");
+            const auto& owner = record["attempts"].back();
+            const auto phase = text(owner, "phase");
+            require(identifier(owner, "host_id") == hid &&
+                    identifier(owner, "current_sequence") == vm->history_sequence() &&
+                    number(owner, "current_history_stime", 1) == vm->get_history_stime() &&
+                    ((text(owner, "host_boot_id") == text(in, "host_boot_id") &&
+                      (phase == "STARTING" || phase == "RUNNING" || phase == "STOPPED")) ||
+                     (phase == "RESERVED" && text(owner, "host_boot_id").empty() && request.operation == "DEPLOY")) &&
+                    (request.operation != "DEPLOY" || text(owner, "driver_token") == request.token),
+                    "Stop cannot act on a replaced or physically excluded original writer");
+            const auto deadline = static_cast<std::int64_t>(std::time(nullptr)) + 15;
+            require(mutation.finish(0) == 0, "Native stop authorization is unresolved");
+            response = status(*vm, p, record, deadline).dump(); error.clear(); return 0;
+        }
         if (action == "ENROLL")
         {
             fresh_profile(); native_host(hid, *p, true);
@@ -701,26 +1158,24 @@ int host_request(int hid, int vid, int uid, const std::string& action, const std
                 require(deadline > std::time(nullptr), "Prior writer fencing expired before target authorization");
                 if (action == "BEGIN")
                 {
-                    require(!original && record["attempts"].size() < MAX_ATTEMPTS, "Original writer attempt already consumed; reconcile it");
-                    if (record["attempts"].empty())
+                    require(original && original == &record["attempts"].back() &&
+                            identifier(*original, "host_id") == hid && text(*original, "phase") == "RESERVED" &&
+                            text(*original, "host_boot_id").empty() &&
+                            identifier(*original, "history_sequence") == vm->history_sequence() &&
+                            number(*original, "history_stime", 1) == vm->get_history_stime(),
+                            "BEGIN requires the exact unconsumed native dispatch reservation");
+                    if (record["attempts"].size() == 1)
                         require(hid == identifier(*p, "source_host_id") &&
                                 text(in, "host_boot_id") == text(record, "enrollment_boot_id") &&
                                 vm->history_sequence() == identifier(*p, "source_history_sequence") + 1,
                                 "First shared-state boot must consume its original stopped-source enrollment");
-                    else require(vm->history_sequence() >= identifier(record["attempts"].back(), "current_sequence"),
-                                 "Native history moved backwards across writer custody");
-                    // Never erase prior attempts. Fresh barriers authorize the
-                    // transfer; the record persists their exclusion before the
-                    // target can execute any guest instruction.
-                    auto guards = JSON::array();
+                    // Only after fresh physical exclusion may BEGIN consume the
+                    // reservation and discharge its direct predecessor owners.
                     for (auto& a : record["attempts"])
-                        if (text(a, "phase") != "STOPPED" && text(a, "phase") != "EXCLUDED")
-                        { guards.push_back(a["driver_token"]); a["phase"] = "EXCLUDED"; }
-                    record["attempts"].push_back({{"host_id", hid}, {"host_boot_id", text(in, "host_boot_id")},
-                        {"history_sequence", vm->history_sequence()}, {"history_stime", vm->get_history_stime()},
-                        {"current_sequence", vm->history_sequence()}, {"current_history_stime", vm->get_history_stime()},
-                        {"driver_token", token}, {"phase", "STARTING"}, {"runtime_sha256", ""},
-                        {"guard_tokens", guards}, {"guard_complete", false}, {"observed_at", 0}, {"closure_sha256", ""}});
+                        if (&a != original && text(a, "phase") != "STOPPED" && text(a, "phase") != "EXCLUDED")
+                            a["phase"] = "EXCLUDED";
+                    (*original)["host_boot_id"] = text(in, "host_boot_id");
+                    (*original)["phase"] = "STARTING";
                     save(*vm, before, record, true);
                 }
                 else
@@ -767,10 +1222,46 @@ int host_request(int hid, int vid, int uid, const std::string& action, const std
             }
             else if (action == "STOPPED")
             {
+                if (!original)
+                {
+                    // A crash can leave the durable DEPLOY ticket before the
+                    // reservation. Root-observed closure may record only that
+                    // exact current ticket; it cannot grant or invent a start.
+                    wire::VMHistory pending;
+                    require(wire::hex64(text(in, "evidence_sha256")) &&
+                            vm->driver_request().operation == "DEPLOY" && vm->driver_request().token == token &&
+                            vm->get_hid() == hid && vm->history_sequence() == identifier(in, "history_sequence") &&
+                            unrecorded_target(*vm, *p, record, pending) && record["attempts"].size() < MAX_ATTEMPTS,
+                            "Unreserved closure does not name the original native start ticket");
+                    auto guards = JSON::array();
+                    for (const auto& prior : record["attempts"])
+                        if (text(prior, "phase") != "STOPPED" && text(prior, "phase") != "EXCLUDED")
+                            guards.push_back(attempt_identity(prior));
+                    record["attempts"].push_back({{"host_id", hid}, {"host_boot_id", text(in, "host_boot_id")},
+                        {"history_sequence", vm->history_sequence()}, {"history_stime", vm->get_history_stime()},
+                        {"current_sequence", vm->history_sequence()}, {"current_history_stime", vm->get_history_stime()},
+                        {"driver_token", token}, {"phase", "STOPPED"}, {"runtime_sha256", ""},
+                        {"guard_tokens", guards}, {"guard_complete", false}, {"observed_at", 0},
+                        {"closure_sha256", text(in, "evidence_sha256")}});
+                    original = &record["attempts"].back();
+                }
+                if (original && text(*original, "phase") == "RESERVED")
+                {
+                    require(original == &record["attempts"].back() && text(*original, "host_boot_id").empty() &&
+                            vm->get_hid() == hid && identifier(*original, "host_id") == hid &&
+                            vm->history_sequence() == identifier(*original, "current_sequence") &&
+                            vm->get_history_stime() == number(*original, "current_history_stime", 1) &&
+                            vm->driver_request().operation == "DEPLOY" && vm->driver_request().token == token,
+                            "Unconsumed reservation closure differs from the original native request");
+                    // Actual root process/file closure can retire an unconsumed
+                    // reservation. It never authorizes BEGIN on a replacement boot.
+                    (*original)["host_boot_id"] = text(in, "host_boot_id");
+                }
                 require(original && identifier(*original, "host_id") == hid &&
                         text(*original, "host_boot_id") == text(in, "host_boot_id") &&
                         identifier(*original, "history_sequence") == identifier(in, "history_sequence") &&
-                        text(*original, "phase") != "EXCLUDED" && wire::hex64(text(in, "evidence_sha256")),
+                        text(*original, "phase") != "EXCLUDED" && text(*original, "phase") != "FENCED" &&
+                        wire::hex64(text(in, "evidence_sha256")),
                         "Stopped acknowledgement must come from the original writer and boot");
                 // Fresh local process/file closure is acknowledged only by the
                 // root host agent. A new boot or a lost host must use fencing.

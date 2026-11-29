@@ -1017,6 +1017,28 @@ public:
         history->enforced_source_deploy_id = source_deploy_id;
     }
 
+    // Read-only identity of the immediate source of an enforced cold handoff.
+    // Unlike admission this remains useful after dispatch, but grants no new
+    // dispatch, cancellation, capacity release or recovery authority.
+    bool fenced_handoff_source() const
+    {
+        return history && previous_history && history->enforce_capacity &&
+            history->enforced_admission_state == ACTIVE &&
+            history->enforced_admission_lcm_state == UNKNOWN &&
+            previous_history->stime > 0 && previous_history->seq >= 0 &&
+            static_cast<long long>(history->seq) == static_cast<long long>(previous_history->seq) + 1 &&
+            !previous_history->driver_request.pending && !previous_history->cleanup_pending &&
+            history->hid != previous_history->hid && history->cid == previous_history->cid &&
+            history->ds_id == previous_history->ds_id &&
+            history->enforced_source_sequence == previous_history->seq &&
+            history->enforced_source_history_stime == previous_history->stime &&
+            history->enforced_source_vm_stime == get_stime() &&
+            history->enforced_source_hid == previous_history->hid &&
+            history->enforced_source_cid == previous_history->cid &&
+            history->enforced_source_ds_id == previous_history->ds_id &&
+            history->enforced_source_deploy_id == get_deploy_id() && !get_deploy_id().empty();
+    }
+
     // Exactly one canceled, never-dispatched UNKNOWN admission. The caller
     // also compares current source identity to the old authenticated claim.
     // This is lineage evidence only, never authority to resume or dispatch.
@@ -1032,7 +1054,9 @@ public:
             !previous_history->enforce_capacity || !previous_history->enforced_admission_canceling ||
             previous_history->enforced_admission_state != ACTIVE ||
             previous_history->enforced_admission_lcm_state != UNKNOWN ||
-            previous_history->stime != 0 || previous_history->prolog_stime != 0 ||
+            ((!previous_history->shared_nop_cancellation &&
+              (previous_history->stime != 0 || previous_history->prolog_stime != 0)) ||
+             previous_history->stime < 0 || previous_history->prolog_stime < 0) ||
             previous_history->etime <= 0 || previous_history->checked_capacity_pending ||
             previous_history->cleanup_pending || previous_history->driver_request.pending ||
             !previous_history->driver_request.token.empty() ||
@@ -1047,6 +1071,19 @@ public:
             previous_history->enforced_source_ds_id == history->ds_id &&
             previous_history->enforced_source_deploy_id == get_deploy_id() &&
             !previous_history->enforced_source_deploy_id.empty();
+    }
+
+    bool shared_canceled_target(int sequence, time_t history_stime) const
+    {
+        return previous_history && previous_history->shared_nop_cancellation &&
+            previous_history->seq == sequence && previous_history->stime == history_stime &&
+            fenced_canceled_source(previous_history->enforced_source_sequence,
+                                   previous_history->enforced_source_history_stime);
+    }
+
+    void shared_nop_cancellation(bool value)
+    {
+        if (history) history->shared_nop_cancellation = value;
     }
 
     int history_sequence() const { return history ? history->seq : -1; }
@@ -1113,6 +1150,11 @@ public:
         if (record) return record->to_xml(xml);
         xml.clear();
         return xml;
+    }
+
+    time_t previous_history_stime() const
+    {
+        return previous_history ? previous_history->stime : 0;
     }
 
     bool driver_request_pending() const

@@ -10,6 +10,8 @@
 #include "VirtualMachineManager.h"
 #include "VirtualMachineManagerDriver.h"
 #include "SchedulerManager.h"
+#include "PlanManager.h"
+#include "LifeCycleManager.h"
 #include "RaftManager.h"
 #include <openssl/evp.h>
 #include <fcntl.h>
@@ -212,6 +214,21 @@ bool exact_affected(const wire::Proof& p, std::string& error)
         { error = "Complete native fence inventory exceeded its proof deadline"; return false; }
         auto vm = pool->get_ro(id);
         if (!vm) { error = "Native VM disappeared during complete fence inventory"; return false; }
+        std::vector<wire::VMHistory> writers;
+        const auto custody = one_drs_shared_security::fence_histories(*vm, writers, error);
+        if (custody == one_drs_shared_security::INVALID) return false;
+        if (custody == one_drs_shared_security::PRESENT)
+        {
+            bool covered = false;
+            for (const auto& writer : writers)
+                if (writer.host_id == p.host.id)
+                { actual.push_back(writer); covered = true; }
+            if (!covered && vm->hasHistory() && vm->get_hid() == p.host.id)
+            { error = "Current shared-state placement lacks its original writer reservation"; return false; }
+            if (actual.size() > wire::MAX_VMS)
+            { error = "Native affected VM set exceeds the signed protocol bound"; return false; }
+            continue;
+        }
         // An open predecessor on this source is a live migration/cancellation
         // ambiguity, even when the provisional current history targets elsewhere.
         if (vm->hasPreviousHistory() && vm->is_previous_history_open() && vm->get_previous_hid() == p.host.id)
@@ -237,6 +254,9 @@ bool recovered_vm(const wire::VMHistory& source, std::string& error)
     if (!vm || vm->get_stime() != source.vm_stime || vm->cleanup_pending())
     { error = "Native recovery cannot reconcile an absent, replaced, or cleanup-pending affected VM"; return false; }
     if (vm->get_state() == VirtualMachine::DONE) return true;
+    const auto released = one_drs_shared_security::writer_released(*vm, source, error);
+    if (released == one_drs_shared_security::PRESENT) return true;
+    if (released == one_drs_shared_security::INVALID) return false;
     if (!security_supported(*vm, source.host_id, error)) return false;
     if (!vm->hasHistory() || !vm->is_history_open() || vm->is_previous_history_open() ||
         vm->driver_request_pending() || vm->capacity_admission_pending() ||
@@ -416,19 +436,53 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
     // lock for already queued, moved, replaced or nonselected occupants.
     const auto matches = [&](const VirtualMachine& vm)
     {
+        if (!vm.hasHistory() || vm.get_hid() != history.host_id) return false;
+        std::vector<wire::VMHistory> writers;
+        const auto custody = one_drs_shared_security::fence_histories(vm, writers, error);
+        if (custody == one_drs_shared_security::INVALID) return false;
+        if (custody == one_drs_shared_security::PRESENT)
+            return std::find(writers.begin(), writers.end(), history) != writers.end() &&
+                vm.history_sequence() == history.sequence && vm.get_history_stime() == history.history_stime;
         wire::VMHistory actual;
         return snapshot_vm(vm, actual, error) && actual == history;
+    };
+    const auto retained = [&](const VirtualMachine& vm)
+    {
+        std::vector<wire::VMHistory> writers;
+        return vm.hasHistory() && vm.get_hid() != history.host_id &&
+            one_drs_shared_security::fence_histories(vm, writers, error) == one_drs_shared_security::PRESENT &&
+            std::find(writers.begin(), writers.end(), history) != writers.end();
+    };
+    const auto cancelable = [&](const VirtualMachine& vm)
+    {
+        auto target = Nebula::instance().get_hpool()->get_ro(vm.get_hid());
+        return target && target->get_state() == Host::ERROR &&
+            one_drs_shared_security::cancelable_handoff(vm, error) == one_drs_shared_security::PRESENT;
     };
     if (repair)
     {
         auto observed = pool->get_ro(history.id);
         if (!observed || !one_drs_production::selected(*observed) ||
-            observed->get_lock_state() != PoolObjectSQL::ST_NONE || !matches(*observed) ||
-            !security_supported(*observed, -1, error))
+            observed->get_lock_state() != PoolObjectSQL::ST_NONE ||
+            (!matches(*observed) && !(retained(*observed) && cancelable(*observed))))
             return QueueResult::SKIPPED;
         // Existing pending work can wake a new leader without rewriting it.
-        if (observed->is_resched()) return QueueResult::ALREADY_QUEUED;
+        if (observed->is_resched() && !observed->driver_request_pending() &&
+            observed->get_lcm_state() == VirtualMachine::UNKNOWN &&
+            security_supported(*observed, -1, error)) return QueueResult::ALREADY_QUEUED;
     }
+    // Declared before all object/authority guards: notification runs only after
+    // their destruction. A physically excluded attempt cannot become plan DONE.
+    struct FailedPlan
+    {
+        bool active = false;
+        int plan = -1, action = -1;
+        std::string generation;
+        ~FailedPlan()
+        {
+            if (active) Nebula::instance().get_planm()->action_failure(plan, action, generation);
+        }
+    } failed_plan;
     // Lock order: VM, fence authority, native material guard. No mutable
     // peer object locks or driver calls are made under the last two guards.
     auto vm = pool->get(history.id);
@@ -437,19 +491,49 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
     if (!one_drs_production::selected(*vm) || vm->get_lock_state() != PoolObjectSQL::ST_NONE)
         return QueueResult::SKIPPED;
     if (!matches(*vm))
-    { error = "Original affected history changed before recovery queueing"; return repair ? QueueResult::SKIPPED : QueueResult::HELD; }
-    // Unsupported firmware/TPM custody is not a recovery request. Its
-    // exact fenced history remains part of stranded source accounting.
-    if (!security_supported(*vm, -1, error)) return QueueResult::SKIPPED;
-    if (repair && vm->is_resched()) return QueueResult::ALREADY_QUEUED;
+    {
+        if (retained(*vm))
+        {
+            // Before taking the low guards, enter the existing VM -> VMGroup
+            // -> host capacity cancellation order. This exact shared transfer
+            // sent no guest/transfer ticket and can only restore UNKNOWN source
+            // accounting. A fresh +2 claim is still required before placement.
+            if (cancelable(*vm) && !Nebula::instance().get_lcm()->cancel_enforced_admission(vm, error))
+                return QueueResult::HELD;
+            return QueueResult::SKIPPED;
+        }
+        error = "Original affected history changed before recovery queueing";
+        return repair ? QueueResult::SKIPPED : QueueResult::HELD;
+    }
     std::lock_guard<std::mutex> lock(authority_guard);
     one_drs_admission::MutationScope mutation;
     std::string epoch;
     if (!mutation.ready() || one_drs_admission::capture_start(epoch, error) != one_drs_admission::OK)
     { if (error.empty()) error = "Native material authority cannot queue recovery; retain the source hold"; return QueueResult::HELD; }
-    wire::Proof current;
-    if (source(*vm, current, error) != KNOWN || current.payload != incoming.payload)
+    Current registered;
+    if (!load(history.host_id, registered, error) || !registered.present ||
+        !registered.revocation.envelope.empty() || registered.claim.payload != incoming.payload ||
+        !host_matches(registered.claim, true, error) ||
+        static_cast<std::int64_t>(std::time(nullptr)) >= registered.claim.expires_at)
     { error = "Original fresh fence/history changed before recovery queueing; retain the source hold"; return QueueResult::HELD; }
+    const auto& current = registered.claim;
+    const bool unsettled = vm->driver_request_pending() || vm->get_lcm_state() != VirtualMachine::UNKNOWN;
+    const auto normalized = one_drs_shared_security::reconcile_fenced_attempt(*vm, current, history, error);
+    if (normalized == one_drs_shared_security::INVALID) return QueueResult::HELD;
+    if (normalized == one_drs_shared_security::PRESENT && unsettled && vm->plan_id() >= -1)
+    {
+        failed_plan.active = true; failed_plan.plan = vm->plan_id(); failed_plan.action = vm->action_id();
+        failed_plan.generation = vm->plan_action_generation();
+    }
+    wire::VMHistory settled;
+    if (!snapshot_vm(*vm, settled, error) || !(settled == history)) return QueueResult::HELD;
+    // Unsupported firmware/TPM custody remains stranded. Physical exclusion
+    // never grants an unqualified target or changes a production selector.
+    if (!security_supported(*vm, -1, error))
+    {
+        if (mutation.finish(0) != 0) return QueueResult::HELD;
+        return QueueResult::SKIPPED;
+    }
     // The current signed policy hash and V3 evidence must still be present.
     auto cluster = Nebula::instance().get_clpool()->get_ro(current.host.cluster_id);
     bool production = false;
@@ -531,6 +615,7 @@ bool reconcile_pending()
     auto& nd = Nebula::instance();
     auto raft = nd.get_raftm();
     if (!raft || (!raft->is_leader() && !raft->is_solo())) return false;
+    one_drs_shared_security::reconcile_unstarted_handoffs();
     const auto term = raft->get_term();
     if (term != observed_term)
     {

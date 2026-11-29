@@ -35,7 +35,13 @@ if [ "$ls_shared" != "0" ] && [ -n "$ls_shared" ]; then
         error_message "Malformed native shared-state deployment identity"
         exit 1
     fi
-    exec sudo -n /usr/libexec/onedrs-shared-security boot "${BASH_REMATCH[1]}" "$DEP_FILE"
+    ls_shared_vid="${BASH_REMATCH[1]}"
+    if ! [[ "${3:-}" == "$ls_shared_vid" && "${6:-}" == "DEPLOY" && "${5:-}" =~ ^ONE_DRS_REQUEST=([0-9a-f]{64})$ ]]; then
+        error_message "Shared-state deployment lacks its original native driver request"
+        exit 1
+    fi
+    ls_shared_token="${BASH_REMATCH[1]}"
+    exec sudo -n /usr/libexec/onedrs-shared-security boot "$ls_shared_vid" "$DEP_FILE" "$ls_shared_token"
 fi
 
 #-------------------------------------------------------------------------------

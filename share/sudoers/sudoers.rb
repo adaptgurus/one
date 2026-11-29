@@ -90,6 +90,7 @@ class Sudoers
             :VGPU => ['sudo', '/var/tmp/one/vgpu'],
             :VTPM => ['sudo', '/var/tmp/one/vtpm_setup'],
             :ONEDRS_CUSTODY => ['/usr/libexec/onedrs-shared-security boot *',
+                               '/usr/libexec/onedrs-shared-security stop *',
                                '/usr/libexec/onedrs-shared-security observe-stopped-uuid *'],
             :NFS => ['mount', 'umount', '/usr/bin/sed -i -f /proc/self/fd/0 /etc/fstab'],
             :SCSI => [

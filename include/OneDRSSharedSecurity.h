@@ -3,6 +3,8 @@
 
 #include <string>
 #include <cstdint>
+#include <vector>
+#include "OneDRSFenceProof.h"
 class VirtualMachine;
 
 // Continuous shared current state, not a backup restore. The immutable native
@@ -16,6 +18,28 @@ Result deployment(const VirtualMachine& vm, std::string& domain, std::string& er
 bool action_allowed(const VirtualMachine& vm, const std::string& action, std::string& error);
 bool recovery_allowed(const VirtualMachine& vm, int operation, std::string& error);
 Result reconciled_driver(const VirtualMachine& vm, std::string& error);
+// Persist the exact native DEPLOY reservation before any MAD dispatch. A
+// reservation records possible ownership, never evidence that a guest ran.
+Result reserve_driver(const VirtualMachine& vm, std::string& error);
+// Read-only custody facts, bracketed by native material snapshots by callers.
+// They retain original writers while another target is unsettled, and never
+// grant admission, a physical hold or a driver dispatch.
+Result fence_histories(const VirtualMachine& vm,
+                      std::vector<one_drs_fence_proof::VMHistory>& histories,
+                      std::string& error);
+Result fence_projection(const VirtualMachine& vm, std::string& xml, std::string& error);
+Result writer_released(const VirtualMachine& vm, const one_drs_fence_proof::VMHistory& source,
+                       std::string& error);
+// Caller holds VM -> native fence authority -> material guard and supplies the
+// exact fresh registered physical claim. No host capacity or guest operation.
+Result reconcile_fenced_attempt(VirtualMachine& vm, const one_drs_fence_proof::Proof& claim,
+                               const one_drs_fence_proof::VMHistory& history, std::string& error);
+// No transfer or guest ticket exists on this exact native shared handoff.
+// Only the existing idempotent capacity/history cancellation may consume it.
+Result cancelable_handoff(const VirtualMachine& vm, std::string& error);
+// Bounded leader maintenance. Cancels only exact no-driver handoffs whose
+// target is ERROR, including interrupted capacity/history publication windows.
+void reconcile_unstarted_handoffs();
 bool rebase_canceled_writer(const VirtualMachine& vm, int old_sequence,
                            std::int64_t old_history_stime, std::string& error);
 int host_request(int host_id, int vm_id, int authenticated_uid,

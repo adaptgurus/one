@@ -320,6 +320,7 @@ string& History::to_xml(string& xml, bool database) const
         "<ENFORCED_ADMISSION_STATE>" << enforced_admission_state << "</ENFORCED_ADMISSION_STATE>" <<
         "<ENFORCED_ADMISSION_LCM_STATE>" << enforced_admission_lcm_state << "</ENFORCED_ADMISSION_LCM_STATE>" <<
         "<ENFORCED_ADMISSION_CANCELING>" << enforced_admission_canceling << "</ENFORCED_ADMISSION_CANCELING>" <<
+        "<ONE_DRS_SHARED_NOP_CANCELLATION>" << shared_nop_cancellation << "</ONE_DRS_SHARED_NOP_CANCELLATION>" <<
         "<ENFORCED_SOURCE_SEQUENCE>" << enforced_source_sequence << "</ENFORCED_SOURCE_SEQUENCE>" <<
         "<ENFORCED_SOURCE_HISTORY_STIME>" << enforced_source_history_stime << "</ENFORCED_SOURCE_HISTORY_STIME>" <<
         "<ENFORCED_SOURCE_VM_STIME>" << enforced_source_vm_stime << "</ENFORCED_SOURCE_VM_STIME>" <<
@@ -472,6 +473,11 @@ int History::rebuild_attributes()
     xpath(canceling, "/HISTORY/ENFORCED_ADMISSION_CANCELING", "");
     if (!canceling.empty() && canceling != "0" && canceling != "1") return -1;
     enforced_admission_canceling = canceling == "1";
+    if (count_nodes("/HISTORY/ONE_DRS_SHARED_NOP_CANCELLATION") > 1) return -1;
+    std::string shared_cancel;
+    xpath(shared_cancel, "/HISTORY/ONE_DRS_SHARED_NOP_CANCELLATION", "");
+    if (!shared_cancel.empty() && shared_cancel != "0" && shared_cancel != "1") return -1;
+    shared_nop_cancellation = shared_cancel == "1";
     if (count_nodes("/HISTORY/ENFORCED_SOURCE_SEQUENCE") > 1) return -1;
     xpath(enforced_source_sequence, "/HISTORY/ENFORCED_SOURCE_SEQUENCE", -1);
     if (count_nodes("/HISTORY/ENFORCED_SOURCE_HISTORY_STIME") > 1) return -1;
@@ -538,6 +544,9 @@ int History::rebuild_attributes()
     }
     if (enforced_admission_canceling &&
         (!enforce_capacity || enforced_admission_state < 0 || enforced_admission_lcm_state < 0)) return -1;
+    if (shared_nop_cancellation && (!enforced_admission_canceling || !enforce_capacity ||
+        enforced_admission_state != 3 || enforced_admission_lcm_state != 16 || enforced_source_sequence < 0 ||
+        driver_request.pending || !driver_request.token.empty() || cleanup_pending)) return -1;
     if (!checked_plan_generation.empty() &&
         (checked_plan_generation.size() != 64 || plan_id < 0 || action_id < 0 ||
          checked_plan_generation.find_first_not_of("0123456789abcdef") != std::string::npos))

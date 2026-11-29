@@ -111,6 +111,9 @@ private:
     int enforced_admission_state = -1;
     int enforced_admission_lcm_state = -1;
     bool enforced_admission_canceling = false;
+    // Native proof that the shared-state handoff performed no transfer/guest
+    // dispatch, even if its bookkeeping timestamps were already published.
+    bool shared_nop_cancellation = false;
 
     // Server-captured UNKNOWN source before an enforced target publication.
     int enforced_source_sequence = -1;

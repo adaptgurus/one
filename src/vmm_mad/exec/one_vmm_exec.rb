@@ -66,6 +66,13 @@ class VmmAction
         @main_action = action
         @xml_data    = @vmm.decode(xml_data)
 
+        request = Thread.current[:one_drs_request]
+        if request && request[:action] == action.to_s.upcase.to_sym &&
+           request[:id] == id.to_s &&
+           request[:header].match?(/\AONE_DRS_REQUEST=[0-9a-f]{64}\z/)
+            @one_drs_request = request
+        end
+
         @data = {}
 
         # Check if SSH Forward Agent should be activated
@@ -233,9 +240,21 @@ class VmmAction
 
                 stdin = step[:stdin] || @xml_data.to_s
                 no_extra_params = step[:no_extra_params] || false
+                parameters = step[:parameters] || []
+
+                # Preserve filename/deploy-id, host, VM id, host positions and
+                # append the original worker context. Rollback CANCEL carries
+                # the DEPLOY token that caused it, never a later VM snapshot.
+                if @vmm.hypervisor == 'kvm' && @one_drs_request &&
+                   [:deploy, :shutdown, :cancel].include?(step[:action]) &&
+                   !no_extra_params
+                    parameters += [@id, host, @one_drs_request[:header],
+                                   @one_drs_request[:action].to_s]
+                    no_extra_params = true
+                end
 
                 result, info = @vmm.do_action(
-                    get_parameters(step[:parameters]),
+                    get_parameters(parameters),
                     @id,
                     host,
                     step[:action],
@@ -352,7 +371,7 @@ end
 # The main class for the Sh driver
 class ExecDriver < VirtualMachineDriver
 
-    attr_reader :options
+    attr_reader :options, :hypervisor
 
     # Initializes the VMM driver
     # @param [String] hypervisor name identifies the plugin

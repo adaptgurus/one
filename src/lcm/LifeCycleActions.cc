@@ -31,6 +31,7 @@
 #include "VMGroupPool.h"
 #include "OneDRSNativeContext.h"
 #include "OneDRSFencedRecovery.h"
+#include "OneDRSSharedSecurity.h"
 
 using namespace std;
 
@@ -428,8 +429,11 @@ bool LifeCycleManager::cancel_enforced_admission(
     auto raftm = Nebula::instance().get_raftm();
     if (!raftm || (!raftm->is_solo() && !raftm->is_leader()))
         return refused("reconciliation requires the current native leader");
+    const bool shared_nop = vm &&
+        one_drs_shared_security::cancelable_handoff(*vm, error) == one_drs_shared_security::PRESENT;
     if (!vm || !vm->capacity_enforced() || vm->checked_capacity_pending() ||
-        !vm->capacity_admission_pending())
+        vm->driver_request_pending() || !vm->driver_request().token.empty() ||
+        (!vm->capacity_admission_pending() && !shared_nop))
         return refused("request is not an unconsumed ordinary enforced admission");
 
     const int origin_state = vm->enforced_admission_state();
@@ -461,7 +465,7 @@ bool LifeCycleManager::cancel_enforced_admission(
     // open predecessor is also pre-dispatch because enforced LCM must persist
     // its nonstable state before invoking a driver. Later MIGRATE/PROLOG states
     // with started histories use the existing native recovery path.
-    if (!vm->enforced_admission_canceling() && vm->get_history_stime() != 0 &&
+    if (!shared_nop && !vm->enforced_admission_canceling() && vm->get_history_stime() != 0 &&
         !(migration && vm->get_state() == origin_state &&
           vm->get_lcm_state() == origin_lcm && vm->is_previous_history_open()))
         return refused("driver admission may already have started");
@@ -496,6 +500,7 @@ bool LifeCycleManager::cancel_enforced_admission(
     };
     // The marker survives a history/VM write failure, including initial deploy
     // whose original HOLD/PENDING state has no prior history to copy.
+    vm->shared_nop_cancellation(shared_nop);
     vm->enforced_admission_canceling(true);
     if (!persisted(vmpool->update_history(vm.get()), "cancellation marker")) return false;
     if (!persisted(hpool->del_checked_capacity(vm->get_hid(), capacity),

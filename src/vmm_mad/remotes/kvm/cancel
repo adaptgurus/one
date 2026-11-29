@@ -27,6 +27,18 @@ if [[ "$domxml" == *'urn:layersentry:onedrs:shared-security:1'* ]]; then
     shared_security=true
 fi
 
+if $shared_security || [ -f /etc/one/onedrs-shared-security-host.json ]; then
+    ls_request="${5:-}"
+    sudo -n /usr/libexec/onedrs-shared-security stop "${3:-}" "$deploy_id" CANCEL \
+        "${ls_request#ONE_DRS_REQUEST=}" "${6:-}" >/dev/null
+    ls_result=$?
+    [ "$ls_result" -eq 0 ] && exit 0
+    if [ "$ls_result" -ne 3 ] || $shared_security; then
+        error_message "Original shared-state cancel or deploy rollback is unresolved"
+        exit 1
+    fi
+fi
+
 TIMEOUT=60
 
 function destroy_and_monitor

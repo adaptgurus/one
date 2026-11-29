@@ -2,17 +2,17 @@
 
 ## Delivery boundary
 
-R17 implements native enrollment, replicated writer custody, a root host
+R17/R18 implement native enrollment, replicated writer custody, a root host
 authority, deployment and shutdown integration, and original-attempt recovery
 for a fixed KVM guest whose current disks, raw UEFI variable store and TPM 2.0
 state reside on independently fenced synchronous NFSv4.1 storage.
 
 This source increment is unbuilt and unqualified. No runtime operation, RPM
 build, automated test or deployment was performed during its development.
-It does **not** close the complete OneDRS module acceptance criteria. The
-remaining native/platform protocol work is described under **Unsettled
-recovery targets** below. Existing R15/R16 physical hold and VMGroup custody
-remain mandatory.
+Source implementation is separate from production qualification. The actual
+infrastructure must satisfy the installation and qualification boundary below;
+no runtime success, stock-host compatibility or production readiness is claimed.
+Existing R15/R16 physical hold and VMGroup custody remain mandatory.
 
 ## State and ownership
 
@@ -33,8 +33,11 @@ sequence/time and native DEPLOY token. A separate current History cursor can
 advance only for the existing authenticated, never-dispatched cancellation
 lineage. The original physical token is never changed by that rebase.
 
-Attempts progress through STARTING, RUNNING, STOPPED or EXCLUDED. Prior attempts
-are retained. A target that has not reached observed RUNNING retains its
+Attempts progress through RESERVED, STARTING, RUNNING, STOPPED, FENCED or
+EXCLUDED. Native DEPLOY preparation persists RESERVED before writing its MAD
+payload. Its host boot is initially unbound; BEGIN binds the actual qualified
+host boot, or an independent physical claim binds the excluded boot. Prior
+attempts are retained. A target that has not reached observed RUNNING retains its
 predecessor fence dependencies. Another target must exclude every unresolved
 writer, including those predecessor dependencies, before authorization. Holds
 are released only by the existing independent authority after native
@@ -203,8 +206,9 @@ enrollment/attempt record and, for authorization, a short expiry.
 | --- | --- |
 | `MATERIAL`, `INFO` | Coherent read, including reconciliation after uncertain acknowledgement |
 | `ENROLL` | Persist original stopped-source enrollment, once |
-| `BEGIN` | Persist the original pending native DEPLOY writer before physical creation |
+| `BEGIN` | Consume the original native dispatch reservation and bind its host boot before physical creation |
 | `AUTHORIZE` | Recheck the current native request/lease and every unresolved writer's fresh fence |
+| `AUTHORIZE_STOP` | Bind shutdown, force-stop or deploy rollback to its original pending MAD token and current writer; grants no start or outcome acknowledgement |
 | `RUNNING` | Acknowledge the actual original runtime after verified resume |
 | `OBSERVE_RUNNING` | Record actual original runtime after an uncertain reply or native restart; grants no new start authority |
 | `STOPPED` | Acknowledge original local process/file closure and current-state fsync |
@@ -212,6 +216,11 @@ enrollment/attempt record and, for authorization, a short expiry.
 The native renderer emits only the protected original domain. Its namespace
 marker routes KVM deployment directly to the root helper before ordinary disk
 resolution, NVRAM initialization, TPM backup restoration or virsh creation.
+The MAD worker passes its original `ONE_DRS_REQUEST` token separately from
+the immutable domain. The host helper requires that exact token to match the
+pending native reservation; it never selects a newer token from `INFO` or
+from a deployment-side VM snapshot. A delayed old command cannot consume a
+replacement reservation on the same host.
 Shared-state cold transfer issues no disk move or context rebuild: target
 storage is the same current graph and is independently checked before creation.
 
@@ -222,8 +231,17 @@ options and mount namespaces are verified before native reauthorization and
 the original resume. Lost responses are reconciled against this token and
 actual state. A create or resume with an uncertain outcome is not replayed.
 
-Normal shutdown and force-stop acknowledge shared writer closure after actual
-process exit. They do not create a legacy TPM backup for the enrolled domain.
+Normal shutdown, force-stop and deploy rollback carry their original MAD token
+into the root helper and hold the same VM lock as boot. A rollback retains its
+DEPLOY token instead of borrowing a newer CANCEL or SHUTDOWN request. Native
+authorization checks the exact pending request, daemon owner, current history
+and writer boot. A durable stop sidecar records INTENT before authorization and
+ISSUED before the one physical call; a repeated command observes closure and
+does not repeat an uncertain shutdown or destroy. Graceful shutdown observes
+closure for 120 seconds, and force-stop for 30 seconds. An unresolved command
+requires explicit original-attempt abort or physical fencing. Only actual
+process exit, current-state fsync and original-host acknowledgement can close
+custody. These operations do not create a legacy TPM backup for the enrolled domain.
 Root CLI operations `observe-running` and `observe-stopped` require the
 original token. A fresh observation permits only the corresponding native
 recovery result; generic recover-success/retry/delete cannot invent it.
@@ -236,6 +254,12 @@ is missing, it can close that original QEMU UUID or TPM directory using a
 verified executable/daemon identity and pidfd signal. Each signal has an
 immutable original intent and is not repeated after uncertainty. The helper
 then proves closure and publishes STOPPED; it does not restore old files.
+If the native DEPLOY ticket exists but no host journal was ever created,
+`abort-start` performs no destroy or process signal. It proves actual local
+closure and current-state durability, persists a closure-only journal, and
+acknowledges that exact native ticket. This also reconciles a crash between
+native ticket publication and reservation publication. A missing journal for
+an already STARTING/RUNNING writer requires independent physical fencing.
 
 Running enrolled residents are separately pinned for live optimization. Their
 qualified cold destinations remain in failure-reserve calculations. Both the
@@ -243,28 +267,73 @@ optimizer and independent serialized-outcome verifier enforce the pin, and
 native APIs/driver entry points enforce it again. VMGroup constraints remain
 native placement authority.
 
-## Unsettled recovery targets: remaining source work
+## Unsettled recovery targets and cascading failures
 
-The existing platform `CaptureInventory` rejects driver-pending VMs and a VM
-appearing in both source and provisional target host commitments. The C3 issuer,
-physical hold acquisition and native `exact_affected` registration require
-settled UNKNOWN histories. Native refresh additionally rejects an open source
-predecessor. These restrictions remain unchanged in R17.
+R18 adds a native-owned `ONE_DRS_SHARED_CUSTODY` projection to the existing
+operator VM read. The projection is bracketed by native material tokens and
+bound to the same VM material digest. It contains the custody-record digest,
+exact current/immediate-source capacity commitments and required original
+writer histories. User templates cannot supply any of these fields.
 
-Consequently, an original source hold cannot yet be renewed through every
-in-flight recovery state, and a target lost before native settlement cannot
-yet be automatically fenced, reconciled and handed to another target by this
-protocol. Durable physical holds and original writer journals are retained;
-the module refuses new execution. This is an **unresolved source integration
-gap**, not a completed feature or an external infrastructure qualification.
+Platform `CaptureFencingInventory` consumes this projection for physical hold
+acquisition, NFS recovery readback and C3 issuance. It can account for an exact
+native handoff with both source and provisional target commitments, and for
+pending native drivers. The ordinary `CaptureInventory` retains its strict
+ownership and driver checks. A fencing-only inventory cannot become C2
+admission evidence. Native C3 registration independently reconstructs the same
+complete source writer set from SystemDB; the projection is not an authority
+substitute. All attached writable datastores remain covered.
 
-Remaining implementation must carry exact original/pending writer identities
-and both host commitments in a separate fencing inventory, retain original
-signed source membership through in-flight refresh, and atomically reconcile
-the excluded target's original driver/history/capacity state before a new
-native recovery plan. It must preserve the current admission inventory's strict
-checks and prove every ancestor hold; removing DriverPending/previous-history
-guards globally is not an acceptable implementation.
+An original source history stays in fresh signed claims while an unsettled
+target retains it as a dependency. A source can leave that scope only after
+actual local stopped acknowledgement, an observed successor RUNNING boundary,
+or the canonical no-driver target cancellation described below. Every required
+ancestor must have a fresh physical claim for the exact next survivor at native
+admission and again immediately before creation/resume.
+
+A fresh registered physical claim for the current target permits native
+reconciliation of the exact original writer reservation, DEPLOY ticket and
+open History. Native persists FENCED with the physical-claim digest before
+retiring the ticket and publishing UNKNOWN. The original token and any actual
+reply remain tombstones; fencing does not fabricate a driver SUCCESS. Target
+capacity stays charged until the next ordinary native recovery transition.
+Original plan failure notification occurs after object and authority locks are
+released. Leader maintenance resumes interrupted queue publication using the
+same record and current claim.
+
+The earlier gap after shared cold-transfer bookkeeping but before DEPLOY is
+also represented. Native immutable source/target History identifies that
+placement even when no guest ticket exists. If independently fenced, its
+record uses a separate `placement_id` with an empty `driver_token`; it never
+pretends that a guest operation was dispatched. Its ancestor barriers remain
+required until a later observed RUNNING boundary.
+The same physical reconciliation covers an original first enrolled resume or
+a new resume after acknowledged STOPPED, including a durable DEPLOY ticket
+whose reservation was not yet published. The exact enrollment or closed
+predecessor and native boot History identify that scope. A signed physical
+claim records FENCED and retains every unresolved ancestor without fabricating
+a host BEGIN, local journal or guest success.
+
+For a failed target that has no transfer or guest ticket and no target writer
+reservation, the existing native capacity cancellation can restore the
+original UNKNOWN source bookkeeping. This applies to the shared transfer only,
+which performs no disk move, context rebuild or guest action. A native
+`ONE_DRS_SHARED_NOP_CANCELLATION` marker records that distinction without
+erasing the already-published bookkeeping timestamps. The source cursor
+advances only through the acknowledged +2 cancellation lineage and the next
+fresh signed REFRESH. Bounded leader maintenance scans the configured enrolled
+VMs to repair these exact failed-target handoffs even when the source's physical
+claim is absent or expired. It does not replay a driver or grant a new lease.
+An original target claim racing with this cancellation can be released only
+after native verification of that exact closed no-driver History.
+
+Original shutdown/retirement intent is not converted to a new start by this
+recovery path. Unsupported hardware or changed custody remains an explicit
+refusal, and no VMGroup, reserve, survivor or physical exclusion check is
+removed. A stopped or independently fenced predecessor retains historical
+runtime identity; a powered-off ancestor is not required to renew a runtime
+execution qualification. Every host allowed to execute still needs a current
+qualified runtime and the exact original guest assets.
 
 ## Installation and qualification boundary
 
@@ -272,7 +341,7 @@ System installation copies the root entry point into `/usr/libexec`, enforces
 root ownership and mode 0755, and excludes it from writable remotes. Even a
 development symlink installation copies this entry point. Custom ONE_LOCATION
 trees do not install a sudo entry point. The node sudo policy permits only
-`boot` and `observe-stopped-uuid`; enrollment, secret capture, abort and explicit
+`boot`, `stop` and `observe-stopped-uuid`; enrollment, secret capture, abort and explicit
 recovery observations require an administrator. The RPM/node package must carry
 Python/libvirt bindings and the independently qualified libvirt/swtpm versions.
 No RPM was built and no package dependencies were installed here.

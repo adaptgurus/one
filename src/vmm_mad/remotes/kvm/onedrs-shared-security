@@ -293,8 +293,8 @@ class Transport(xmlrpc.client.SafeTransport):
         return http.client.HTTPSConnection(chost, timeout=8, context=self.tls)
 
     def parse_response(self, response):
-        raw = response.read((2 << 20) + 1)
-        need(len(raw) <= 2 << 20 and b"<!" not in raw, "Native response exceeds its bound")
+        raw = response.read((4 << 20) + 1)
+        need(len(raw) <= 4 << 20 and b"<!" not in raw, "Native response exceeds its bound")
         parser, unmarshaller = self.getparser()
         parser.feed(raw)
         parser.close()
@@ -553,7 +553,7 @@ class Authority:
         result = self.api.one.host.onedrssecurestate(self.session, self.hid, vid, action, canonical(body).decode())
         need(isinstance(result, (list, tuple)) and len(result) >= 2 and result[0] is True and isinstance(result[1], str),
              "Native custody operation was not acknowledged")
-        reply = exact_json(result[1].encode(), 2 << 20)
+        reply = exact_json(result[1].encode(), 4 << 20)
         need(reply.get("schema") == "onedrs.shared-security-status/v1" and reply.get("catalog_sha256") == self.pin and
              reply.get("vm_id") == vid, "Native custody reply binding differs")
         if isinstance(p, dict):
@@ -589,7 +589,8 @@ class Authority:
              value["host_boot_id"] == self.boot and value["vm_id"] == p["vm_id"] and
              value["vm_stime"] == p["vm_stime"] and value["driver_token"] == token,
              "Original host journal identity differs; independent fencing is required")
-        need(value["phase"] in ("INTENT", "CREATE_ATTEMPTED", "PAUSED_VERIFIED", "RESUME_ATTEMPTED", "RUNNING", "ABORT_ATTEMPTED", "STOPPED"),
+        need(value["phase"] in ("INTENT", "CREATE_ATTEMPTED", "PAUSED_VERIFIED", "RESUME_ATTEMPTED", "RUNNING",
+                               "STOP_ATTEMPTED", "ABORT_ATTEMPTED", "STOPPED"),
              "Unknown original host phase")
         return value
 
@@ -1004,21 +1005,22 @@ class Authority:
              "Original native authorization expired or changed")
         return reply["expires_at"]
 
-    def boot(self, vid, deployment):
+    def boot(self, vid, deployment, token):
+        token = hex64(token)
         p, raw, domain = self.profile(vid)
         need(read_file(deployment, owners=(0, self.runtime["opennebula_uid"]), limit=MAX_XML) == raw,
              "Native deployment differs from the protected original domain")
         with self.lock(p):
             self.inspect_runtime(p, domain)
             info = self.request(p, "INFO")
-            need(info["host_id"] == self.hid and info["driver_pending"] is True and info["record"] is not None,
+            need(info["host_id"] == self.hid and info["driver_pending"] is True and info["record"] is not None and
+                 info["driver_token"] == token,
                  "Native boot has no original pending request and enrollment")
-            token = hex64(info["driver_token"])
             journal = self.journal_read(p, token)
             if journal is None:
                 self.no_writers(p)
                 files = self.inspect_files(p)
-                if not info["record"]["attempts"]:
+                if len(info["record"]["attempts"]) == 1 and info["record"]["attempts"][0]["phase"] == "RESERVED":
                     need(self.hid == p["source_host_id"] and self.boot == info["record"]["enrollment_boot_id"],
                          "First boot is not on the original enrolled source boot")
                     enrollment = exact_json(read_file(self.enrollment_path(p), private=True))
@@ -1031,16 +1033,20 @@ class Authority:
                            "vm_id": vid, "vm_stime": p["vm_stime"], "history_sequence": info["history_sequence"],
                            "driver_token": token, "phase": "INTENT", "evidence_sha256": digest(canonical(files))}
                 self.journal_write(journal, False)
-            need(journal["history_sequence"] == info["history_sequence"] and journal["phase"] != "STOPPED",
+            need(journal["history_sequence"] == info["history_sequence"] and
+                 journal["phase"] in ("INTENT", "CREATE_ATTEMPTED", "PAUSED_VERIFIED", "RESUME_ATTEMPTED", "RUNNING"),
                  "Original host attempt is already closed or has a different history")
             attempts = info["record"]["attempts"]
             found = [a for a in attempts if a["driver_token"] == token]
-            if not found:
-                need(journal["phase"] == "INTENT", "Start was attempted without an acknowledged native owner")
+            need(len(found) == 1 and found[0] == attempts[-1] and found[0]["host_id"] == self.hid,
+                 "Original native dispatch reservation is absent or no longer current")
+            if found[0]["phase"] == "RESERVED":
+                need(journal["phase"] == "INTENT" and found[0]["host_boot_id"] == "",
+                     "Reserved start differs from its original unconsumed local intent")
                 info = self.request(p, "BEGIN", journal["history_sequence"], token)
             else:
-                need(len(found) == 1 and found[0] == attempts[-1] and found[0]["host_id"] == self.hid and
-                     found[0]["host_boot_id"] == self.boot, "Original native attempt is not the current owner")
+                need(found[0]["host_boot_id"] == self.boot and found[0]["phase"] in ("STARTING", "RUNNING"),
+                     "Original native attempt is not a current executable owner")
             if journal["phase"] == "INTENT":
                 self.no_writers(p)
                 need(digest(canonical(self.inspect_files(p))) == journal["evidence_sha256"],
@@ -1211,21 +1217,107 @@ class Authority:
                     os.close(fd)
                 sync_directory(os.path.dirname(path), owners)
 
+    def stopped_locked(self, p, journal):
+        self.inspect_mounts(p)
+        self.no_writers(p)
+        self.sync_state(p)
+        self.no_writers(p)
+        token = journal["driver_token"]
+        evidence = digest(canonical({"profile_sha256": digest(canonical(p)), "host_boot_id": self.boot,
+                                     "driver_token": token, "closed_files": self.inspect_files(p)}))
+        result = self.request(p, "STOPPED", journal["history_sequence"], token, evidence)
+        if journal["phase"] != "STOPPED":
+            journal["phase"] = "STOPPED"
+            self.journal_write(journal, True)
+        return result
+
     def stopped(self, vid, token):
         p, _, _ = self.profile(vid)
         with self.lock(p):
             journal = self.journal_read(p, hex64(token))
             need(journal is not None, "Original local writer journal is absent")
-            self.inspect_mounts(p)
-            self.no_writers(p)
-            self.sync_state(p)
-            self.no_writers(p)
-            evidence = digest(canonical({"profile_sha256": digest(canonical(p)), "host_boot_id": self.boot,
-                                         "driver_token": token, "closed_files": self.inspect_files(p)}))
-            result = self.request(p, "STOPPED", journal["history_sequence"], token, evidence)
-            if journal["phase"] != "STOPPED":
-                journal["phase"] = "STOPPED"
+            return self.stopped_locked(p, journal)
+
+    def stop(self, vid, guest_uuid, mode, request_token, request_action):
+        """Close only the original pending MAD command, serialized with boot.
+
+        None permits the ordinary driver only for an unenrolled guest. Every
+        enrolled error is terminal; no legacy virsh fallback is allowed.
+        """
+        matches = [p for p in self.catalog["vms"] if p["vm_id"] == vid or p["uuid"] == guest_uuid]
+        if not matches:
+            return None
+        identity(guest_uuid)
+        need(len(matches) == 1 and matches[0]["vm_id"] == vid and matches[0]["uuid"] == guest_uuid,
+             "Stop VM id and UUID differ from the protected original identity")
+        p, _, _ = self.profile(vid)
+        with self.lock(p):
+            info = self.request(p, "INFO")
+            record = info["record"]
+            if record is None or not record["attempts"]:
+                need(self.hid == p["source_host_id"] and info["host_id"] == self.hid and
+                     info["history_sequence"] == p["source_history_sequence"],
+                     "Only the original pre-enrollment source may use ordinary shutdown")
+                return None
+            request_token = hex64(request_token)
+            need((mode, request_action) in (("SHUTDOWN", "SHUTDOWN"), ("CANCEL", "CANCEL"), ("CANCEL", "DEPLOY")),
+                 "Stop mode differs from the original driver operation")
+            def authorize_stop():
+                reply = self.request(p, "AUTHORIZE_STOP", info["history_sequence"], request_token)
+                need(reply["host_id"] == self.hid and reply["driver_token"] == request_token and
+                     reply["driver_operation"] == request_action and reply["driver_pending"] is True and
+                     reply["history_sequence"] == info["history_sequence"] and reply["record"] == record and
+                     reply["expires_at"] > int(time.time()), "Original native stop authorization changed")
+                return reply["expires_at"]
+            authorize_stop()
+            owner = record["attempts"][-1]
+            token = hex64(owner["driver_token"])
+            journal = self.journal_read(p, token)
+            need(journal is not None and owner["host_id"] == self.hid and
+                 (owner["host_boot_id"] == self.boot or (owner["phase"] == "RESERVED" and owner["host_boot_id"] == "")) and
+                 owner["history_sequence"] == journal["history_sequence"],
+                 "Original writer journal is unavailable for this stop")
+            stop_path = self.journal_path(p, token) + ".stop-" + request_token
+            expected = {"schema": "onedrs.shared-security-stop/v1", "profile_sha256": digest(canonical(p)),
+                        "host_boot_id": self.boot, "writer_token": token, "request_token": request_token,
+                        "request_action": request_action, "mode": mode, "history_sequence": info["history_sequence"]}
+            try:
+                stop = exact_json(read_file(stop_path, private=True))
+                need(set(stop) == set(expected) | {"phase"} and
+                     all(stop[key] == value for key, value in expected.items()) and
+                     stop["phase"] in ("INTENT", "ISSUED", "STOPPED"), "Original stop journal differs")
+            except FileNotFoundError:
+                stop = dict(expected, phase="INTENT")
+                publish(stop_path, canonical(stop) + b"\n")
+            if journal["phase"] not in ("STOP_ATTEMPTED", "ABORT_ATTEMPTED", "STOPPED"):
+                journal["phase"] = "STOP_ATTEMPTED"
                 self.journal_write(journal, True)
+            if stop["phase"] == "INTENT":
+                dom = self.domain(p)
+                deadline = authorize_stop()
+                stop["phase"] = "ISSUED"
+                publish(stop_path, canonical(stop) + b"\n", replace=True)
+                need(int(time.time()) < deadline, "Stop authorization expired before its original physical attempt")
+                if dom is not None and dom.isActive():
+                    if mode == "SHUTDOWN":
+                        dom.shutdownFlags(0)
+                    else:
+                        dom.destroyFlags(0)
+            # A lost libvirt response cannot cause another shutdown or destroy.
+            # Observe the original outcome; explicit root abort remains available
+            # for an unacknowledged command whose process did not close.
+            deadline = time.monotonic() + (120 if mode == "SHUTDOWN" else 30)
+            while True:
+                try:
+                    self.no_writers(p)
+                    break
+                except Refused:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.2)
+            result = self.stopped_locked(p, journal)
+            stop["phase"] = "STOPPED"
+            publish(stop_path, canonical(stop) + b"\n", replace=True)
             return result
 
     def observed_running(self, vid, token):
@@ -1251,13 +1343,39 @@ class Authority:
         with self.lock(p):
             token = hex64(token)
             journal = self.journal_read(p, token)
-            need(journal is not None, "Original start journal is absent")
             info = self.request(p, "INFO")
             record = info["record"]
+            matching = [] if record is None else [a for a in record["attempts"] if a["driver_token"] == token]
+            closure_only = journal is None or (journal["phase"] == "STOP_ATTEMPTED" and
+                           (not matching or matching[0]["phase"] in ("RESERVED", "STOPPED")))
+            if closure_only:
+                need(record is not None and info["host_id"] == self.hid and info["driver_token"] == token and
+                     info["driver_operation"] == "DEPLOY", "Unstarted closure lacks its original native DEPLOY ticket")
+                need(not matching or (len(matching) == 1 and matching[0] == record["attempts"][-1] and
+                     matching[0]["host_id"] == self.hid and
+                     ((matching[0]["phase"] == "RESERVED" and matching[0]["host_boot_id"] == "") or
+                      (journal is not None and matching[0]["phase"] == "STOPPED" and matching[0]["host_boot_id"] == self.boot))),
+                     "A dispatched writer lost its original local journal; physical fencing is required")
+                # No journal means no root-helper start may have been attempted.
+                # Prove actual closure first; do not destroy or signal a guest.
+                self.inspect_mounts(p)
+                self.no_writers(p)
+                self.sync_state(p)
+                self.no_writers(p)
+                files = self.inspect_files(p)
+                if journal is None:
+                    journal = {"schema": "onedrs.shared-security-attempt/v1", "catalog_sha256": self.pin,
+                               "profile_sha256": digest(canonical(p)), "host_id": self.hid, "host_boot_id": self.boot,
+                               "vm_id": vid, "vm_stime": p["vm_stime"], "history_sequence": info["history_sequence"],
+                               "driver_token": token, "phase": "STOP_ATTEMPTED", "evidence_sha256": digest(canonical(files))}
+                    self.journal_write(journal, False)
+                need(journal["history_sequence"] == info["history_sequence"], "Original closure History changed")
+                return self.stopped_locked(p, journal)
             need(record is not None and record["attempts"], "Original native writer attempt is absent")
             owner = record["attempts"][-1]
-            need(owner["driver_token"] == token and owner["host_id"] == self.hid and owner["host_boot_id"] == self.boot and
-                 owner["phase"] != "EXCLUDED" and info["host_id"] == self.hid and
+            need(owner["driver_token"] == token and owner["host_id"] == self.hid and
+                 (owner["host_boot_id"] == self.boot or (owner["phase"] == "RESERVED" and owner["host_boot_id"] == "")) and
+                 owner["phase"] in ("RESERVED", "STARTING", "RUNNING", "STOPPED") and info["host_id"] == self.hid and
                  owner["current_sequence"] == info["history_sequence"], "Original writer is no longer owned by this host")
             dom = self.domain(p)
             if journal["phase"] not in ("ABORT_ATTEMPTED", "STOPPED"):
@@ -1329,11 +1447,12 @@ class Authority:
         return self.stopped(vid, token)
 
     def stopped_uuid(self, guest_uuid):
-        identity(guest_uuid)
-        matches = [p for p in self.catalog["vms"] if p["uuid"] == guest_uuid]
+        matches = [p for p in self.catalog["vms"] if p["uuid"] == guest_uuid or
+                   "one-" + str(p["vm_id"]) == guest_uuid]
         need(len(matches) <= 1, "Guest UUID is ambiguous")
         if not matches:
             return {"enrolled": False}
+        identity(guest_uuid)
         p, _, _ = self.profile(matches[0]["vm_id"])
         info = self.request(p, "INFO")
         record = info["record"]
@@ -1343,7 +1462,7 @@ class Authority:
             return {"enrolled": record is not None, "writer_started": False}
         original = record["attempts"][-1]
         need(original["host_id"] == self.hid and original["host_boot_id"] == self.boot and
-             original["phase"] != "EXCLUDED", "This host no longer owns the original writer")
+             original["phase"] in ("STARTING", "RUNNING", "STOPPED"), "This host no longer owns the original writer")
         return self.stopped(p["vm_id"], original["driver_token"])
 
 
@@ -1356,6 +1475,13 @@ def main():
     boot = sub.add_parser("boot")
     boot.add_argument("vm_id", type=int)
     boot.add_argument("deployment")
+    boot.add_argument("driver_token")
+    stop = sub.add_parser("stop")
+    stop.add_argument("vm_id", type=int)
+    stop.add_argument("uuid")
+    stop.add_argument("mode", choices=("SHUTDOWN", "CANCEL"))
+    stop.add_argument("driver_token")
+    stop.add_argument("driver_action")
     for action in ("observe-stopped", "observe-running", "abort-start"):
         observed = sub.add_parser(action)
         observed.add_argument("vm_id", type=int)
@@ -1375,9 +1501,13 @@ def main():
     signal.alarm(180)
     authority = Authority()
     if args.action == "boot":
-        print(authority.boot(args.vm_id, absolute(args.deployment)))
+        print(authority.boot(args.vm_id, absolute(args.deployment), args.driver_token))
         return
-    if args.action == "observe-stopped-uuid":
+    if args.action == "stop":
+        result = authority.stop(args.vm_id, args.uuid, args.mode, args.driver_token, args.driver_action)
+        if result is None:
+            sys.exit(3)
+    elif args.action == "observe-stopped-uuid":
         result = authority.stopped_uuid(args.uuid)
     elif args.action == "prepare-profile":
         result = authority.prepare_profile(absolute(args.observation), absolute(args.specification), absolute(args.output))

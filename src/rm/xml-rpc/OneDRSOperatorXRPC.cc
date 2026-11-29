@@ -9,6 +9,7 @@
 #include "SchedulerManager.h"
 #include "AclManager.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSSharedSecurity.h"
 #include "OneDRSMove.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSOperatorInput.h"
@@ -404,7 +405,27 @@ public:
                         "<OPERATOR_RESCHED_CAS>NATIVE_DISABLED_SOURCE_VM_MATERIAL_CAS_V1</OPERATOR_RESCHED_CAS>"
                         "<OPERATOR_ADOPT_CAS>NATIVE_UNOWNED_VM_MATERIAL_CAS_V1</OPERATOR_ADOPT_CAS>";
                     if (configured_adoption_realm(realm)) extra += tag("OPERATOR_ADOPT_REALM_UUID", realm);
-                    xml.insert(end, extra);
+                    string before, after, custody, current_digest;
+                    const bool coherent = one_drs_admission::read_only_snapshot_token(before);
+                    auto current = vmpool->get_ro(vid);
+                    if (!current) ec = Request::NO_EXISTS;
+                    else
+                    {
+                        const auto shared = one_drs_shared_security::fence_projection(*current, custody, att.resp_msg);
+                        if (shared == one_drs_shared_security::INVALID) ec = Request::ACTION;
+                        else if (shared == one_drs_shared_security::PRESENT)
+                        {
+                            if (!coherent || !vm_digest(*current, current_digest, att.resp_msg) ||
+                                current_digest != one_util::sha256_digest(material) ||
+                                !one_drs_admission::read_only_snapshot_token(after) || before != after)
+                            {
+                                att.resp_msg = "Shared-state writer custody changed during native operator inventory";
+                                ec = Request::ACTION;
+                            }
+                            else extra += custody;
+                        }
+                    }
+                    if (ec == Request::SUCCESS) xml.insert(end, extra);
                 }
             }
             response(ec, xml, att);

@@ -176,6 +176,14 @@ bool prepare(VirtualMachine* vm, VirtualMachinePool* pool,
         vm->log("VMM", Log::ERROR, "Native driver request persistence is unresolved; no dispatch");
         return false;
     }
+    if (operation == "DEPLOY" &&
+        one_drs_shared_security::reserve_driver(*vm, custody_error) == one_drs_shared_security::INVALID)
+    {
+        // Retain the original ticket on uncertainty. No payload is sent and
+        // neither this ticket nor the custody reservation may be replaced.
+        vm->log("VMM", Log::ERROR, "Shared-state dispatch reservation is unresolved: " + custody_error);
+        return false;
+    }
     payload = prefix + request.token + " " + payload;
     return true;
 }

@@ -14,8 +14,9 @@ namespace one_drs_fenced_recovery
 enum Result { KNOWN = 0, ABSENT = 1, INVALID = -1 };
 
 // A power fence does not prove durable firmware or TPM state. Current recovery
-// supports only explicit plain BIOS domains; check both source and target driver
-// defaults. target_hid=-1 validates source eligibility for scheduler input.
+// supports explicit plain BIOS domains or the enrolled continuous shared-state
+// profile; check source custody and target runtime. target_hid=-1 validates
+// source eligibility for scheduler input.
 bool security_supported(const VirtualMachine& vm, int target_hid, std::string& error);
 
 // Shared-state consumers call these under native MutationScope. These perform
@@ -46,8 +47,8 @@ Result snapshot(const std::vector<const VirtualMachine*>& vms,
                 std::string& xml, std::string& error,
                 const std::set<int>& stranded = {});
 
-// Leader maintenance repairs only missing native RESCHED publication for a
-// still-current durable production claim. No fence RPC, driver request,
+// Leader maintenance repairs exact no-driver shared handoffs and missing native
+// RESCHED publication for a still-current durable production claim. No fence RPC, driver request,
 // proof renewal, destination choice or power/storage action is replayed.
 // Returns true for a new durable queue request or a once-per-proof/term wake-up.
 bool reconcile_pending();
