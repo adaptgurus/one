@@ -48,6 +48,10 @@ struct Proof
     // V2 production issuer binds independently signed compute/storage evidence.
     // Empty retains the original, nonrenewable V1 compatibility protocol.
     std::string physical_evidence_sha256;
+    // V3: exact independently admitted survivor bindings. An empty set is
+    // legal only for revocation. Retain V1/V2 parsing for existing custody.
+    bool survivor_scope = false;
+    std::vector<HostBinding> survivors;
     std::uint64_t sequence = 0;
     std::int64_t issued_at = 0, expires_at = 0;
     HostBinding host;

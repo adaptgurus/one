@@ -18,6 +18,7 @@ namespace
 {
 constexpr const char* PROTOCOL = "ONE_DRS_FENCED_RECOVERY_V1";
 constexpr const char* PRODUCTION_PROTOCOL = "ONE_DRS_FENCED_RECOVERY_V2";
+constexpr const char* SCOPED_PROTOCOL = "ONE_DRS_FENCED_RECOVERY_V3";
 using Doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
 using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
@@ -216,7 +217,7 @@ std::string VMHistory::to_xml() const
 }
 std::string Proof::to_xml() const
 {
-    std::string out = "<ONE_DRS_FENCE_PAYLOAD>" + tag("PROTOCOL", std::string(physical_evidence_sha256.empty() ? PROTOCOL : PRODUCTION_PROTOCOL)) + tag("KIND", kind) +
+    std::string out = "<ONE_DRS_FENCE_PAYLOAD>" + tag("PROTOCOL", std::string(survivor_scope ? SCOPED_PROTOCOL : physical_evidence_sha256.empty() ? PROTOCOL : PRODUCTION_PROTOCOL)) + tag("KIND", kind) +
         tag("REALM", realm) + tag("AUTHORITY_EPOCH", authority_epoch) + tag("SEQUENCE", sequence) +
         tag("EVENT_ID", event_id) + tag("ISSUED_AT", issued_at) + tag("EXPIRES_AT", expires_at) +
         tag("CONFIGURATION_SHA256", configuration_sha256) + tag("CANDIDATE_SHA256", candidate_sha256) +
@@ -226,6 +227,12 @@ std::string Proof::to_xml() const
     for (const auto& value : affected) out += value.to_xml();
     out += "</AFFECTED_VMS>";
     if (!physical_evidence_sha256.empty()) out += tag("PHYSICAL_EVIDENCE_SHA256", physical_evidence_sha256);
+    if (survivor_scope)
+    {
+        out += "<SURVIVORS>";
+        for (const auto& value : survivors) out += value.to_xml();
+        out += "</SURVIVORS>";
+    }
     return out + "</ONE_DRS_FENCE_PAYLOAD>";
 }
 std::string wrap(const std::string& payload, const std::string& signature)
@@ -272,13 +279,17 @@ bool verify(const std::string& envelope, const Configuration& config,
         if (number<int>(outer[0]) != 1 || !hex(sig, 128) || !unbase64(text(outer[1]), p.payload) ||
             wrap(p.payload, sig) != envelope) invalid("Fence envelope is not canonical version 1");
         auto inner = document(p.payload, "ONE_DRS_FENCE_PAYLOAD", MAX_ENVELOPE);
-        const bool production = p.payload.find("<ONE_DRS_FENCE_PAYLOAD><PROTOCOL>ONE_DRS_FENCED_RECOVERY_V2</PROTOCOL>") == 0;
+        p.survivor_scope = p.payload.find("<ONE_DRS_FENCE_PAYLOAD><PROTOCOL>ONE_DRS_FENCED_RECOVERY_V3</PROTOCOL>") == 0;
+        const bool production = p.survivor_scope ||
+            p.payload.find("<ONE_DRS_FENCE_PAYLOAD><PROTOCOL>ONE_DRS_FENCED_RECOVERY_V2</PROTOCOL>") == 0;
         std::vector<std::string> fields = {"PROTOCOL", "KIND", "REALM", "AUTHORITY_EPOCH", "SEQUENCE",
             "EVENT_ID", "ISSUED_AT", "EXPIRES_AT", "CONFIGURATION_SHA256", "CANDIDATE_SHA256", "POLICY_SHA256", "HOST",
             "ERROR_EPOCH", "SOURCE_BOOT_ID", "SOURCE_POWER_STATE", "CLAIM_SHA256", "AFFECTED_VMS"};
         if (production) fields.emplace_back("PHYSICAL_EVIDENCE_SHA256");
+        if (p.survivor_scope) fields.emplace_back("SURVIVORS");
         const auto f = children(xmlDocGetRootElement(inner.get()), fields);
-        if (text(f[0]) != (production ? PRODUCTION_PROTOCOL : PROTOCOL) || text(f[14]) != "OFF") invalid("Fence purpose or power assertion is invalid");
+        if (text(f[0]) != (p.survivor_scope ? SCOPED_PROTOCOL : production ? PRODUCTION_PROTOCOL : PROTOCOL) ||
+            text(f[14]) != "OFF") invalid("Fence purpose or power assertion is invalid");
         if (production)
         {
             p.physical_evidence_sha256 = text(f[17]);
@@ -306,6 +317,23 @@ bool verify(const std::string& envelope, const Configuration& config,
             if (v.id <= previous || v.host_id != p.host.id || v.cluster_id != p.host.cluster_id)
                 invalid("Fence affected histories must be unique, ordered, and source-bound");
             previous = v.id; p.affected.emplace_back(std::move(v));
+        }
+        if (p.survivor_scope)
+        {
+            int prior_id = -1;
+            for (auto node : repeated(f[18], "HOST", 256))
+            {
+                auto survivor = host(node);
+                const auto pinned = config.hosts.find(survivor.id);
+                if (survivor.id <= prior_id || survivor.id == p.host.id ||
+                    survivor.cluster_id != p.host.cluster_id || pinned == config.hosts.end() ||
+                    pinned->second.to_xml() != survivor.to_xml())
+                    invalid("Survivor scope does not match the exact pinned same-cluster host mapping");
+                prior_id = survivor.id;
+                p.survivors.emplace_back(std::move(survivor));
+            }
+            if ((p.kind == "REVOKE") != p.survivors.empty())
+                invalid("Only revocation may carry an empty survivor scope");
         }
         if (p.to_xml() != p.payload) invalid("Fence payload is not canonical");
         unsigned char bytes[64];
@@ -345,8 +373,15 @@ bool refresh_transition(const Proof& prior, const Proof& incoming, std::string& 
     if ((prior.kind != "CLAIM" && prior.kind != "REFRESH") || incoming.kind != "REFRESH" ||
         !same_hold(prior, incoming) || incoming.sequence <= prior.sequence ||
         incoming.claim_sha256 != sha256(prior.payload) ||
-        (!prior.physical_evidence_sha256.empty() && incoming.physical_evidence_sha256.empty()))
+        (!prior.physical_evidence_sha256.empty() && incoming.physical_evidence_sha256.empty()) ||
+        (prior.survivor_scope && !incoming.survivor_scope))
     { error = "Refresh must bind the exact active proof and unchanged physical source hold"; return false; }
+    // V3 requires fresh independent observations even when a cancellation
+    // pair advanced. Historical V1/V2 wire behavior remains readable.
+    if (incoming.survivor_scope &&
+        (incoming.issued_at <= prior.issued_at ||
+         incoming.physical_evidence_sha256 == prior.physical_evidence_sha256))
+    { error = "Scoped refresh requires new physical observations"; return false; }
     bool advanced = false;
     for (const auto& current : incoming.affected)
     {
@@ -415,7 +450,8 @@ bool parse_record(const std::string& body, const Configuration& config, const st
         if (!r.revocation.empty())
         {
             if (!verify(r.revocation, config, config_sha, 0, false, v, failure) || v.kind != "REVOKE" ||
-                !same_hold(c, v) || v.claim_sha256 != sha256(c.payload) || v.sequence <= c.sequence || v.affected != c.affected)
+                !same_hold(c, v) || v.claim_sha256 != sha256(c.payload) || v.sequence <= c.sequence ||
+                (c.survivor_scope && !v.survivor_scope) || v.affected != c.affected)
                 invalid("Native fence revocation does not revoke its exact claim");
         }
         if (r.to_xml() != body) invalid("Native fence record is not canonical");
@@ -446,7 +482,8 @@ bool append_record(Record& r, const Proof& incoming, const Proof* prior, const P
     else
     {
         if (!prior || (revoked && !revoked->envelope.empty()) || incoming.kind != "REVOKE" ||
-            incoming.claim_sha256 != sha256(prior->payload) || !same_hold(*prior, incoming) || incoming.affected != prior->affected)
+            incoming.claim_sha256 != sha256(prior->payload) || !same_hold(*prior, incoming) ||
+            (prior->survivor_scope && !incoming.survivor_scope) || incoming.affected != prior->affected)
         { error = "Revocation requires the exact active native fence claim"; return false; }
         next.revocation = incoming.envelope;
     }

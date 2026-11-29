@@ -821,6 +821,18 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
     int n_match = 0;
 
     error.clear();
+    one_drs_fence_proof::Proof recovery_proof;
+    if (sr.reserve_recovery_only && vm->get_state() == VirtualMachine::ACTIVE &&
+        vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+    {
+        int source_hid = -1;
+        if (one_drs_fenced_recovery::known_source(*vm, source_hid, error, -1, &recovery_proof) !=
+            one_drs_fenced_recovery::KNOWN || source_hid != vm->get_hid())
+        {
+            if (error.empty()) error = "Native recovery proof no longer identifies the source";
+            return -1;
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Prepare VM requirements expression for Host matching
@@ -857,6 +869,9 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
                 (source_production && (host->get_cluster_id() != vm->get_cid() ||
                                       !one_drs_production::host_ready(*host, true)))) continue;
         }
+
+        if (recovery_proof.survivor_scope &&
+            !one_drs_fenced_recovery::target_permitted(recovery_proof, *host)) continue;
 
         //VM cannot be migrated to its current Host
         if (vm->is_resched() &&

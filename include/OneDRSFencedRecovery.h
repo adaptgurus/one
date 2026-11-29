@@ -2,7 +2,9 @@
 #define ONE_DRS_FENCED_RECOVERY_H
 #include <string>
 #include <vector>
+#include "OneDRSFenceProof.h"
 class VirtualMachine;
+class Host;
 
 // Authentication and native metadata only. This authority never powers a host,
 // moves a VM, supplies an alternate placement database, or retries an action.
@@ -18,7 +20,12 @@ bool security_supported(const VirtualMachine& vm, int target_hid, std::string& e
 // Read-only native snapshots, safe while the caller holds VM -> VMGroup. No
 // mutable peer VM/host lock is acquired. KNOWN is a source placement fact only;
 // it does not authorize membership/policy edits or bypass pending transitions.
-Result known_source(const VirtualMachine& vm, int& source_hid, std::string& error);
+Result known_source(const VirtualMachine& vm, int& source_hid, std::string& error,
+                    int target_hid = -1, one_drs_fence_proof::Proof* verified = nullptr);
+
+// A scoped proof grants only its exact, still-ready native host identities.
+// Callers must obtain the proof via known_source or history_source.
+bool target_permitted(const one_drs_fence_proof::Proof& proof, const Host& target);
 
 // Final LCM check of the immediate canonical predecessor after the API has
 // published an enforced UNKNOWN-origin target History. No synthesized VM/XML.

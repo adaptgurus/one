@@ -1030,7 +1030,7 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         if (!one_drs_fenced_recovery::security_supported(*vm, hid, att.resp_msg))
             return Request::ACTION;
         int source_hid = -1;
-        if (one_drs_fenced_recovery::known_source(*vm, source_hid, att.resp_msg) !=
+        if (one_drs_fenced_recovery::known_source(*vm, source_hid, att.resp_msg, hid) !=
                 one_drs_fenced_recovery::KNOWN || source_hid != vm->get_hid())
         {
             if (att.resp_msg.empty()) att.resp_msg = "Enforced UNKNOWN recovery requires an exact native fenced source";

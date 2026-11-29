@@ -303,7 +303,7 @@ void SchedulerManager::timer_action()
     }
 
     // Repair only a missing RESCHED handoff from an already persisted,
-    // fresh V2 production fence. This runs outside the window mutex and
+    // fresh V3 production fence. This runs outside the window mutex and
     // native material guard, and cannot replay the original physical fence.
     const bool repaired_recovery = one_drs_fenced_recovery::reconcile_pending();
 

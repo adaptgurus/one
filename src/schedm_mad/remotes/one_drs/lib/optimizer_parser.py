@@ -541,7 +541,7 @@ class OptimizerParser:
                 ) != (
                     1, "EXACT_USER_TEMPLATE_PRODUCTION", "ALL_SURVIVING_RESIDENTS",
                     "NATIVE_FENCED_PRODUCTION_ONLY", "HOLD_OPTIMIZATION_REVALIDATE_RECOVERY",
-                    "DUAL_AUTHORITY_PHYSICAL_EVIDENCE_V2",
+                    "DUAL_AUTHORITY_PHYSICAL_EVIDENCE_V3_SURVIVOR_SCOPE",
                 ):
                     raise ValueError("Native production selector/fencing capability is unavailable")
         vm_pool_by_id = {

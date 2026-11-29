@@ -173,8 +173,9 @@ bool host_matches(const wire::Proof& p, bool registering, std::string& error)
         { error = "Native recovery policy changed from the signed fence claim"; return false; }
         bool production = false;
         if (!one_drs_production::policy(*cluster, production, error)) return false;
-        if (production && !wire::hex64(p.physical_evidence_sha256))
-        { error = "Production recovery requires the V2 compute and storage evidence producer"; return false; }
+        if (production && (!p.survivor_scope || p.survivors.empty() ||
+                           !wire::hex64(p.physical_evidence_sha256)))
+        { error = "Production recovery requires the V3 compute, storage and survivor-scope evidence producer"; return false; }
     }
     return true;
 }
@@ -354,6 +355,32 @@ int publish_context(int host_id, const std::string& envelope, const std::string&
     }
     else
     {
+        if (incoming.survivor_scope)
+        {
+            // Registration is the native CAS boundary for the signed scope.
+            // Read only, under the existing material guard. Later matching
+            // may narrow the set, but must never grant an unlisted target.
+            auto cluster = Nebula::instance().get_clpool()->get_ro(incoming.host.cluster_id);
+            if (!cluster || cluster->get_host_ids().size() > 256)
+            { error = "Native survivor inventory is unavailable or exceeds its bound"; return -1; }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            std::size_t ready = 0;
+            for (int id : cluster->get_host_ids())
+            {
+                if (std::chrono::steady_clock::now() >= deadline)
+                { error = "Native survivor inventory exceeded its proof deadline"; return -1; }
+                auto h = Nebula::instance().get_hpool()->get_ro(id);
+                if (!h || h->get_cluster_id() != incoming.host.cluster_id)
+                { error = "Native survivor cluster membership changed"; return -1; }
+                if (h->get_state() != Host::MONITORED ||
+                    !one_drs_production::host_ready(*h, true)) continue;
+                if (!target_permitted(incoming, *h))
+                { error = "Native ready host is outside the signed survivor scope"; return -1; }
+                ++ready;
+            }
+            if (ready != incoming.survivors.size())
+            { error = "Signed survivor scope differs from the current native ready set"; return -1; }
+        }
         if (!exact_affected(incoming, error)) return -1;
         if (refresh && (!value.present || !value.revocation.envelope.empty() ||
                         !refresh_lineage(value.claim, incoming, error)))
@@ -417,12 +444,13 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
     wire::Proof current;
     if (source(*vm, current, error) != KNOWN || current.payload != incoming.payload)
     { error = "Original fresh fence/history changed before recovery queueing; retain the source hold"; return QueueResult::HELD; }
-    // The current signed policy hash and V2 evidence must still be present.
+    // The current signed policy hash and V3 evidence must still be present.
     auto cluster = Nebula::instance().get_clpool()->get_ro(current.host.cluster_id);
     bool production = false;
     if (!cluster || !one_drs_production::policy(*cluster, production, error) ||
-        !production || !wire::hex64(current.physical_evidence_sha256))
-    { error = "Native production recovery policy or V2 evidence is unavailable"; return QueueResult::HELD; }
+        !production || !current.survivor_scope || current.survivors.empty() ||
+        !wire::hex64(current.physical_evidence_sha256))
+    { error = "Native production recovery policy or V3 survivor evidence is unavailable"; return QueueResult::HELD; }
     if (vm->is_resched())
     {
         if (mutation.finish(0) != 0) return QueueResult::HELD;
@@ -536,6 +564,7 @@ bool reconcile_pending()
             std::lock_guard<std::mutex> lock(authority_guard);
             Current value;
             if (load(hid, value, error) && value.present && value.revocation.envelope.empty() &&
+                value.claim.survivor_scope && !value.claim.survivors.empty() &&
                 wire::hex64(value.claim.physical_evidence_sha256) &&
                 static_cast<std::int64_t>(std::time(nullptr)) < value.claim.expires_at &&
                 host_matches(value.claim, true, error))
@@ -622,16 +651,42 @@ bool security_supported(const VirtualMachine& vm, int target_hid, std::string& e
     error.clear(); return true;
 }
 
-Result known_source(const VirtualMachine& vm, int& source_hid, std::string& error)
+bool target_permitted(const wire::Proof& proof, const Host& target)
+{
+    if (!proof.survivor_scope) return true; // Historical nonproduction authority.
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    if (proof.kind == "REVOKE" || now <= 0 || now >= proof.expires_at ||
+        proof.issued_at > now + 5) return false;
+    if (target.get_oid() == proof.host.id || target.get_cluster_id() != proof.host.cluster_id ||
+        target.get_state() != Host::MONITORED || !one_drs_production::host_ready(target, true))
+        return false;
+    const auto it = std::lower_bound(proof.survivors.begin(), proof.survivors.end(),
+        target.get_oid(), [](const wire::HostBinding& h, int id) { return h.id < id; });
+    return it != proof.survivors.end() && it->id == target.get_oid() &&
+           it->name == target.get_name() && it->cluster_id == target.get_cluster_id() &&
+           it->incarnation == target.get_fence_incarnation();
+}
+
+Result known_source(const VirtualMachine& vm, int& source_hid, std::string& error,
+                    int target_hid, wire::Proof* verified)
 {
     source_hid = -1;
+    if (verified) *verified = wire::Proof{};
     const auto config = configured(error);
     if (config != KNOWN) return config;
     std::lock_guard<std::mutex> lock(authority_guard);
     wire::Proof proof;
     const auto rc = source(vm, proof, error);
-    if (rc == KNOWN) source_hid = proof.host.id;
-    return rc;
+    if (rc != KNOWN) return rc;
+    if (target_hid >= 0 && proof.survivor_scope)
+    {
+        auto target = Nebula::instance().get_hpool()->get_ro(target_hid);
+        if (!target || !target_permitted(proof, *target))
+        { error = "Native recovery target is outside the current signed survivor scope"; return INVALID; }
+    }
+    source_hid = proof.host.id;
+    if (verified) *verified = std::move(proof);
+    return KNOWN;
 }
 Result known_admitted_source(const VirtualMachine& vm, int& source_hid, std::string& error)
 {
@@ -650,8 +705,15 @@ Result known_admitted_source(const VirtualMachine& vm, int& source_hid, std::str
     std::lock_guard<std::mutex> lock(authority_guard);
     wire::Proof proof;
     const auto rc = history_source(history, proof, error);
-    if (rc == KNOWN) source_hid = proof.host.id;
-    return rc;
+    if (rc != KNOWN) return rc;
+    if (proof.survivor_scope)
+    {
+        auto target = Nebula::instance().get_hpool()->get_ro(vm.get_hid());
+        if (!target || !target_permitted(proof, *target))
+        { error = "Final native recovery target is outside the current signed survivor scope"; return INVALID; }
+    }
+    source_hid = proof.host.id;
+    return KNOWN;
 }
 Result snapshot(const std::vector<const VirtualMachine*>& vms, std::string& xml, std::string& error)
 {
