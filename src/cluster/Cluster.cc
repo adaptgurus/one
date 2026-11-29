@@ -235,9 +235,16 @@ int Cluster::post_update_template(std::string& error, Template *_old_tmpl)
     // LayerSentry OneDRS resilience fields are consumed by the native
     // one_drs optimizer. Validate them at the cluster API boundary so a
     // malformed policy cannot be persisted and fail later in the scheduler.
+    // Absent production selection is legacy-compatible; an explicit empty
+    // or malformed selector must never silently disable a production policy.
+    if (one_drs->value().count("PRODUCTION_ONLY") &&
+        !validate_field("PRODUCTION_ONLY", std::regex(R"(^(yes|no)$)")))
+    {
+        return -1;
+    }
+
     static const std::vector<std::string> resilience_boolean_attr = {
         "ENABLED",
-        "PRODUCTION_ONLY",
         "FAILURE_DOMAIN_SPREAD",
         "REQUIRE_FAILURE_DOMAIN_LABELS",
         "COMBINED_FAILURE_MODES"

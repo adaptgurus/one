@@ -625,7 +625,7 @@ class OptimizerParser:
             vm_reqs_dict,
         )
 
-        host_capacities = self._parse_host_capacities()
+        host_capacities = self._parse_host_capacities(production_only=production_only)
 
         # Sample once at the existing cooldown decision boundary. Retention is
         # observational: the same clock and effective knobs drive the existing
@@ -1094,7 +1094,7 @@ class OptimizerParser:
             static_affined_hosts, static_anti_affined_hosts,
         )
 
-    def _parse_host_capacities(self) -> list[HostCapacity]:
+    def _parse_host_capacities(self, *, production_only=False) -> list[HostCapacity]:
         result = []
         for host in self.scheduler_driver_action.host_pool.host:
             attrs = {
@@ -1108,9 +1108,22 @@ class OptimizerParser:
                 or attrs.get("RACK")
             )
             failure_domain = explicit_failure_domain or f"host:{host.id}"
-            drs_ready = str(
-                attrs.get("LAYERSENTRY_DRS_READY", "YES")
-            ).upper() not in {"NO", "FALSE", "0"}
+            readiness = [
+                child for child in (host.template.children if host.template else [])
+                if child.qname.upper() in {"DRS_READY", "LAYERSENTRY_DRS_READY"}
+            ]
+            # Match the native candidate classifier: any explicit negative,
+            # empty, malformed or duplicated readiness attribute holds the
+            # host; production requires an explicit affirmative attribute.
+            drs_ready = (
+                (bool(readiness) or not production_only)
+                and len({child.qname.upper() for child in readiness}) == len(readiness)
+                and all(
+                    not getattr(child, "children", None)
+                    and str(child.text or "").strip().upper() in {"YES", "TRUE", "1"}
+                    for child in readiness
+                )
+            )
             # Native HostShare and host monitoring memory are KiB; VM
             # TEMPLATE/MEMORY and OneDRS demand are MiB. Keep all three
             # host memory fields in MiB to avoid false HA admission/refusal.

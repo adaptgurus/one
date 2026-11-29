@@ -442,6 +442,27 @@ bool security_supported(const VirtualMachine& vm, int target_hid, std::string& e
     int source_sequence = -1; time_t source_stime = 0;
     const int source_hid = vm.fenced_admission_source(source_sequence, source_stime) ?
         vm.get_previous_hid() : vm.get_hid();
+    // The API calls this before UNKNOWN admission and LCM calls it again
+    // for the pending native history. Neither may bypass the production
+    // selector or use an unadmitted destination outside the signed scope.
+    // Source-only verification during refresh/revocation remains unchanged.
+    if (vm.get_state() == VirtualMachine::ACTIVE && vm.get_lcm_state() == VirtualMachine::UNKNOWN &&
+        target_hid >= 0 && target_hid != source_hid)
+    {
+        auto source = nd.get_hpool()->get_ro(source_hid);
+        auto target = nd.get_hpool()->get_ro(target_hid);
+        if (!source || !target)
+        { error = "Native fenced recovery host identity is unavailable"; return false; }
+        auto cluster = nd.get_clpool()->get_ro(source->get_cluster_id());
+        bool production = false;
+        if (!cluster || !one_drs_production::policy(*cluster, production, error))
+        { if (error.empty()) error = "Native fenced recovery policy is unavailable"; return false; }
+        if (production && (!one_drs_production::selected(vm) ||
+            target->get_cluster_id() != source->get_cluster_id() ||
+            target->get_state() != Host::MONITORED ||
+            !one_drs_production::host_ready(*target, true)))
+        { error = "Production fenced recovery requires a production VM and an explicitly ready target in the fenced cluster"; return false; }
+    }
     for (const int hid : std::set<int>{source_hid, target_hid})
     {
         if (hid < 0) continue;

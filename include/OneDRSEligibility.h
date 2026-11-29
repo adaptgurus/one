@@ -108,8 +108,12 @@ inline bool validate(VirtualMachine& vm, Host& target, Cluster& cluster,
     };
     if (vm.get_template_attribute("VMGROUP") != nullptr && !group)
         return fail("STALE", "Native VMGroup eligibility snapshot is unavailable");
-    if (!one_drs_production::eligible(vm, cluster, error))
+    bool production = false;
+    if (!one_drs_production::policy(cluster, production, error) ||
+        !one_drs_production::eligible(vm, cluster, error))
         return fail("UNSUPPORTED", error);
+    if (!one_drs_production::host_ready(target, production))
+        return fail("STALE", "Native target host is not DRS-ready under the current policy");
     if (!valid_sha256(expected))
         return fail("STALE", "Native recommendation lacks a valid source eligibility identity");
     if (!vm.hasHistory() || (pending && !vm.hasPreviousHistory()))

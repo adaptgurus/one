@@ -840,10 +840,23 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
         {
             continue;
         }
-        std::string ready;
-        host->get_template_attribute("DRS_READY", ready);
-        one_util::toupper(ready);
-        if (ready == "NO" || ready == "FALSE" || ready == "0") continue;
+        auto cluster = sr.clpool.get(host->get_cluster_id());
+        bool production = false;
+        std::string policy_error;
+        if (!cluster || !one_drs_production::policy(*cluster, production, policy_error) ||
+            !one_drs_production::host_ready(*host, production)) continue;
+
+        // A C3 proof covers the source cluster, not another cluster with an
+        // apparently identical policy. Keep production recovery in that scope.
+        if (sr.reserve_recovery_only && vm->get_state() == VirtualMachine::ACTIVE &&
+            vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+        {
+            auto source_cluster = sr.clpool.get(vm->get_cid());
+            bool source_production = false;
+            if (!source_cluster || !one_drs_production::policy(*source_cluster, source_production, policy_error) ||
+                (source_production && (host->get_cluster_id() != vm->get_cid() ||
+                                      !one_drs_production::host_ready(*host, true)))) continue;
+        }
 
         //VM cannot be migrated to its current Host
         if (vm->is_resched() &&
