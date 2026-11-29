@@ -20,6 +20,7 @@
 #include "SchedulerManager.h"
 #include "OneDRSMove.h"
 #include "OneDRSAdmission.h"
+#include "OneDRSFencedRecovery.h"
 #include "OneDRSQualifiedDriver.h"
 #include "Plan.h"
 #include "ClusterPool.h"
@@ -301,6 +302,11 @@ void SchedulerManager::timer_action()
         return;
     }
 
+    // Repair only a missing RESCHED handoff from an already persisted,
+    // fresh V2 production fence. This runs outside the window mutex and
+    // native material guard, and cannot replay the original physical fence.
+    const bool repaired_recovery = one_drs_fenced_recovery::reconcile_pending();
+
     // Check the scheduler window & waiting times
     {
         std::lock_guard<std::mutex> lock(wnd_mtx);
@@ -313,7 +319,7 @@ void SchedulerManager::timer_action()
                        || (wnd_length >= max_wnd_length);
 
         bool pending = (vmids.size() > 0) &&
-                       (the_time >= last_place + retry_time);
+                       (repaired_recovery || the_time >= last_place + retry_time);
 
         time_t wt = (wnd_start == 0) ? 0 : (the_time - wnd_start);
         time_t rt = last_place + retry_time - the_time;

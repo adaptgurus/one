@@ -9,6 +9,7 @@
 #include "VirtualMachineManager.h"
 #include "VirtualMachineManagerDriver.h"
 #include "SchedulerManager.h"
+#include "RaftManager.h"
 #include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -376,40 +377,85 @@ int publish_context(int host_id, const std::string& envelope, const std::string&
     out = receipt(after, host_id); error.clear(); return 0;
 }
 
+enum class QueueResult { SKIPPED, ALREADY_QUEUED, QUEUED, HELD };
+
+QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& history,
+                         bool repair, std::string& error)
+{
+    auto pool = Nebula::instance().get_vmpool();
+    // Maintenance first takes a read-only snapshot. Avoid acquiring the VM
+    // lock for already queued, moved, replaced or nonselected occupants.
+    const auto matches = [&](const VirtualMachine& vm)
+    {
+        wire::VMHistory actual;
+        return snapshot_vm(vm, actual, error) && actual == history;
+    };
+    if (repair)
+    {
+        auto observed = pool->get_ro(history.id);
+        if (!observed || !one_drs_production::selected(*observed) ||
+            observed->get_lock_state() != PoolObjectSQL::ST_NONE || !matches(*observed))
+            return QueueResult::SKIPPED;
+        // Existing pending work can wake a new leader without rewriting it.
+        if (observed->is_resched()) return QueueResult::ALREADY_QUEUED;
+    }
+    // Lock order: VM, fence authority, native material guard. No mutable
+    // peer object locks or driver calls are made under the last two guards.
+    auto vm = pool->get(history.id);
+    if (!vm)
+    { error = "Affected VM is unavailable before recovery queueing"; return repair ? QueueResult::SKIPPED : QueueResult::HELD; }
+    if (!one_drs_production::selected(*vm) || vm->get_lock_state() != PoolObjectSQL::ST_NONE)
+        return QueueResult::SKIPPED;
+    if (!matches(*vm))
+    { error = "Original affected history changed before recovery queueing"; return repair ? QueueResult::SKIPPED : QueueResult::HELD; }
+    if (repair && vm->is_resched()) return QueueResult::ALREADY_QUEUED;
+    std::lock_guard<std::mutex> lock(authority_guard);
+    one_drs_admission::MutationScope mutation;
+    std::string epoch;
+    if (!mutation.ready() || one_drs_admission::capture_start(epoch, error) != one_drs_admission::OK)
+    { if (error.empty()) error = "Native material authority cannot queue recovery; retain the source hold"; return QueueResult::HELD; }
+    wire::Proof current;
+    if (source(*vm, current, error) != KNOWN || current.payload != incoming.payload)
+    { error = "Original fresh fence/history changed before recovery queueing; retain the source hold"; return QueueResult::HELD; }
+    // The current signed policy hash and V2 evidence must still be present.
+    auto cluster = Nebula::instance().get_clpool()->get_ro(current.host.cluster_id);
+    bool production = false;
+    if (!cluster || !one_drs_production::policy(*cluster, production, error) ||
+        !production || !wire::hex64(current.physical_evidence_sha256))
+    { error = "Native production recovery policy or V2 evidence is unavailable"; return QueueResult::HELD; }
+    if (vm->is_resched())
+    {
+        if (mutation.finish(0) != 0) return QueueResult::HELD;
+        return QueueResult::ALREADY_QUEUED;
+    }
+    // Recheck time after the read-only native queries; do not queue on a
+    // proof that expired while waiting for the original VM/material locks.
+    if (static_cast<std::int64_t>(std::time(nullptr)) >= current.expires_at)
+    { error = "Fence expired before native queue publication"; return QueueResult::HELD; }
+    vm->set_resched(true);
+    if (pool->update(vm.get()) != 0)
+    { error = "Native recovery queue persistence is uncertain; do not replay the fence claim"; return QueueResult::HELD; }
+    if (mutation.finish(0) != 0)
+    { error = "Native recovery queue publication is uncertain; retain the source hold"; return QueueResult::HELD; }
+    return QueueResult::QUEUED;
+}
+
 bool queue_production_recovery(const wire::Proof& incoming, std::string& error)
 {
-    auto& nd = Nebula::instance();
-    auto pool = nd.get_vmpool();
-    bool queued = false;
+    bool pending = false;
     for (const auto& history : incoming.affected)
     {
-        // Acquire each VM before the fence/material guards, exactly as native
-        // admission does. Publication holds neither guard when calling here.
-        auto vm = pool->get(history.id);
-        if (!vm)
-        { error = "Affected VM disappeared before recovery queueing; reconcile the original hold"; return false; }
-        if (!one_drs_production::selected(*vm)) continue;
-        std::lock_guard<std::mutex> lock(authority_guard);
-        one_drs_admission::MutationScope mutation;
-        if (!mutation.ready())
-        { error = "Native material authority cannot queue recovery; retain the source hold"; return false; }
-        wire::Proof current;
-        if (source(*vm, current, error) != KNOWN || current.payload != incoming.payload)
-        { error = "Original fresh fence/history changed before recovery queueing; reconcile without replay"; return false; }
-        // RESCHED is only a request to the existing scheduler. The native
-        // recovery path still checks freshness, eligibility, reserves and epoch
-        // before selecting or dispatching any destination.
-        if (!vm->is_resched())
+        const auto result = queue_member(incoming, history, false, error);
+        if (result == QueueResult::HELD)
         {
-            vm->set_resched(true);
-            if (pool->update(vm.get()) != 0)
-            { error = "Native recovery queue persistence is uncertain; do not replay the fence claim"; return false; }
+            // Already published requests are independently durable, even if
+            // a later member is held. Do not strand this acknowledged prefix.
+            if (pending) Nebula::instance().get_sm()->trigger_place();
+            return false;
         }
-        if (mutation.finish(0) != 0)
-        { error = "Native recovery queue publication is uncertain; retain the source hold"; return false; }
-        queued = true;
+        pending = pending || result == QueueResult::QUEUED || result == QueueResult::ALREADY_QUEUED;
     }
-    if (queued) nd.get_sm()->trigger_place();
+    if (pending) Nebula::instance().get_sm()->trigger_place();
     return true;
 }
 
@@ -432,6 +478,105 @@ int mutate(int host_id, const std::string& envelope, const std::string& purpose,
     { out.clear(); return -1; }
     error.clear(); return 0;
 }
+}
+
+bool reconcile_pending()
+{
+    // Called by the existing five-second leader scheduler timer, after
+    // capture_start. Preserve a rotating cursor so a large failed host or
+    // temporarily held member cannot monopolize every maintenance tick.
+    static std::mutex scan_guard;
+    static int next_host = -1;
+    static int after_vm = -1;
+    static unsigned int observed_term = 0;
+    static std::map<int, std::string> notified;
+    std::unique_lock<std::mutex> scan(scan_guard, std::try_to_lock);
+    if (!scan.owns_lock()) return false;
+    std::string error;
+    if (configured(error) != KNOWN) return false;
+    auto& nd = Nebula::instance();
+    auto raft = nd.get_raftm();
+    if (!raft || (!raft->is_leader() && !raft->is_solo())) return false;
+    const auto term = raft->get_term();
+    if (term != observed_term)
+    {
+        observed_term = term;
+        notified.clear();
+        next_host = after_vm = -1;
+    }
+    std::vector<int> failed;
+    if (nd.get_hpool()->search(failed, "state = " + std::to_string(Host::ERROR)) != 0)
+        return false;
+    failed.erase(std::remove_if(failed.begin(), failed.end(), [](int hid) {
+        return !configuration.hosts.count(hid);
+    }), failed.end());
+    std::sort(failed.begin(), failed.end());
+    failed.erase(std::unique(failed.begin(), failed.end()), failed.end());
+    for (auto it = notified.begin(); it != notified.end(); )
+        if (!std::binary_search(failed.begin(), failed.end(), it->first)) it = notified.erase(it);
+        else ++it;
+    if (failed.empty()) { next_host = after_vm = -1; return false; }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    constexpr std::size_t host_budget = 16, vm_budget = 128;
+    std::size_t hosts = 0, members = 0;
+    bool queued = false;
+    auto first = std::lower_bound(failed.begin(), failed.end(), next_host);
+    if (first == failed.end()) first = failed.begin();
+    if (*first != next_host) after_vm = -1;
+    std::size_t index = static_cast<std::size_t>(first - failed.begin());
+    while (hosts < failed.size() && hosts < host_budget &&
+           members < vm_budget && std::chrono::steady_clock::now() < deadline)
+    {
+        const int hid = failed[index];
+        next_host = hid;
+        ++hosts;
+        wire::Proof claim;
+        {
+            std::lock_guard<std::mutex> lock(authority_guard);
+            Current value;
+            if (load(hid, value, error) && value.present && value.revocation.envelope.empty() &&
+                wire::hex64(value.claim.physical_evidence_sha256) &&
+                static_cast<std::int64_t>(std::time(nullptr)) < value.claim.expires_at &&
+                host_matches(value.claim, true, error))
+                claim = std::move(value.claim);
+        }
+        if (claim.payload.empty()) notified.erase(hid);
+        else
+        {
+            // The cursor is only a scan hint, never recovery authority.
+            // Every actual write re-reads the claim and exact history under
+            // the same native guards as immediate post-publication queueing.
+            auto it = std::upper_bound(claim.affected.begin(), claim.affected.end(), after_vm,
+                [](int id, const wire::VMHistory& item) { return id < item.id; });
+            for (; it != claim.affected.end(); ++it)
+            {
+                if (members >= vm_budget || std::chrono::steady_clock::now() >= deadline)
+                    return queued;
+                after_vm = it->id;
+                ++members;
+                const auto result = queue_member(claim, *it, true, error);
+                if (result == QueueResult::QUEUED || result == QueueResult::ALREADY_QUEUED)
+                {
+                    // A crash can also occur after the last durable queue
+                    // write but before the scheduler wake-up. Wake once per
+                    // current proof/leader term even for already queued work.
+                    const auto digest = wire::sha256(claim.payload);
+                    auto& last = notified[hid];
+                    if (result == QueueResult::QUEUED || last != digest)
+                    {
+                        queued = true;
+                        last = digest;
+                    }
+                }
+                if (result == QueueResult::HELD) return queued;
+            }
+        }
+        index = (index + 1) % failed.size();
+        next_host = failed[index];
+        after_vm = -1;
+    }
+    return queued;
 }
 
 bool security_supported(const VirtualMachine& vm, int target_hid, std::string& error)

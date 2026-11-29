@@ -29,6 +29,12 @@ Result known_admitted_source(const VirtualMachine& vm, int& source_hid, std::str
 Result snapshot(const std::vector<const VirtualMachine*>& vms,
                 std::string& xml, std::string& error);
 
+// Leader maintenance repairs only missing native RESCHED publication for a
+// still-current durable production claim. No fence RPC, driver request,
+// proof renewal, destination choice or power/storage action is replayed.
+// Returns true for a new durable queue request or a once-per-proof/term wake-up.
+bool reconcile_pending();
+
 // Call only after native HOST ADMIN authorization. Only normal SystemDB writes
 // are used; they invalidate native material admission through LogDB.
 int register_context(int host_id, const std::string& envelope,
