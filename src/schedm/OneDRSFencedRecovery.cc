@@ -742,7 +742,7 @@ Result snapshot(const std::vector<const VirtualMachine*>& vms, std::string& xml,
         {
             auto cluster = Nebula::instance().get_clpool()->get_ro(p.host.cluster_id);
             bool production = false;
-            if (!p.survivor_scope || vm->get_template_attribute("VMGROUP") || !cluster ||
+            if (!p.survivor_scope || !cluster ||
                 !one_drs_production::policy(*cluster, production, error) || !production ||
                 !seen_stranded.insert(vm->get_oid()).second)
             { error = "Invalid stranded production recovery inventory"; return INVALID; }

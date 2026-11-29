@@ -8,6 +8,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from lib.models.admission import AdmissionInput
+from lib.vmgroup_recovery import reconcile_groups
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class NativeReserveInput:
     recovery_only: bool
     policy: dict[str, object]
     stranded: tuple[StrandedResident, ...] = ()
+    unplaced_group_ids: frozenset[int] = frozenset()
 
 
 def _scalar_fields(node, names):
@@ -69,6 +71,8 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
     if [node.tag for node in context] not in (
         ["RECOVERY_ONLY", "BACKGROUND_VMS"],
         ["RECOVERY_ONLY", "BACKGROUND_VMS", "STRANDED_VMS"],
+        ["RECOVERY_ONLY", "BACKGROUND_VMS", "UNPLACED_GROUP_VMS"],
+        ["RECOVERY_ONLY", "BACKGROUND_VMS", "STRANDED_VMS", "UNPLACED_GROUP_VMS"],
     ):
         raise ValueError("Missing or malformed native placement context")
     recovery = context.findall("RECOVERY_ONLY")
@@ -98,10 +102,44 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
         if expected_mode != "PLACE" or recovery[0].text != "1" or not policy["ENABLED"]:
             raise ValueError("Stranded custody is valid only in protected degraded recovery")
         stranded = _stranded_residents(root, stranded_node, required_ids, set(ids))
+    unplaced = _unplaced_groups(root, context, required_ids, {vm.vm_id for vm in stranded})
     return NativeReserveInput(
         AdmissionInput(fields["NONCE"], fields["EPOCH"], fields["INPUT_SHA256"], fields["INSTANCE"], expected_mode, resource_id),
-        frozenset(ids), recovery[0].text == "1", policy, stranded,
+        frozenset(ids), recovery[0].text == "1", policy, stranded, unplaced,
     )
+
+
+def _unplaced_groups(root, context, required_ids, stranded_ids):
+    nodes = context.findall("UNPLACED_GROUP_VMS")
+    if not nodes:
+        return frozenset()
+    if len(nodes) != 1 or nodes[0].attrib or not len(nodes[0]) or len(nodes[0]) > 4096:
+        raise ValueError("Invalid unplaced native VMGroup inventory")
+    result, previous = set(), -1
+    by_id = {vm.findtext("ID"): vm for vm in root.findall("VM_POOL/VM")}
+    for item in nodes[0]:
+        if item.tag != "ID" or item.attrib or len(item) or not re.fullmatch(r"0|[1-9][0-9]*", item.text or ""):
+            raise ValueError("Invalid unplaced native VMGroup member")
+        vid = int(item.text)
+        vm = by_id.get(item.text)
+        if (vid <= previous or vid > 2147483647 or vid in stranded_ids or
+                item.text in required_ids or vm is None or vm.find("TEMPLATE/VMGROUP") is None or
+                # INIT, PENDING, HOLD, STOPPED, DONE, UNDEPLOYED,
+                # CLONING, CLONING_FAILURE; POWEROFF remains placed.
+                vm.findtext("STATE") not in {"0", "1", "2", "4", "6", "9", "10", "11"}):
+            raise ValueError("Unplaced native VMGroup member has conflicting active demand")
+        previous = vid
+        histories = vm.findall("HISTORY_RECORDS/HISTORY")
+        if histories:
+            sequences = [int(h.findtext("SEQ") or "-1") for h in histories]
+            if len(sequences) != len(set(sequences)) or min(sequences) < 0:
+                raise ValueError("Ambiguous unplaced native VMGroup history")
+            latest = histories[sequences.index(max(sequences))]
+            if not re.fullmatch(r"[1-9][0-9]*", latest.findtext("ETIME") or ""):
+                raise ValueError("Unplaced native VMGroup member still has open history")
+        result.add(vid)
+    reconcile_groups(root, stranded_ids)
+    return frozenset(result)
 
 
 def _stranded_residents(root, node, required_ids, background_ids):
@@ -161,8 +199,6 @@ def _stranded_residents(root, node, required_ids, background_ids):
         vm, host = vms.get(str(vid)), hosts.get(str(hid))
         if vm is None or host is None or vm.findtext("STATE") != "3" or vm.findtext("LCM_STATE") != "16" or host.findtext("STATE") != "3":
             raise ValueError("Stranded VM is not a native UNKNOWN on a failed source")
-        if vm.find("TEMPLATE/VMGROUP") is not None:
-            raise ValueError("Stranded VMGroup members require complete reconciliation")
         histories = vm.findall("HISTORY_RECORDS/HISTORY")
         if not histories:
             raise ValueError("Stranded VM lacks native history")
@@ -188,6 +224,7 @@ def _stranded_residents(root, node, required_ids, background_ids):
         if template_memory * 1024 != memory or not math.isfinite(template_cpu) or abs(template_cpu * 100 - cpu) > 1:
             raise ValueError("Stranded VM demand differs from native template")
         result.append(StrandedResident(vid, hid, cpu, memory))
+    reconcile_groups(root, {vm.vm_id for vm in result})
     return tuple(result)
 
 # These hard fields must come from the fenced native cluster snapshot. Soft

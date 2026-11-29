@@ -141,8 +141,11 @@ readback ambiguity retains the power hold and cannot be replayed automatically.
 ## Placement integration
 
 `known_source` is read-only and validates the exact current UNKNOWN history.
-The VMGroup consumer may use it only for source placement while holding its
-native group guard; membership and policy edits remain UNKNOWN-closed.
+The VMGroup consumer may use it for guarded placement reconciliation. An exact
+current V3 survivor-scoped proof represents the failed source as physically
+unplaced while retaining canonical group membership and failed-source reserve
+accounting. Older supported proof paths retain their original source placement
+semantics. Membership and policy edits remain UNKNOWN-closed.
 `known_admitted_source` validates the immediate original predecessor after the
 native API has published a pending enforced target history. It requires native
 ACTIVE/UNKNOWN origin, current STIME=0, a one-step sequence increment, an open
@@ -154,9 +157,55 @@ selects verified UNKNOWN+RESCHED recovery separately, and serializes the exact
 registered envelopes and selected VM IDs before `bind_input` hashes the native
 message. Python receives those facts in that message and never fetches a later
 authority snapshot. Existing N+K/reserve policy stays unchanged; consumed reserve
-is DEGRADED recovery, not restored protection. API and final LCM consumers are
-integrated by the native admission owner and require actual native qualification
-before the checked VMGroup support gate can be opened.
+is DEGRADED recovery, not restored protection. API and final LCM consumers retain their native admission and exact current
+proof checks. Source support for reconciled VMGroup recovery does not constitute
+native runtime qualification.
+
+## R15 stranded VMGroup reconciliation
+
+The scheduler serializes complete canonical native VMGroup definitions and all
+role members, including fenced stranded workloads outside the selected recovery
+batch. Before producing the message it checks each canonical role ID/name, each
+member exactly once, and every member's inverse VM template group/role binding.
+The Python parser repeats this exact reconciliation on the immutable native
+message. Empty roles remain valid; absent peers, duplicate membership, inverse
+mismatches and unresolved role references refuse planning.
+
+`STRANDED_VMS` retains the original fresh V3 affected history, production scope
+checks where applicable, and allocated CPU/memory demand. Stranded nonproduction
+or unsupported-security workloads are never promoted to recovery candidates.
+Their physically excluded failed-host placement does not pin selected group
+members to a failed host. Their canonical group membership and the complete
+native affinity/anti-affinity, host-affinity and failure-domain rules remain.
+
+`UNPLACED_GROUP_VMS` separately identifies inventory-only peers in settled
+unplaced states. Closed old histories do not create present host occupancy;
+POWERED-OFF, unsettled and transitional peers are not silently classified this
+way. Selected recovery and ordinary placement requirements remain disjoint from
+this set. Fixed running peers remain fixed constraints. The native solver must
+find a feasible placement under the retained rules or return no admissible plan.
+
+Final native VMGroup admission and outcome observation use the same fresh proof
+semantics for physically excluded group peers. A changed or expired fence,
+changed membership, stale native material or an infeasible target continues to
+hold recovery. No group rule is removed or rewritten by this path.
+
+## R15 NVRAM preservation and secure-state boundary
+
+The KVM deployment path preserves existing NVRAM bytes and checks their actual
+format against the domain declaration. A mismatched format refuses boot instead
+of converting the firmware template over a restored file. A security-state
+recovery with missing NVRAM refuses blank initialization. Ordinary new NVRAM is
+prepared separately and linked without replacing an existing destination. The
+original TPM restoration and protected native preboot verification still run.
+
+This is a restoration correctness fix. Durable post-crash Secure Boot/vTPM/NVRAM
+recovery remains blocked until pre-failure disk/security-state custody, exact
+secret/identity preservation, compatible target enrollment and independent
+exclusive writer transfer are implemented for the actual storage environment.
+The existing security-state admission restriction is retained. R15 does not
+claim that a stopped-VM backup receipt or a later physical fence recovers state
+that was lost with the failed host.
 
 ## Verification boundary
 

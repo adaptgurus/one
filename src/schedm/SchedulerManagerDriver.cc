@@ -116,11 +116,12 @@ void SchedulerManagerDriver::place() const
                     if (only && vm->get_state() == VirtualMachine::ACTIVE &&
                         vm->get_lcm_state() == VirtualMachine::UNKNOWN)
                     {
-                        // A grouped stranded member could change a survivor's
-                        // affinity constraints. Hold the batch instead.
-                        if (vm->get_template_attribute("VMGROUP") || sr.match.vms.count(vid))
+                        // Group expansion is inventory, never authorization to
+                        // recover an unselected member. Retain its canonical
+                        // membership while removing only optimizer demand.
+                        if (sr.match.requirements.count(vid))
                         {
-                            NebulaLog::info("SCM", "Fenced stranded VMGroup member requires complete group reconciliation");
+                            NebulaLog::info("SCM", "Stranded resident overlaps native recovery requirements");
                             return;
                         }
                         int source_hid = -1;
@@ -131,6 +132,9 @@ void SchedulerManagerDriver::place() const
                         if (!source || source->get_state() != Host::ERROR || source->get_cluster_id() != cid ||
                             !source->get_vm_ids().count(vid)) return;
                         sr.reserve_stranded.insert(vid);
+                        sr.match.vms.erase(vid);
+                        if (vm->vmgroup_id() >= 0)
+                            sr.match.match_vmgroups.insert(vm->vmgroup_id());
                         continue;
                     }
                 }
@@ -155,7 +159,8 @@ void SchedulerManagerDriver::place() const
     {
         return;
     }
-    // Native VMGroup expansion must never reintroduce a stranded member.
+    // Canonical groups are serialized separately. A stranded member must
+    // never become a selected action or an optimizer capacity requirement.
     for (int vid : sr.reserve_stranded)
         if (sr.match.vms.count(vid) || sr.match.requirements.count(vid))
             return;
@@ -358,6 +363,50 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
     oss << "<SCHEDULER_DRIVER_ACTION>";
     auto inventory_vms = sr.match.vms;
     inventory_vms.insert(sr.reserve_stranded.begin(), sr.reserve_stranded.end());
+    // Reconcile both directions before hashing this native snapshot. In
+    // particular, an unselected member on a fenced source is still a member
+    // of exactly one canonical role; no policy or role is removed to make a
+    // degraded placement feasible.
+    std::map<int, std::unique_ptr<VMGroup>> input_groups;
+    for (int gid : sr.match.match_vmgroups)
+    {
+        auto group = vmgpool->get_ro(gid);
+        if (!group || group->check_consistency(context_error) != 0) return -1;
+        std::set<int> members;
+        for (auto role : group->roles())
+        {
+            for (int vid : role->get_vms())
+            {
+                if (!members.insert(vid).second || !inventory_vms.count(vid)) return -1;
+                auto vm = sr.vmpool.get(vid);
+                auto membership = vm ? vm->get_template_attribute("VMGROUP") : nullptr;
+                int actual_gid = -1;
+                if (!membership || membership->vector_value("VMGROUP_ID", actual_gid) != 0 ||
+                    actual_gid != gid || membership->vector_value("ROLE") != role->name()) return -1;
+            }
+        }
+        for (int vid : inventory_vms)
+        {
+            auto vm = sr.vmpool.get(vid);
+            if (!vm) return -1;
+            if (vm->vmgroup_id() == gid && !members.count(vid)) return -1;
+        }
+        input_groups.emplace(gid, std::move(group));
+    }
+    for (int vid : inventory_vms)
+    {
+        auto vm = sr.vmpool.get(vid);
+        if (!vm) return -1;
+        if (vm->get_template_attribute("VMGROUP") &&
+            (vm->vmgroup_id() < 0 || !input_groups.count(vm->vmgroup_id()))) return -1;
+        if (vm->get_template_attribute("VMGROUP") && !sr.match.requirements.count(vid) &&
+            !sr.reserve_stranded.count(vid))
+        {
+            int hid = -1;
+            if (VMGroup::placement_host(*vm, hid, context_error) != 0) return -1;
+            if (hid < 0) sr.reserve_unplaced_groups.insert(vid);
+        }
+    }
     sr.vmpool.to_xml(oss, inventory_vms);
     sr.hpool.to_xml(oss, context_host_ids);
 
@@ -369,7 +418,6 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
     // Cluster policy identities remain bounded by actual matching candidates.
     sr.clpool.ids.assign(matched_cluster_ids.begin(), matched_cluster_ids.end());
 
-    std::map<int, std::unique_ptr<VMGroup>> input_groups;
     if ( sr.match.match_vmgroups.empty() )
     {
         oss << "<VM_GROUP_POOL/>";
@@ -380,12 +428,11 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
 
         for (int id: sr.match.match_vmgroups)
         {
-            if (auto grp = vmgpool->get_ro(id))
+            const auto found = input_groups.find(id);
+            if (found != input_groups.end())
             {
                 std::string grp_s;
-
-                oss << grp->to_xml(grp_s);
-                input_groups.emplace(id, std::move(grp));
+                oss << found->second->to_xml(grp_s);
             }
             else return -1;
         }
@@ -437,7 +484,7 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
         {
             auto vm = sr.vmpool.get(vid);
             if (!vm || sr.match.requirements.count(vid) || sr.match.vms.count(vid) ||
-                !context_host_ids.count(vm->get_hid()) || vm->get_template_attribute("VMGROUP")) return -1;
+                !context_host_ids.count(vm->get_hid())) return -1;
             HostShareCapacity demand;
             vm->get_capacity(demand);
             if (demand.cpu <= 0 || demand.mem <= 0) return -1;
@@ -446,6 +493,12 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
                 << demand.mem << "</MEM_KIB></VM>";
         }
         oss << "</STRANDED_VMS>";
+    }
+    if (!sr.reserve_unplaced_groups.empty())
+    {
+        oss << "<UNPLACED_GROUP_VMS>";
+        for (int vid : sr.reserve_unplaced_groups) oss << "<ID>" << vid << "</ID>";
+        oss << "</UNPLACED_GROUP_VMS>";
     }
     oss << "</ONE_DRS_CONTEXT>";
 
@@ -857,7 +910,8 @@ void SchedulerManagerDriver::match(SchedRequest& sr, const std::string& ebase, b
             for (const auto r : grp->roles())
             {
                 const auto& vms = r->get_vms();
-                sr.match.vms.insert(vms.begin(), vms.end());
+                for (int vid : vms)
+                    if (!sr.reserve_stranded.count(vid)) sr.match.vms.insert(vid);
             }
         }
     }

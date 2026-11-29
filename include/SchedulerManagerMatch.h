@@ -398,6 +398,9 @@ struct SchedRequest
     // Fenced UNKNOWN occupants that are not being recovered. They remain
     // source commitments, not optimizer destinations or background survivors.
     std::set<int> reserve_stranded;
+    // Canonical group peers whose native lifecycle proves they are unplaced.
+    // Old history is identity evidence, never current capacity or occupancy.
+    std::set<int> reserve_unplaced_groups;
     bool reserve_recovery_only = false;
     std::string reserve_error;
 

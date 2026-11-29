@@ -621,12 +621,15 @@ class OptimizerParser:
 
         stranded = self._reserve_input.stranded if self._reserve_input is not None else ()
         stranded_ids = {vm.vm_id for vm in stranded}
+        unplaced_group_ids = (self._reserve_input.unplaced_group_ids
+                              if self._reserve_input is not None else frozenset())
         if stranded_ids and (not production_only or not self._reserve_input.recovery_only or
                              stranded_ids & vm_reqs_dict.keys() or
                              any(self._curr_alloc.get(vm.vm_id) != vm.host_id for vm in stranded)):
             raise ValueError("Stranded inventory cannot become optimizer demand")
         curr_placement = self._build_current_placement(
-            {vid: hid for vid, hid in self._curr_alloc.items() if vid not in stranded_ids},
+            {vid: hid for vid, hid in self._curr_alloc.items()
+             if vid not in stranded_ids and vid not in unplaced_group_ids},
             self._used_local_dstores,
             self._used_shared_dstores,
             vm_reqs_dict,
@@ -975,6 +978,14 @@ class OptimizerParser:
         # Native VMGroup definitions remain the authority. These are temporary
         # optimizer constraints, not a separate membership or placement store.
         required_ids = {vm.id for vm in self.scheduler_driver_action.requirements.vm}
+        # Native reserve parsing has reconciled every canonical role and
+        # exact V3-fenced stranded history. These members remain in all group
+        # definitions, but a physically excluded source is not a fixed live
+        # peer. Future recovery must satisfy the unchanged native rules.
+        stranded_ids = ({vm.vm_id for vm in self._reserve_input.stranded}
+                        if self._reserve_input is not None else set())
+        unplaced_group_ids = (self._reserve_input.unplaced_group_ids
+                              if self._reserve_input is not None else frozenset())
         members = {}
         for vm in self.scheduler_driver_action.vm_pool.vm:
             if not vm.template.vmgroup:
@@ -1083,7 +1094,8 @@ class OptimizerParser:
                 continue
             fixed_hosts = {
                 self._curr_alloc[vid] for vid in ids - required_ids
-                if vid in self._curr_alloc and self._curr_alloc[vid] >= 0
+                if vid not in stranded_ids and vid not in unplaced_group_ids
+                and vid in self._curr_alloc and self._curr_alloc[vid] >= 0
             }
             for vm_id in required:
                 if affined and fixed_hosts:

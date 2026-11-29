@@ -71,18 +71,46 @@ ls_ss_dep="$(printf '%s' "$DEP_FILE" | tr -s /)"; ls_ss_vm="$(dirname "$ls_ss_de
 nvram="$(xmllint --xpath '/domain/os/nvram/text()' $DEP_FILE 2>/dev/null)"
 nvram_fmt="$(xmllint --xpath 'string(/domain/os/nvram/@format)' "$DEP_FILE" 2>/dev/null)"
 if [ -n "${nvram}" ]; then
-    mkdir -p "$(dirname "$nvram")"
+    mkdir -p "$(dirname "$nvram")" || {
+        error_message "Could not prepare NVRAM directory"
+        exit -1
+    }
 
     if [ -z "$nvram_fmt" ]; then
         nvram_fmt="raw"
     fi
 
-    fmt="$(qemu-img info -U --output=json "$OVMF_NVRAM" | jq -r '.format')"
-
-    if [ "$fmt" != "$nvram_fmt" ]; then
-        qemu-img convert -O "$nvram_fmt" "$OVMF_NVRAM" "$nvram"
+    if [ -e "$nvram" ] || [ -L "$nvram" ]; then
+        # Recovery has already restored these bytes. Converting the firmware
+        # template here would replace guest variables and Secure Boot state.
+        fmt="$(qemu-img info -U --output=json "$nvram" | jq -er '.format')"
+        if [ "$?" -ne 0 ] || [ "$fmt" != "$nvram_fmt" ]; then
+            error_message "Existing NVRAM does not match the deployment format"
+            exit -1
+        fi
+    elif [ -n "$ls_ss" ]; then
+        error_message "Restored security-state NVRAM is missing; refusing initialization"
+        exit -1
     else
-        cp -n "$OVMF_NVRAM" "$nvram"
+        fmt="$(qemu-img info -U --output=json "$OVMF_NVRAM" | jq -er '.format')"
+        if [ "$?" -ne 0 ]; then
+            error_message "Could not inspect the NVRAM firmware template"
+            exit -1
+        fi
+        # Publish a new ordinary VM's seed without replacing a concurrently
+        # created file. Interrupted preparation cannot expose a partial image.
+        nvram_seed="$(mktemp "${nvram}.seed.XXXXXX")" || exit -1
+        if [ "$fmt" != "$nvram_fmt" ]; then
+            qemu-img convert -O "$nvram_fmt" "$OVMF_NVRAM" "$nvram_seed"
+        else
+            cp "$OVMF_NVRAM" "$nvram_seed"
+        fi
+        if [ "$?" -ne 0 ] || ! ln "$nvram_seed" "$nvram"; then
+            rm -f "$nvram_seed"
+            error_message "Could not initialize a new NVRAM file without replacement"
+            exit -1
+        fi
+        rm -f "$nvram_seed"
     fi
 fi
 

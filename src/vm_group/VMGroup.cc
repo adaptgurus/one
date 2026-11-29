@@ -792,12 +792,18 @@ int settled_group_host(const VirtualMachine& vm, int& hid, bool allow_fenced_sou
             if (allow_fenced_source && vm.get_lcm_state() == VirtualMachine::UNKNOWN)
             {
                 std::string error;
-                // UNKNOWN is not fencing evidence. Only a native registered
-                // exact source fact may be used for peer occupancy, never for
-                // membership or policy mutations.
-                if (one_drs_fenced_recovery::known_source(vm, hid, error) ==
+                // A current V3 physical hold proves this exact incarnation
+                // cannot execute. Its source commitment is retained by the
+                // reserve ledger, but it is not active affinity occupancy.
+                // Membership is untouched and every later boot still passes
+                // this same serialized native group admission.
+                one_drs_fence_proof::Proof proof;
+                if (one_drs_fenced_recovery::known_source(vm, hid, error, -1, &proof) ==
                         one_drs_fenced_recovery::KNOWN && hid == vm.get_hid())
+                {
+                    if (proof.survivor_scope) hid = -1;
                     return 0;
+                }
                 return VMGroup::PLACEMENT_BUSY;
             }
             if (vm.get_lcm_state() != VirtualMachine::RUNNING)
@@ -1085,7 +1091,10 @@ int VMGroup::observe_placement(map<int, int>& placements,
                 gid != get_oid() || membership->vector_value("ROLE") != role->name())
                 return PLACEMENT_INVALID;
             int hid = -1;
-            const int rc = settled_group_host(vm, hid);
+            // Observe the same physically excluded occupancy as admission.
+            // This remains read-only; policy/membership edits still use the
+            // stricter settled-only classifier above.
+            const int rc = settled_group_host(vm, hid, true);
             if (rc != 0) return rc;
             placements.emplace(vid, hid);
         }
