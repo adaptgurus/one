@@ -15,6 +15,7 @@ from .mapper.model import Allocation, Capacity, HostCapacity, VMGroup, VMRequire
 from .models.plan import Plan
 from .recovery_fit import EPSILON, JOINT_FIT_BUDGET_SECONDS, _validated_demand, validate_joint_recovery_fit
 from .resilience import ResiliencePolicy, _eligible_survivors, validate_resilience
+from .reserve_input import StrandedResident
 
 _MAX_ACTIONS = 4096  # Native OneDRSAdmission.cc contract.
 _INT_MAX = 2**31 - 1
@@ -123,6 +124,7 @@ def validate_outcome(
     background_ids=frozenset(),
     recovery_ids=frozenset(),
     degraded_recovery: bool = False,
+    stranded: Collection[StrandedResident] = (),
 ) -> tuple[str, str]:
     """Validate output/prefixes without mutating policy or inferring custody.
 
@@ -208,7 +210,28 @@ def validate_outcome(
 
     # Reconcile before projecting. Relocating modeled totals must not erase
     # an unexplained native host reservation or an omitted resident workload.
+    # Stranded VMs are native-fenced UNKNOWN occupants, not destinations,
+    # group members or healthy survivor demand. Preserve their original
+    # failed-source commitments solely for this reconciliation.
+    stranded = tuple(stranded)
+    if stranded and (not degraded_recovery or len(stranded) > 4096):
+        _refuse("stranded inventory is outside degraded recovery")
+    seen_stranded = set()
     mem, cpu = {h: 0.0 for h in by_host}, {h: 0.0 for h in by_host}
+    for vm in stranded:
+        if not isinstance(vm, StrandedResident):
+            _refuse("invalid stranded inventory type")
+        _integer(vm.vm_id, "stranded VM ID")
+        _integer(vm.host_id, "stranded source host ID")
+        _integer(vm.cpu_units, "stranded source CPU", 1)
+        if type(vm.memory_kib) is not int or not 0 < vm.memory_kib < 2**53:
+            _refuse("invalid stranded source memory")
+        if (vm.vm_id in seen_stranded or vm.vm_id in by_vm or
+                vm.host_id not in by_host or by_host[vm.host_id].healthy):
+            _refuse("stranded VM is duplicated, admitted or on a healthy host")
+        seen_stranded.add(vm.vm_id)
+        mem[vm.host_id] += vm.memory_kib / 1024
+        cpu[vm.host_id] += vm.cpu_units / 100
     for vm_id, allocation in current.items():
         if allocation is not None:
             mem[allocation.host_id] += float(by_vm[vm_id].memory)

@@ -4,9 +4,18 @@ The daemon owns the input digest and nonce correlation. The Python optimizer
 never reconstructs the C++ canonical inventory and never refreshes a stale token.
 """
 from dataclasses import dataclass
+import math
 import re
 import xml.etree.ElementTree as ET
 from lib.models.admission import AdmissionInput
+
+
+@dataclass(frozen=True)
+class StrandedResident:
+    vm_id: int
+    host_id: int
+    cpu_units: int
+    memory_kib: int
 
 
 @dataclass(frozen=True)
@@ -15,6 +24,7 @@ class NativeReserveInput:
     background_ids: frozenset[int]
     recovery_only: bool
     policy: dict[str, object]
+    stranded: tuple[StrandedResident, ...] = ()
 
 
 def _scalar_fields(node, names):
@@ -53,9 +63,14 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
     if resource_id > 2147483647 or (expected_mode == "PLACE" and resource_id != -1) or (expected_mode == "OPTIMIZE" and resource_id < 0):
         raise ValueError("Native reserve transport resource mismatch")
     contexts = root.findall("ONE_DRS_CONTEXT")
-    if len(contexts) != 1 or contexts[0].attrib or len(contexts[0]) != 2:
+    if len(contexts) != 1 or contexts[0].attrib:
         raise ValueError("Missing or malformed native placement context")
     context = contexts[0]
+    if [node.tag for node in context] not in (
+        ["RECOVERY_ONLY", "BACKGROUND_VMS"],
+        ["RECOVERY_ONLY", "BACKGROUND_VMS", "STRANDED_VMS"],
+    ):
+        raise ValueError("Missing or malformed native placement context")
     recovery = context.findall("RECOVERY_ONLY")
     background = context.findall("BACKGROUND_VMS")
     if len(recovery) != 1 or len(background) != 1 or recovery[0].attrib or len(recovery[0]) or background[0].attrib:
@@ -76,10 +91,104 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
     required_ids = {node.findtext("ID") for node in root.findall("REQUIREMENTS/VM")}
     if any(str(vid) not in vm_ids or str(vid) not in required_ids for vid in ids):
         raise ValueError("Native resident context lacks exact inventory or eligibility")
+    policy = _native_policy(root)
+    stranded_node = context.find("STRANDED_VMS")
+    stranded = ()
+    if stranded_node is not None:
+        if expected_mode != "PLACE" or recovery[0].text != "1" or not policy["ENABLED"]:
+            raise ValueError("Stranded custody is valid only in protected degraded recovery")
+        stranded = _stranded_residents(root, stranded_node, required_ids, set(ids))
     return NativeReserveInput(
         AdmissionInput(fields["NONCE"], fields["EPOCH"], fields["INPUT_SHA256"], fields["INSTANCE"], expected_mode, resource_id),
-        frozenset(ids), recovery[0].text == "1", _native_policy(root),
+        frozenset(ids), recovery[0].text == "1", policy, stranded,
     )
+
+
+def _stranded_residents(root, node, required_ids, background_ids):
+    # The native message and its digest are issued by oned after exact fresh
+    # physical-fence/history verification. Never infer a stranded VM from
+    # ordinary XML inventory, host ERROR alone, or the optimizer's failure.
+    if node.attrib or not len(node) or len(node) > 4096:
+        raise ValueError("Invalid native stranded VM collection")
+    vms = {}
+    hosts = {}
+    clusters = {}
+    for target, xpath in ((vms, "VM_POOL/VM"), (hosts, "HOST_POOL/HOST"),
+                          (clusters, "CLUSTER_POOL/CLUSTER")):
+        for item in root.findall(xpath):
+            ident = item.findtext("ID")
+            if not re.fullmatch(r"0|[1-9][0-9]*", ident or "") or ident in target:
+                raise ValueError("Ambiguous native stranded inventory identity")
+            target[ident] = item
+
+    # The existing C++ snapshot serializes the verified exact affected members
+    # for each source. This index is not a replacement signature verifier.
+    fences = root.findall("ONE_DRS_FENCED_RECOVERY")
+    if len(fences) != 1:
+        raise ValueError("Stranded resident lacks native fence custody")
+    fenced = {}
+    for source in fences[0].findall("SOURCE"):
+        hid = source.findtext("HOST_ID")
+        claim = source.findtext("CLAIM_SHA256")
+        if not re.fullmatch(r"0|[1-9][0-9]*", hid or "") or hid in fenced or not re.fullmatch(r"[0-9a-f]{64}", claim or ""):
+            raise ValueError("Ambiguous native fence source")
+        members = [item.text for item in source.findall("VM_IDS/ID")]
+        if len(members) != len(set(members)):
+            raise ValueError("Ambiguous native fence membership")
+        fenced[hid] = set(members)
+
+    def bounded_integer(value, maximum):
+        if not re.fullmatch(r"0|[1-9][0-9]*", value or ""):
+            raise ValueError("Invalid native stranded demand")
+        number = int(value)
+        if number > maximum:
+            raise ValueError("Native stranded demand exceeds its bound")
+        return number
+
+    result = []
+    previous = -1
+    for item in node:
+        if item.tag != "VM":
+            raise ValueError("Invalid native stranded member")
+        values = _scalar_fields(item, {"ID", "HOST_ID", "CPU_UNITS", "MEM_KIB"})
+        vid = bounded_integer(values["ID"], 2**31 - 1)
+        hid = bounded_integer(values["HOST_ID"], 2**31 - 1)
+        cpu = bounded_integer(values["CPU_UNITS"], 2**31 - 1)
+        memory = bounded_integer(values["MEM_KIB"], 2**53 - 1)
+        if vid <= previous or cpu <= 0 or memory <= 0 or str(vid) in required_ids or vid in background_ids:
+            raise ValueError("Stranded VM overlaps admitted demand or is unordered")
+        previous = vid
+        vm, host = vms.get(str(vid)), hosts.get(str(hid))
+        if vm is None or host is None or vm.findtext("STATE") != "3" or vm.findtext("LCM_STATE") != "16" or host.findtext("STATE") != "3":
+            raise ValueError("Stranded VM is not a native UNKNOWN on a failed source")
+        if vm.find("TEMPLATE/VMGROUP") is not None:
+            raise ValueError("Stranded VMGroup members require complete reconciliation")
+        histories = vm.findall("HISTORY_RECORDS/HISTORY")
+        if not histories:
+            raise ValueError("Stranded VM lacks native history")
+        sequences = [bounded_integer(h.findtext("SEQ"), 2**31 - 1) for h in histories]
+        if len(sequences) != len(set(sequences)):
+            raise ValueError("Ambiguous stranded VM history")
+        history = histories[sequences.index(max(sequences))]
+        cid = host.findtext("CLUSTER_ID")
+        cluster = clusters.get(cid)
+        if (history.findtext("HID") != str(hid) or history.findtext("CID") != cid or
+                cluster is None or (cluster.findtext("TEMPLATE/ONE_DRS/PRODUCTION_ONLY") or "").strip().upper() != "YES" or
+                str(vid) not in {entry.text for entry in host.findall("VMS/ID")} or
+                str(vid) not in fenced.get(str(hid), ())):
+            raise ValueError("Stranded VM source/physical fence does not match native custody")
+        try:
+            template_memory = bounded_integer(vm.findtext("TEMPLATE/MEMORY"), (2**53 - 1)//1024)
+            template_cpu = float(vm.findtext("TEMPLATE/CPU") or "")
+        except (ValueError, OverflowError) as error:
+            raise ValueError("Invalid stranded VM template demand") from error
+        # Native HostShare uses float CPU ratios converted to integer percent.
+        # The exact emitted integer is authoritative; allow only its usual
+        # conversion rounding, never an unrelated source commitment.
+        if template_memory * 1024 != memory or not math.isfinite(template_cpu) or abs(template_cpu * 100 - cpu) > 1:
+            raise ValueError("Stranded VM demand differs from native template")
+        result.append(StrandedResident(vid, hid, cpu, memory))
+    return tuple(result)
 
 # These hard fields must come from the fenced native cluster snapshot. Soft
 # optimizer weights may still use its local configuration. A global YAML

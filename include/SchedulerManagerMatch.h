@@ -395,6 +395,9 @@ struct SchedRequest
 
     SchedMatch match;
     std::set<int> reserve_background;
+    // Fenced UNKNOWN occupants that are not being recovered. They remain
+    // source commitments, not optimizer destinations or background survivors.
+    std::set<int> reserve_stranded;
     bool reserve_recovery_only = false;
     std::string reserve_error;
 

@@ -254,6 +254,7 @@ class OptimizerParser:
         protection, digest = validate_outcome(
             plan, current_placement, proposed_placement, hosts, requirements, policy, groups,
             background_ids=background, recovery_ids=recovery, degraded_recovery=degraded,
+            stranded=self._reserve_input.stranded,
         )
         return AdmissionProof(self._reserve_input.binding, protection, digest, len(plan.action), qualification)
 
@@ -618,8 +619,14 @@ class OptimizerParser:
         else:
             storage_migrations = allowed_storage_migrations
 
+        stranded = self._reserve_input.stranded if self._reserve_input is not None else ()
+        stranded_ids = {vm.vm_id for vm in stranded}
+        if stranded_ids and (not production_only or not self._reserve_input.recovery_only or
+                             stranded_ids & vm_reqs_dict.keys() or
+                             any(self._curr_alloc.get(vm.vm_id) != vm.host_id for vm in stranded)):
+            raise ValueError("Stranded inventory cannot become optimizer demand")
         curr_placement = self._build_current_placement(
-            self._curr_alloc,
+            {vid: hid for vid, hid in self._curr_alloc.items() if vid not in stranded_ids},
             self._used_local_dstores,
             self._used_shared_dstores,
             vm_reqs_dict,
@@ -820,6 +827,8 @@ class OptimizerParser:
             if not recovery or selected != set(recovery):
                 raise ValueError("Native degraded recovery input contains discretionary or new demand")
             self.log_general("INFO", "Native recovery proposal requires outcome validation; configured failure tolerances remain unchanged and spare protection is DEGRADED")
+            if stranded:
+                self.log_general("INFO", f"{len(stranded)} fenced UNKNOWN residents remain held on failed sources; recovery does not include them")
         else:
             report = validate_resilience(
                 host_capacities,

@@ -24,6 +24,9 @@
 #include "OneDRSMaterial.h"
 #include "OneDRSFencedRecovery.h"
 #include "OneDRSProduction.h"
+#include "HostShareCapacity.h"
+#include "VirtualMachineManager.h"
+#include "VirtualMachineManagerDriver.h"
 #include "PlanManager.h"
 #include "PlanPool.h"
 #include "SchedulerManagerMatch.h"
@@ -100,22 +103,34 @@ void SchedulerManagerDriver::place() const
             if (vmpool->get_cluster_vms(-1, -1, cid, resident) != 0) return;
             for (int vid : resident)
             {
-                // A nonselected VM on a physically fenced failed host is not
-                // surviving demand. Keep its native lifecycle and durable fence
-                // hold intact; this does not stop, delete or recover that VM.
+                // A nonselected UNKNOWN VM with exact current physical fence
+                // custody remains a commitment on its failed source, but is
+                // not surviving demand. Serialize it separately for native
+                // reserve reconciliation; never silently discard its capacity.
                 if (sr.reserve_recovery_only && !selected.count(vid))
                 {
                     auto vm = sr.vmpool.get(vid);
                     auto cluster = sr.clpool.get(cid);
                     bool only = false;
                     if (!vm || !cluster || !one_drs_production::policy(*cluster, only, admission_error)) return;
-                    if (only && !one_drs_production::selected(*vm) &&
-                        vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+                    if (only && vm->get_state() == VirtualMachine::ACTIVE &&
+                        vm->get_lcm_state() == VirtualMachine::UNKNOWN)
                     {
+                        // A grouped stranded member could change a survivor's
+                        // affinity constraints. Hold the batch instead.
+                        if (vm->get_template_attribute("VMGROUP") || sr.match.vms.count(vid))
+                        {
+                            NebulaLog::info("SCM", "Fenced stranded VMGroup member requires complete group reconciliation");
+                            return;
+                        }
                         int source_hid = -1;
-                        if (one_drs_fenced_recovery::known_source(*vm, source_hid, admission_error) != one_drs_fenced_recovery::KNOWN) return;
+                        one_drs_fence_proof::Proof proof;
+                        if (one_drs_fenced_recovery::known_source(*vm, source_hid, admission_error, -1, &proof) != one_drs_fenced_recovery::KNOWN ||
+                            !proof.survivor_scope) return;
                         auto source = sr.hpool.get(source_hid);
-                        if (!source || source->get_state() != Host::ERROR || source->get_cluster_id() != cid) return;
+                        if (!source || source->get_state() != Host::ERROR || source->get_cluster_id() != cid ||
+                            !source->get_vm_ids().count(vid)) return;
+                        sr.reserve_stranded.insert(vid);
                         continue;
                     }
                 }
@@ -140,6 +155,10 @@ void SchedulerManagerDriver::place() const
     {
         return;
     }
+    // Native VMGroup expansion must never reintroduce a stranded member.
+    for (int vid : sr.reserve_stranded)
+        if (sr.match.vms.count(vid) || sr.match.requirements.count(vid))
+            return;
 
     std::ostringstream oss;
 
@@ -337,7 +356,9 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
     }
 
     oss << "<SCHEDULER_DRIVER_ACTION>";
-    sr.vmpool.to_xml(oss, sr.match.vms);
+    auto inventory_vms = sr.match.vms;
+    inventory_vms.insert(sr.reserve_stranded.begin(), sr.reserve_stranded.end());
+    sr.vmpool.to_xml(oss, inventory_vms);
     sr.hpool.to_xml(oss, context_host_ids);
 
     // Include Image and System datastores to compute SELF LN/CP methods.
@@ -407,17 +428,36 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
     oss << "<ONE_DRS_CONTEXT><RECOVERY_ONLY>" << (sr.reserve_recovery_only ? 1 : 0)
         << "</RECOVERY_ONLY><BACKGROUND_VMS>";
     for (int vid : sr.reserve_background) oss << "<ID>" << vid << "</ID>";
-    oss << "</BACKGROUND_VMS></ONE_DRS_CONTEXT>";
+    oss << "</BACKGROUND_VMS>";
+    if (!sr.reserve_stranded.empty())
+    {
+        if (!sr.reserve_recovery_only) return -1;
+        oss << "<STRANDED_VMS>";
+        for (int vid : sr.reserve_stranded)
+        {
+            auto vm = sr.vmpool.get(vid);
+            if (!vm || sr.match.requirements.count(vid) || sr.match.vms.count(vid) ||
+                !context_host_ids.count(vm->get_hid()) || vm->get_template_attribute("VMGROUP")) return -1;
+            HostShareCapacity demand;
+            vm->get_capacity(demand);
+            if (demand.cpu <= 0 || demand.mem <= 0) return -1;
+            oss << "<VM><ID>" << vid << "</ID><HOST_ID>" << vm->get_hid()
+                << "</HOST_ID><CPU_UNITS>" << demand.cpu << "</CPU_UNITS><MEM_KIB>"
+                << demand.mem << "</MEM_KIB></VM>";
+        }
+        oss << "</STRANDED_VMS>";
+    }
+    oss << "</ONE_DRS_CONTEXT>";
 
     std::vector<const VirtualMachine*> fence_vms;
-    for (int vid : sr.match.vms)
+    for (int vid : inventory_vms)
     {
         auto vm = sr.vmpool.get(vid);
         if (!vm) return -1;
         fence_vms.push_back(vm);
     }
     std::string fence_xml, fence_error;
-    if (one_drs_fenced_recovery::snapshot(fence_vms, fence_xml, fence_error) != one_drs_fenced_recovery::KNOWN)
+    if (one_drs_fenced_recovery::snapshot(fence_vms, fence_xml, fence_error, sr.reserve_stranded) != one_drs_fenced_recovery::KNOWN)
     { NebulaLog::error("SCM", fence_error); return -1; }
     // This is inside the exact native message before bind_input hashes it.
     oss << fence_xml;
@@ -505,6 +545,16 @@ int SchedulerManagerDriver::setup_place_pools(SchedRequest &sr) const
             if (!cluster || !one_drs_production::eligible(*vm, *cluster, fence_error))
             {
                 log_vm(vid, "Production recovery is held: " + fence_error);
+                continue;
+            }
+            bool production = false;
+            if (!one_drs_production::policy(*cluster, production, fence_error)) return -1;
+            if (production && !one_drs_fenced_recovery::security_supported(*vm, -1, fence_error))
+            {
+                // Keep the VM in native UNKNOWN; a sibling with supported
+                // security state may still recover using explicit stranded
+                // accounting. Do not weaken the driver security gate.
+                log_vm(vid, "Production recovery security state is held: " + fence_error);
                 continue;
             }
             recovery.push_back(vid);
@@ -870,8 +920,13 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
                                       !one_drs_production::host_ready(*host, true)))) continue;
         }
 
-        if (recovery_proof.survivor_scope &&
-            !one_drs_fenced_recovery::target_permitted(recovery_proof, *host)) continue;
+        if (recovery_proof.survivor_scope)
+        {
+            if (!one_drs_fenced_recovery::target_permitted(recovery_proof, *host)) continue;
+            auto driver = Nebula::instance().get_vmm()->get(host->get_vmm_mad());
+            if (!driver || !driver->fenced_recovery_security_supported(vm, host, cluster, policy_error))
+                continue;
+        }
 
         //VM cannot be migrated to its current Host
         if (vm->is_resched() &&

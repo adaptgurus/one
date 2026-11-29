@@ -421,7 +421,8 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
     {
         auto observed = pool->get_ro(history.id);
         if (!observed || !one_drs_production::selected(*observed) ||
-            observed->get_lock_state() != PoolObjectSQL::ST_NONE || !matches(*observed))
+            observed->get_lock_state() != PoolObjectSQL::ST_NONE || !matches(*observed) ||
+            !security_supported(*observed, -1, error))
             return QueueResult::SKIPPED;
         // Existing pending work can wake a new leader without rewriting it.
         if (observed->is_resched()) return QueueResult::ALREADY_QUEUED;
@@ -435,6 +436,9 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
         return QueueResult::SKIPPED;
     if (!matches(*vm))
     { error = "Original affected history changed before recovery queueing"; return repair ? QueueResult::SKIPPED : QueueResult::HELD; }
+    // Unsupported firmware/TPM custody is not a recovery request. Its
+    // exact fenced history remains part of stranded source accounting.
+    if (!security_supported(*vm, -1, error)) return QueueResult::SKIPPED;
     if (repair && vm->is_resched()) return QueueResult::ALREADY_QUEUED;
     std::lock_guard<std::mutex> lock(authority_guard);
     one_drs_admission::MutationScope mutation;
@@ -715,26 +719,40 @@ Result known_admitted_source(const VirtualMachine& vm, int& source_hid, std::str
     source_hid = proof.host.id;
     return KNOWN;
 }
-Result snapshot(const std::vector<const VirtualMachine*>& vms, std::string& xml, std::string& error)
+Result snapshot(const std::vector<const VirtualMachine*>& vms, std::string& xml, std::string& error,
+                const std::set<int>& stranded)
 {
     xml = "<ONE_DRS_FENCED_RECOVERY></ONE_DRS_FENCED_RECOVERY>";
     const auto config = configured(error);
     std::map<int, wire::Proof> sources;
     std::map<int, std::vector<int>> members;
+    std::set<int> seen_stranded;
     std::lock_guard<std::mutex> lock(authority_guard);
     for (const auto* vm : vms)
     {
         if (!vm) { error = "Native fence snapshot has a missing VM"; return INVALID; }
         if (vm->get_state() != VirtualMachine::ACTIVE || vm->get_lcm_state() != VirtualMachine::UNKNOWN) continue;
-        if (!security_supported(*vm, -1, error)) return INVALID;
+        const bool held = stranded.count(vm->get_oid()) != 0;
+        if (!held && !security_supported(*vm, -1, error)) return INVALID;
         if (config != KNOWN) return config;
         wire::Proof p;
         const auto rc = source(*vm, p, error);
         if (rc != KNOWN) return rc;
+        if (held)
+        {
+            auto cluster = Nebula::instance().get_clpool()->get_ro(p.host.cluster_id);
+            bool production = false;
+            if (!p.survivor_scope || vm->get_template_attribute("VMGROUP") || !cluster ||
+                !one_drs_production::policy(*cluster, production, error) || !production ||
+                !seen_stranded.insert(vm->get_oid()).second)
+            { error = "Invalid stranded production recovery inventory"; return INVALID; }
+        }
         if (sources.count(p.host.id) && sources.at(p.host.id).envelope != p.envelope)
         { error = "Native fence authority changed during scheduler snapshot"; return INVALID; }
         sources[p.host.id] = p; members[p.host.id].push_back(vm->get_oid());
     }
+    if (seen_stranded != stranded)
+    { error = "Stranded inventory is not fully covered by current exact fence histories"; return INVALID; }
     if (sources.empty()) { error.clear(); return KNOWN; }
     xml = "<ONE_DRS_FENCED_RECOVERY>";
     for (const auto& item : sources)

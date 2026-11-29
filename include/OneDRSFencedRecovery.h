@@ -2,6 +2,7 @@
 #define ONE_DRS_FENCED_RECOVERY_H
 #include <string>
 #include <vector>
+#include <set>
 #include "OneDRSFenceProof.h"
 class VirtualMachine;
 class Host;
@@ -34,7 +35,8 @@ Result known_admitted_source(const VirtualMachine& vm, int& source_hid, std::str
 // Serialize exact verified authority before the scheduler's material input is
 // hashed. UNKNOWN candidates without a current context are always refused.
 Result snapshot(const std::vector<const VirtualMachine*>& vms,
-                std::string& xml, std::string& error);
+                std::string& xml, std::string& error,
+                const std::set<int>& stranded = {});
 
 // Leader maintenance repairs only missing native RESCHED publication for a
 // still-current durable production claim. No fence RPC, driver request,
