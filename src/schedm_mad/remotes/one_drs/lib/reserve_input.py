@@ -27,6 +27,7 @@ class NativeReserveInput:
     policy: dict[str, object]
     stranded: tuple[StrandedResident, ...] = ()
     unplaced_group_ids: frozenset[int] = frozenset()
+    live_pinned_ids: frozenset[int] = frozenset()
 
 
 def _scalar_fields(node, names):
@@ -68,7 +69,14 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
     if len(contexts) != 1 or contexts[0].attrib:
         raise ValueError("Missing or malformed native placement context")
     context = contexts[0]
-    if [node.tag for node in context] not in (
+    context_fields = [node.tag for node in context]
+    if context_fields.count("LIVE_PINNED_VMS") > 1:
+        raise ValueError("Duplicate native live pinning context")
+    if "LIVE_PINNED_VMS" in context_fields:
+        if context_fields.index("LIVE_PINNED_VMS") != 2:
+            raise ValueError("Reordered native live pinning context")
+        context_fields.remove("LIVE_PINNED_VMS")
+    if context_fields not in (
         ["RECOVERY_ONLY", "BACKGROUND_VMS"],
         ["RECOVERY_ONLY", "BACKGROUND_VMS", "STRANDED_VMS"],
         ["RECOVERY_ONLY", "BACKGROUND_VMS", "UNPLACED_GROUP_VMS"],
@@ -95,6 +103,22 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
     required_ids = {node.findtext("ID") for node in root.findall("REQUIREMENTS/VM")}
     if any(str(vid) not in vm_ids or str(vid) not in required_ids for vid in ids):
         raise ValueError("Native resident context lacks exact inventory or eligibility")
+    live_pinned = set()
+    previous_pin = -1
+    pin_node = context.find("LIVE_PINNED_VMS")
+    if pin_node is not None:
+        if pin_node.attrib or len(pin_node) > 65536:
+            raise ValueError("Invalid native live pinning scope")
+        by_id = {v.findtext("ID"): v for v in root.findall("VM_POOL/VM")}
+        for node in pin_node:
+            if node.tag != "ID" or node.attrib or len(node) or not re.fullmatch(r"0|[1-9][0-9]*", node.text or ""):
+                raise ValueError("Invalid native live pinning identity")
+            vid = int(node.text)
+            vm = by_id.get(node.text)
+            if vid <= previous_pin or vid > 2147483647 or node.text not in required_ids or vm is None or (vm.findtext("STATE"), vm.findtext("LCM_STATE")) != ("3", "3"):
+                raise ValueError("Native live pinning does not name an exact running resident")
+            live_pinned.add(vid)
+            previous_pin = vid
     policy = _native_policy(root)
     stranded_node = context.find("STRANDED_VMS")
     stranded = ()
@@ -105,7 +129,7 @@ def reserve_input(data: bytes, mode: str) -> NativeReserveInput | None:
     unplaced = _unplaced_groups(root, context, required_ids, {vm.vm_id for vm in stranded})
     return NativeReserveInput(
         AdmissionInput(fields["NONCE"], fields["EPOCH"], fields["INPUT_SHA256"], fields["INSTANCE"], expected_mode, resource_id),
-        frozenset(ids), recovery[0].text == "1", policy, stranded, unplaced,
+        frozenset(ids), recovery[0].text == "1", policy, stranded, unplaced, frozenset(live_pinned),
     )
 
 

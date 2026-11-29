@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "TransferManager.h"
+#include "OneDRSSharedSecurity.h"
 #include "NebulaLog.h"
 
 #include "Nebula.h"
@@ -535,6 +536,24 @@ void TransferManager::trigger_prolog_migr(VirtualMachine * vm)
         if (vm == nullptr)
         {
             return;
+        }
+
+        {
+            std::string domain, custody_error;
+            const auto custody = one_drs_shared_security::deployment(*vm, domain, custody_error);
+            if (custody != one_drs_shared_security::ABSENT)
+            {
+                const bool allowed = custody == one_drs_shared_security::PRESENT &&
+                    one_drs_shared_security::action_allowed(*vm, "TRANSFER", custody_error);
+                if (!allowed) vm->log("TM", Log::ERROR, custody_error);
+                // These are the same current files on the same qualified NFS
+                // datastore. No MV/copy/CONTEXT command may touch their graph.
+                // Actual target mount and file checks precede paused creation.
+                vm.reset();
+                if (allowed) Nebula::instance().get_lcm()->trigger_prolog_success(vid);
+                else Nebula::instance().get_lcm()->trigger_prolog_failure(vid);
+                return;
+            }
         }
 
         VirtualMachineDisks& disks = vm->get_disks();

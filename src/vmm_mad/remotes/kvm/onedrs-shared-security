@@ -1,0 +1,1412 @@
+#!/usr/bin/python3
+"""Root host authority for continuously shared OneDRS security state.
+
+This program never restores a backup, creates a TPM, seeds NVRAM, rolls back a
+disk, chooses a placement, or releases a physical fence. Enrollment relocates
+the original stopped VM's state once. Every subsequent boot consumes the same
+current shared files and a replicated native writer attempt.
+"""
+
+import argparse
+import base64
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import ssl
+import signal
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+import xml.etree.ElementTree as ET
+import xmlrpc.client
+from pathlib import Path
+
+
+CONFIG = "/etc/one/onedrs-shared-security-host.json"
+NAMESPACE = "urn:layersentry:onedrs:shared-security:1"
+MAX_XML = 1 << 20
+MAX_STATE = 64 << 20
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+class Refused(RuntimeError):
+    """No boot or replay is authorized by this observation."""
+
+
+def need(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def exact_json(raw, maximum=16 << 20):
+    need(0 < len(raw) <= maximum, "JSON input exceeds its bound")
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    value = json.loads(raw)
+    need(canonical(value) == raw, "JSON input is not canonical or contains duplicate fields")
+    return value
+
+
+def fields(obj, names):
+    need(isinstance(obj, dict) and set(obj) == set(names.split()), "Unexpected or missing configuration field")
+
+
+def integer(value, minimum=0, maximum=(1 << 31) - 1):
+    need(type(value) is int and minimum <= value <= maximum, "Invalid bounded integer")
+    return value
+
+
+def hex64(value):
+    need(isinstance(value, str) and HEX.fullmatch(value), "Invalid SHA256 or operation identity")
+    return value
+
+
+def identity(value):
+    need(isinstance(value, str) and UUID.fullmatch(value) and uuid.UUID(value).int, "Invalid UUID identity")
+    return value
+
+
+def absolute(path):
+    need(isinstance(path, str) and path.startswith("/") and path != "/" and
+         os.path.normpath(path) == path and len(path) <= 4096 and
+         re.fullmatch(r"/[A-Za-z0-9_./:+-]+", path), "Unsafe absolute path")
+    return path
+
+
+def open_path(path, owners=(0,), directory=False, writable=False, limit=None):
+    """Walk with directory fds. Never follow a final or parent symlink."""
+    absolute(path)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        parts = path[1:].split("/")
+        for index, component in enumerate(parts):
+            need(component not in ("", ".", ".."), "Unsafe path component")
+            last = index == len(parts) - 1
+            flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+            flags |= os.O_RDWR if last and writable else os.O_RDONLY
+            if not last or directory:
+                flags |= os.O_DIRECTORY
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            need(st.st_uid in owners and not st.st_mode & 0o022, "Path ownership or writable ancestry differs")
+            if last and not directory:
+                need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "State input is not a single regular file")
+                if limit is not None:
+                    need(0 < st.st_size <= limit, "State file is empty or exceeds its bound")
+        result, fd = fd, -1
+        return result
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_file(path, owners=(0,), limit=MAX_XML, private=False):
+    fd = open_path(path, owners=owners, limit=limit)
+    try:
+        before = os.fstat(fd)
+        need(not private or before.st_mode & 0o077 == 0, "Private custody file is exposed")
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            raw = stream.read(limit + 1)
+        after = os.fstat(fd)
+        need(0 < len(raw) <= limit and len(raw) == before.st_size and
+             (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
+             (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+             "Custody file changed while reading")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def hash_file(path, owners=(0,), maximum=1 << 30):
+    fd = open_path(path, owners=owners, limit=maximum)
+    try:
+        before = os.fstat(fd)
+        h = hashlib.sha256()
+        count = 0
+        while True:
+            block = os.read(fd, 1 << 20)
+            if not block:
+                break
+            count += len(block)
+            need(count <= maximum, "File exceeds enrolled bound")
+            h.update(block)
+        after = os.fstat(fd)
+        need(count == before.st_size and
+             (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
+             (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+             "File changed while hashing")
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def sync_directory(path, owners=(0,)):
+    fd = open_path(path, owners=owners, directory=True)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def rename_new(directory, source, target):
+    """Linux no-replace rename has no link-count crash window."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(directory, os.fsencode(source), directory, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
+def publish(path, data, replace=False):
+    """Root local journal only; durable no-clobber publication by default."""
+    parent = os.path.dirname(absolute(path))
+    fd = open_path(parent, directory=True)
+    name = os.path.basename(path)
+    temporary = "." + name + "." + uuid.uuid4().hex
+    out = -1
+    try:
+        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+        with os.fdopen(os.dup(out), "wb") as stream:
+            stream.write(data)
+            stream.flush()
+        os.fsync(out)
+        if replace:
+            os.rename(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+        else:
+            rename_new(fd, temporary, name)
+        os.fsync(fd)
+    finally:
+        if out >= 0:
+            os.close(out)
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except FileNotFoundError:
+            pass  # A successful atomic rename already removed it.
+        os.close(fd)
+
+
+def xml(raw):
+    need(0 < len(raw) <= MAX_XML and not re.search(br"<!\s*(DOCTYPE|ENTITY)", raw, re.I) and b"\x00" not in raw,
+         "Domain XML contains unsupported declarations or exceeds its bound")
+    if raw.startswith(b"<?xml "):
+        declaration, separator, raw = raw.partition(b"?>")
+        need(separator and re.fullmatch(br'<\?xml version=[\'\"]1\.0[\'\"](?: encoding=[\'\"]UTF-8[\'\"])?\s*', declaration, re.I),
+             "Unsupported XML declaration")
+    need(b"<?" not in raw, "XML processing instructions are not permitted")
+    return ET.fromstring(raw)
+
+
+def only(node, path):
+    items = node.findall(path)
+    need(len(items) == 1, "Domain requires exactly one " + path)
+    return items[0]
+
+
+def node_text(node, path):
+    return (only(node, path).text or "").strip()
+
+
+def command_options(value):
+    result = {}
+    for part in value.decode("ascii").split(","):
+        key, separator, entry = part.partition("=")
+        need(key and key not in result, "Ambiguous runtime command option")
+        result[key] = entry if separator else True
+    return result
+
+
+def original_domain(raw):
+    domain = xml(raw)
+    need(domain.tag == "domain" and domain.get("type") == "kvm", "Original domain is not KVM")
+    domain.attrib.pop("id", None)  # Libvirt process ID is not guest hardware.
+    return ET.tostring(domain, encoding="utf-8")
+
+
+def mounts(pid="self"):
+    raw = Path("/proc/" + str(pid) + "/mountinfo").read_text()
+    need(len(raw) <= 4 << 20, "Mount inventory exceeds bound")
+    result = []
+    for line in raw.splitlines():
+        left, right = line.split(" - ", 1)
+        a, b = left.split(), right.split()
+        need(len(a) >= 6 and len(b) == 3 and not any("\\" in x for x in (a[3], a[4], b[1])),
+             "Ambiguous mount path")
+        result.append({"device": a[2], "root": a[3], "path": a[4], "options": set(a[5].split(",")),
+                       "fstype": b[0], "source": b[1], "super": set(b[2].split(","))})
+    return result
+
+
+def mount_for(path, table):
+    candidates = [m for m in table if path == m["path"] or path.startswith(m["path"].rstrip("/") + "/")]
+    need(candidates, "State path has no mount")
+    longest = max(len(m["path"]) for m in candidates)
+    exact = [m for m in candidates if len(m["path"]) == longest]
+    need(len(exact) == 1, "Stacked or ambiguous state mount")
+    return exact[0]
+
+
+def run(args, timeout=15, maximum=1 << 20):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout, check=False,
+                            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"})
+    need(result.returncode == 0 and len(result.stdout) <= maximum and len(result.stderr) <= maximum,
+         "Qualified runtime inspection failed")
+    return result.stdout
+
+
+class Transport(xmlrpc.client.SafeTransport):
+    accept_gzip_encoding = False
+
+    def request(self, host, handler, request_body, verbose=False):
+        # The standard transport retries a disconnected request once. A lost
+        # native mutation response must instead be reconciled by original token.
+        return self.single_request(host, handler, request_body, verbose)
+
+    def __init__(self, context):
+        super().__init__(context=context)
+        self.tls = context
+
+    def make_connection(self, host):
+        chost, extra_headers, _ = self.get_host_info(host)
+        self._extra_headers = extra_headers
+        return http.client.HTTPSConnection(chost, timeout=8, context=self.tls)
+
+    def parse_response(self, response):
+        raw = response.read((2 << 20) + 1)
+        need(len(raw) <= 2 << 20 and b"<!" not in raw, "Native response exceeds its bound")
+        parser, unmarshaller = self.getparser()
+        parser.feed(raw)
+        parser.close()
+        return unmarshaller.close()
+
+
+class Authority:
+    def __init__(self):
+        need(os.geteuid() == 0, "Shared-state host authority requires root")
+        need(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+             "Qualified host Python must support Linux pidfd reconciliation")
+        self.cfg = exact_json(read_file(CONFIG, limit=64 << 10, private=True), 64 << 10)
+        fields(self.cfg, "schema host_id catalog_path catalog_sha256 native_url native_ca native_session journal_dir")
+        need(self.cfg["schema"] == "onedrs.shared-security-host/v1", "Host configuration schema differs")
+        self.hid = integer(self.cfg["host_id"])
+        self.pin = hex64(self.cfg["catalog_sha256"])
+        raw = read_file(self.cfg["catalog_path"], limit=16 << 20)
+        need(digest(raw) == self.pin, "Protected catalog digest differs")
+        self.catalog = exact_json(raw)
+        fields(self.catalog, "schema fence_configuration_sha256 valid_until hosts vms")
+        need(self.catalog["schema"] == "onedrs.shared-security-catalog/v1", "Catalog schema differs")
+        hs = [h for h in self.catalog["hosts"] if h["id"] == self.hid]
+        need(len(hs) == 1, "Host is absent or duplicated in catalog")
+        self.host = hs[0]
+        fields(self.host, "id uuid incarnation agent_uid runtime")
+        self.boot = identity(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        need(Path("/sys/class/dmi/id/product_uuid").read_text().strip().lower() == identity(self.host["uuid"]),
+             "Physical host identity differs")
+        self.runtime = self.host["runtime"]
+        fields(self.runtime, "qualification_evidence_sha256 qualified_until machine_id kernel_release kernel_notes_sha256 libvirt_version assets mounts opennebula_uid qemu_uid qemu_gid qemu_groups swtpm_uid swtpm_gid swtpm_groups")
+        hex64(self.runtime["qualification_evidence_sha256"])
+        for kind in ("qemu", "swtpm"):
+            integer(self.runtime[kind + "_uid"], 1); integer(self.runtime[kind + "_gid"], 1)
+            groups = self.runtime[kind + "_groups"]
+            need(isinstance(groups, list) and groups == sorted(set(groups)) and len(groups) <= 64,
+                 "Exact daemon supplementary groups are required")
+            for group in groups:
+                integer(group, 1)
+        self.journal = absolute(self.cfg["journal_dir"])
+        fd = open_path(self.journal, directory=True)
+        os.close(fd)
+        local_mount = mount_for(self.journal, mounts())
+        need(local_mount["fstype"] in ("xfs", "ext4") and "rw" in local_mount["options"],
+             "Host start journal requires a local durable XFS or ext4 filesystem")
+        need(not any(self.journal == m["path"] or self.journal.startswith(m["path"].rstrip("/") + "/")
+                     for m in self.runtime["mounts"]), "Start journal cannot be on shared guest storage")
+        endpoint = urllib.parse.urlsplit(self.cfg["native_url"])
+        need(endpoint.scheme == "https" and endpoint.hostname and endpoint.username is None and
+             endpoint.password is None and not endpoint.query and not endpoint.fragment,
+             "Native custody requires a verified HTTPS endpoint")
+        ca = read_file(self.cfg["native_ca"], limit=1 << 20)
+        context = ssl.create_default_context(cadata=ca.decode("ascii"))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.api = xmlrpc.client.ServerProxy(self.cfg["native_url"], transport=Transport(context), allow_none=False)
+        self.session = read_file(self.cfg["native_session"], limit=8192, private=True).decode().strip()
+        need(":" in self.session and "\n" not in self.session and "\r" not in self.session, "Invalid native agent credential")
+        self.conn = None
+
+    @contextlib.contextmanager
+    def daemon(self, kind):
+        """Use the actual daemon's NFS identity, including root-squashed mounts."""
+        old_uid, old_gid, old_groups = os.geteuid(), os.getegid(), os.getgroups()
+        need(old_uid == 0, "Nested daemon identity change is not permitted")
+        try:
+            os.setgroups(self.runtime[kind + "_groups"])
+            os.setegid(self.runtime[kind + "_gid"])
+            os.seteuid(self.runtime[kind + "_uid"])
+            yield
+        finally:
+            os.seteuid(old_uid)
+            os.setegid(old_gid)
+            os.setgroups(old_groups)
+
+    def owners(self):
+        return (0, self.runtime["opennebula_uid"], self.runtime["qemu_uid"], self.runtime["swtpm_uid"])
+
+    def profile(self, vid):
+        profiles = [p for p in self.catalog["vms"] if p["vm_id"] == vid]
+        need(len(profiles) == 1, "VM is absent or duplicated in protected catalog")
+        p = profiles[0]
+        fields(p, "vm_id vm_stime uid gid vm_material_sha256 uuid datastore_id source_host_id source_history_sequence enrollment_id state_generation host_ids domain_base64 domain_sha256 state")
+        identity(p["uuid"])
+        integer(p["vm_id"])
+        integer(p["vm_stime"], 1, (1 << 63) - 1)
+        need(self.hid in p["host_ids"] and p["host_ids"] == sorted(set(p["host_ids"])), "Host is outside VM qualification")
+        for key in ("vm_material_sha256", "enrollment_id", "state_generation", "domain_sha256"):
+            hex64(p[key])
+        raw = base64.b64decode(p["domain_base64"], validate=True)
+        need(base64.b64encode(raw).decode() == p["domain_base64"] and digest(raw) == p["domain_sha256"],
+             "Protected domain bytes differ")
+        domain = xml(raw)
+        self.validate_domain(p, domain)
+        return p, raw, domain
+
+    def libvirt(self):
+        if self.conn is None:
+            import libvirt
+            self.conn = libvirt.open("qemu:///system")
+            need(self.conn is not None, "Local libvirt authority unavailable")
+        return self.conn
+
+    def inspect_runtime(self, p, domain, check_mounts=True):
+        now = int(time.time())
+        need(now > 0 and now < integer(self.catalog["valid_until"], 1, (1 << 63) - 1) and
+             now < integer(self.runtime["qualified_until"], 1, (1 << 63) - 1), "Independent runtime qualification expired")
+        need(Path("/etc/machine-id").read_text().strip() == self.runtime["machine_id"] and
+             os.uname().release == self.runtime["kernel_release"] and
+             digest(Path("/sys/kernel/notes").read_bytes()) == hex64(self.runtime["kernel_notes_sha256"]),
+             "Qualified kernel or machine identity changed")
+        assets = self.runtime["assets"]
+        need(isinstance(assets, dict) and 1 <= len(assets) <= 1024, "Complete qualified runtime assets are required")
+        for path, expected in assets.items():
+            need(hash_file(path) == hex64(expected), "Runtime asset digest changed")
+        if "state" in p:
+            need(all(assets.get(path) == expected for path, expected in p["state"]["guest_assets"].items()),
+                 "Target guest firmware, QEMU or TPM implementation differs from the captured source")
+        for path in (os.path.realpath(__file__), os.path.realpath(sys.executable),
+                     "/usr/bin/swtpm", "/usr/bin/qemu-img", node_text(domain, "devices/emulator"), node_text(domain, "os/loader")):
+            need(path in assets, "Runtime executable, helper or firmware is not enrolled")
+        need(self.libvirt().getLibVersion() == integer(self.runtime["libvirt_version"], 12010000, 999999999),
+             "Libvirt does not match the qualified shared-state runtime")
+        caps = json.loads(run(["/usr/bin/swtpm", "socket", "--tpm2", "--print-capabilities"]))
+        required = {"tpm-2.0", "nvram-backend-dir", "tpmstate-opt-lock", "tpmstate-dir-backend-opt-fsync",
+                    "tpmstate-dir-backend-opt-backup"}
+        need(required <= set(caps.get("features", [])), "swtpm lacks required explicit locking and durable state controls")
+        if check_mounts:
+            self.inspect_mounts(p)
+
+    def inspect_mounts(self, p, pid="self"):
+        table = mounts(pid)
+        configured = self.runtime["mounts"]
+        need(isinstance(configured, list) and 0 < len(configured) <= 128, "Complete shared mount scope required")
+        roots = set()
+        for m in configured:
+            fields(m, "datastore_id path root source")
+            integer(m["datastore_id"])
+            absolute(m["path"])
+            need(m["path"] not in roots, "Duplicate shared mount")
+            roots.add(m["path"])
+            actual = mount_for(m["path"], table)
+            need(actual["path"] == m["path"] and actual["root"] == m["root"] and actual["source"] == m["source"] and
+                 actual["fstype"] == "nfs4" and "rw" in actual["options"] and "sync" in (actual["options"] | actual["super"]) and
+                 {"vers=4.1", "hard", "proto=tcp", "sec=sys", "local_lock=none"} <= actual["super"] and
+                 not {"soft", "softerr", "softreval", "ro"} & (actual["options"] | actual["super"]),
+                 "Shared mount is not the qualified synchronous NFSv4.1 path")
+        for path, dsid in self.state_paths(p, include_directories=True):
+            actual = mount_for(path, table)
+            matching = [m for m in configured if m["path"] == actual["path"] and m["datastore_id"] == dsid]
+            need(len(matching) == 1, "Writable state path escapes its enrolled native datastore mount")
+
+    def validate_domain(self, p, d):
+        need(d.tag == "domain" and d.attrib == {"type": "kvm"}, "Only the pinned KVM domain profile is accepted")
+        need(node_text(d, "name") == "one-" + str(p["vm_id"]) and node_text(d, "uuid") == p["uuid"],
+             "Domain identity differs from the original native VM")
+        marker = only(d, "metadata/{" + NAMESPACE + "}custody")
+        need(marker.attrib == {"enrollment": p["enrollment_id"], "generation": p["state_generation"]} and not list(marker),
+             "Domain custody marker differs")
+        state = p["state"]
+        fields(state, "nvram tpm disks secrets guest_assets source_domain_sha256 source_observation_path source_observation_sha256")
+        fields(state["nvram"], "path source_path format maximum_bytes")
+        fields(state["tpm"], "path source_path")
+        hex64(state["source_domain_sha256"])
+        absolute(state["source_observation_path"]); hex64(state["source_observation_sha256"])
+        need(isinstance(state["guest_assets"], dict) and 0 < len(state["guest_assets"]) <= 1024, "Original guest runtime assets are missing")
+        for path, expected in state["guest_assets"].items():
+            absolute(path); hex64(expected)
+        absolute(state["nvram"]["path"]); absolute(state["nvram"]["source_path"])
+        absolute(state["tpm"]["path"]); absolute(state["tpm"]["source_path"])
+        need(state["nvram"]["path"] != state["nvram"]["source_path"] and
+             state["tpm"]["path"] != state["tpm"]["source_path"], "Enrollment requires separate original and shared state paths")
+        need(state["nvram"]["format"] == "raw" and integer(state["nvram"]["maximum_bytes"], 1, MAX_STATE),
+             "Qualified firmware variable storage must be raw")
+        osnode = only(d, "os")
+        need("firmware" not in osnode.attrib and not osnode.findall("firmware"), "Automatic firmware selection is not enrolled")
+        typ = only(osnode, "type")
+        machine = typ.get("machine", "")
+        need(typ.get("arch") == "x86_64" and machine not in ("q35", "pc", "") and "q35" in machine,
+             "Concrete qualified x86 q35 machine required")
+        loader = only(osnode, "loader")
+        need(loader.get("readonly") == "yes" and loader.get("type") == "pflash" and
+             loader.get("secure") in ("yes", "no"), "Explicit firmware and Secure Boot mode required")
+        absolute((loader.text or "").strip())
+        nvram = only(osnode, "nvram")
+        need((nvram.text or "").strip() == state["nvram"]["path"] and
+             nvram.attrib == {"format": "raw"}, "NVRAM must consume the original shared current file without a template")
+        tpm = only(d, "devices/tpm")
+        need(tpm.get("model") in ("tpm-crb", "tpm-tis"), "Qualified TPM device model required")
+        backend = only(tpm, "backend")
+        need(backend.attrib == {"type": "emulator", "version": "2.0", "persistent_state": "yes", "fsync": "yes", "backup": "no"},
+             "TPM backend must explicitly retain, lock and flush current state without backup rollback")
+        source = only(backend, "source")
+        need(source.attrib == {"type": "dir", "path": state["tpm"]["path"]}, "TPM source is not the exact shared state directory")
+        need(set(c.tag for c in backend) <= {"source", "encryption", "active_pcr_banks"}, "Unenrolled TPM option")
+        banks = only(backend, "active_pcr_banks")
+        need(list(banks) and len({x.tag for x in banks}) == len(list(banks)) and
+             all(x.tag in ("sha1", "sha256", "sha384", "sha512") and not x.attrib and not list(x) for x in banks),
+             "Exact original active TPM PCR banks required")
+        need(not d.findall("devices/filesystem") and not d.findall("devices/hostdev") and
+             not d.findall("devices/nvram") and not d.findall("memoryBacking/source"),
+             "Guest write paths outside the qualified file-backed profile are not admitted")
+        need(not any(x.tag.startswith("{http://libvirt.org/schemas/domain/qemu/") for x in d.iter()),
+             "Custom QEMU command-line extensions are not qualified")
+        cpu = only(d, "cpu")
+        need(cpu.get("mode") == "custom" and cpu.get("match") == "exact" and cpu.get("check") == "full" and
+             node_text(cpu, "model"), "Exact concrete guest CPU profile is required")
+        need(len(d.findall("genid")) <= 1, "Ambiguous original generation ID")
+        for genid in d.findall("genid"):
+            identity((genid.text or "").strip())
+            need(not genid.attrib and not list(genid), "Generation ID must be explicit and preserved")
+        disks = d.findall("devices/disk")
+        need(isinstance(state["disks"], list) and 0 < len(state["disks"]) == len(disks) <= 128, "Complete disk scope required")
+        paths = set()
+        for disk, item in zip(disks, state["disks"]):
+            fields(item, "path format readonly virtual_size datastore_id")
+            absolute(item["path"]); integer(item["datastore_id"]); integer(item["virtual_size"], 1, (1 << 63) - 1)
+            need(item["format"] in ("raw", "qcow2") and type(item["readonly"]) is bool and item["path"] not in paths,
+                 "Invalid, aliased or duplicate disk")
+            paths.add(item["path"])
+            need(disk.get("type") == "file" and disk.get("device") in ("disk", "cdrom") and
+                 only(disk, "source").attrib == {"file": item["path"]} and
+                 not disk.findall("backingStore") and not disk.findall("shareable") and not disk.findall("transient") and
+                 bool(disk.findall("readonly")) == item["readonly"], "Disk graph differs from exact file custody")
+            driver = only(disk, "driver")
+            need(driver.get("name") == "qemu" and driver.get("type") == item["format"] and
+                 (item["readonly"] or driver.get("cache") in ("directsync", "writethrough")) and
+                 driver.get("error_policy") == "stop" and driver.get("discard", "ignore") == "ignore",
+                 "Disk write acknowledgement or failure policy is not qualified")
+        need(state["nvram"]["path"] not in paths and
+             not any(x.startswith(state["tpm"]["path"] + "/") for x in paths), "State paths alias a guest disk")
+        secrets = state["secrets"]
+        need(isinstance(secrets, list) and len(secrets) <= 1, "Only the original TPM encryption secret is accepted")
+        encryption = backend.findall("encryption")
+        need(len(encryption) == len(secrets), "TPM encryption was added, removed or rebound")
+        for secret, encrypted in zip(secrets, encryption):
+            fields(secret, "uuid path sha256 usage")
+            identity(secret["uuid"]); absolute(secret["path"]); hex64(secret["sha256"])
+            need(isinstance(secret["usage"], str) and re.fullmatch(r"[A-Za-z0-9_.:+-]{1,256}", secret["usage"]) and
+                 encrypted.attrib == {"secret": secret["uuid"]},
+                 "Original TPM secret identity differs")
+
+    def state_paths(self, p, include_directories=False):
+        s = p["state"]
+        result = [(x["path"], x["datastore_id"]) for x in s["disks"]]
+        result += [(s["nvram"]["path"], p["datastore_id"]), (s["tpm"]["path"] + "/tpm2-00.permall", p["datastore_id"])]
+        if include_directories:
+            result.append((s["tpm"]["path"], p["datastore_id"]))
+        return result
+
+    def request(self, p, action, seq=None, token="", evidence=""):
+        vid = p["vm_id"] if isinstance(p, dict) else p
+        seq = (p["source_history_sequence"] if isinstance(p, dict) else 0) if seq is None else seq
+        body = {"catalog_sha256": self.pin, "host_boot_id": self.boot, "history_sequence": seq,
+                "driver_token": token, "evidence_sha256": evidence}
+        # Network errors never reissue a mutation. INFO/AUTHORIZE reconcile only
+        # the same durable token after the original call has become uncertain.
+        result = self.api.one.host.onedrssecurestate(self.session, self.hid, vid, action, canonical(body).decode())
+        need(isinstance(result, (list, tuple)) and len(result) >= 2 and result[0] is True and isinstance(result[1], str),
+             "Native custody operation was not acknowledged")
+        reply = exact_json(result[1].encode(), 2 << 20)
+        need(reply.get("schema") == "onedrs.shared-security-status/v1" and reply.get("catalog_sha256") == self.pin and
+             reply.get("vm_id") == vid, "Native custody reply binding differs")
+        if isinstance(p, dict):
+            need(reply.get("vm_stime") == p["vm_stime"] and reply.get("profile_sha256") == digest(canonical(p)),
+                 "Native VM incarnation or profile differs")
+        return reply
+
+    @contextlib.contextmanager
+    def lock(self, p):
+        path = self.journal + "/vm-" + str(p["vm_id"]) + "-" + str(p["vm_stime"]) + ".lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            st = os.fstat(fd)
+            need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1 and not st.st_mode & 0o077,
+                 "Host custody lock changed")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fsync(fd); sync_directory(self.journal)
+            yield
+        finally:
+            os.close(fd)
+
+    def journal_path(self, p, token):
+        return self.journal + "/" + p["enrollment_id"] + "-" + hex64(token) + ".json"
+
+    def journal_read(self, p, token):
+        try:
+            value = exact_json(read_file(self.journal_path(p, token), limit=64 << 10, private=True), 64 << 10)
+        except FileNotFoundError:
+            return None
+        fields(value, "schema catalog_sha256 profile_sha256 host_id host_boot_id vm_id vm_stime history_sequence driver_token phase evidence_sha256")
+        need(value["schema"] == "onedrs.shared-security-attempt/v1" and HEX.fullmatch(value["catalog_sha256"]) and
+             value["profile_sha256"] == digest(canonical(p)) and value["host_id"] == self.hid and
+             value["host_boot_id"] == self.boot and value["vm_id"] == p["vm_id"] and
+             value["vm_stime"] == p["vm_stime"] and value["driver_token"] == token,
+             "Original host journal identity differs; independent fencing is required")
+        need(value["phase"] in ("INTENT", "CREATE_ATTEMPTED", "PAUSED_VERIFIED", "RESUME_ATTEMPTED", "RUNNING", "ABORT_ATTEMPTED", "STOPPED"),
+             "Unknown original host phase")
+        return value
+
+    def journal_write(self, value, replace):
+        p = {"enrollment_id": self.profile(value["vm_id"])[0]["enrollment_id"]}
+        publish(self.journal_path(p, value["driver_token"]), canonical(value) + b"\n", replace=replace)
+
+    def domain(self, p):
+        domains = self.libvirt().listAllDomains(0)
+        need(len(domains) <= 65536, "Complete local domain inventory exceeds bound")
+        matches = [d for d in domains if d.UUIDString() == p["uuid"] or d.name() == "one-" + str(p["vm_id"])]
+        need(len(matches) <= 1 and all(d.UUIDString() == p["uuid"] and d.name() == "one-" + str(p["vm_id"]) for d in matches),
+             "Local domain name and UUID disagree")
+        return matches[0] if matches else None
+
+    def no_writers(self, p, original=False):
+        dom = self.domain(p)
+        need(dom is None or (not dom.isActive() and not dom.autostart()), "Original domain is not stopped or retains autostart")
+        paths = [x[0] for x in self.state_paths(p)]
+        if original:
+            paths += [p["state"]["nvram"]["source_path"], p["state"]["tpm"]["source_path"] + "/tpm2-00.permall"]
+        existing = set()
+        for path in paths:
+            try:
+                kind = "swtpm" if path.endswith("/tpm2-00.permall") else "qemu"
+                with self.daemon(kind):
+                    st = os.stat(path, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            need(stat.S_ISREG(st.st_mode), "State path is not a regular file")
+            existing.add((st.st_dev, st.st_ino))
+        count = 0
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit() or int(proc.name) == os.getpid():
+                continue
+            try:
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                if b"-uuid" in args:
+                    index = args.index(b"-uuid")
+                    need(index + 1 == len(args) or args[index + 1] != p["uuid"].encode(),
+                         "An original QEMU writer still exists")
+                if b"--tpmstate" in args:
+                    index = args.index(b"--tpmstate")
+                    tpm_paths = [p["state"]["tpm"]["path"]]
+                    if original:
+                        tpm_paths.append(p["state"]["tpm"]["source_path"])
+                    need(index + 1 == len(args) or not any(("dir=" + x).encode() in args[index + 1].split(b",") for x in tpm_paths),
+                         "An original TPM writer still exists")
+                for descriptor in (proc / "fd").iterdir():
+                    count += 1
+                    need(count <= 1 << 20, "Process/file closure inventory exceeds bound")
+                    try:
+                        st = descriptor.stat()
+                    except FileNotFoundError:
+                        continue
+                    need((st.st_dev, st.st_ino) not in existing, "A process still has enrolled guest state open")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        # Permission or I/O errors intentionally escape; partial /proc inventory
+        # cannot acknowledge local closure.
+
+    def inspect_files(self, p):
+        owners = self.owners()
+        state = p["state"]
+        with self.daemon("qemu"):
+            nvram = read_file(state["nvram"]["path"], owners=owners, limit=state["nvram"]["maximum_bytes"])
+        tpm_dir = state["tpm"]["path"]
+        with self.daemon("swtpm"):
+            fd = open_path(tpm_dir, owners=owners, directory=True)
+            try:
+                names = set(os.listdir(fd))
+            finally:
+                os.close(fd)
+            tpm = read_file(tpm_dir + "/tpm2-00.permall", owners=owners, limit=MAX_STATE)
+        need("tpm2-00.permall" in names and names <= {"tpm2-00.permall", ".lock"},
+             "Current TPM state is absent or has a backup, volatile state or incomplete write")
+        for item in state["disks"]:
+            with self.daemon("qemu"):
+                fd = open_path(item["path"], owners=owners, writable=not item["readonly"], limit=1 << 63)
+                os.close(fd)
+                info = json.loads(run(["/usr/bin/qemu-img", "info", "--output=json", "--force-share", item["path"]]))
+            need(info.get("format") == item["format"] and info.get("virtual-size") == item["virtual_size"] and
+                 not info.get("backing-filename") and not info.get("snapshots") and
+                 not info.get("format-specific", {}).get("data", {}).get("data-file"),
+                 "Guest image has an unenrolled backing file, snapshot or data-file graph")
+        return {"nvram_sha256": digest(nvram), "tpm_sha256": digest(tpm)}
+
+    def install_secrets(self, p):
+        conn = self.libvirt()
+        import libvirt
+        for item in p["state"]["secrets"]:
+            raw = read_file(item["path"], limit=4096, private=True)
+            need(0 < len(raw) <= 4096 and digest(raw) == item["sha256"], "Original TPM encryption secret custody differs")
+            root = ET.Element("secret", {"ephemeral": "no", "private": "yes"})
+            ET.SubElement(root, "uuid").text = item["uuid"]
+            usage = ET.SubElement(root, "usage", {"type": "vtpm"})
+            ET.SubElement(usage, "name").text = item["usage"]
+            try:
+                secret = conn.secretLookupByUUIDString(item["uuid"])
+            except libvirt.libvirtError as exc:
+                need(exc.get_error_code() == libvirt.VIR_ERR_NO_SECRET, "Original secret lookup is uncertain")
+                secret = conn.secretDefineXML(ET.tostring(root, encoding="unicode"), 0)
+            actual = xml(secret.XMLDesc(0).encode())
+            need(actual.attrib == root.attrib and node_text(actual, "uuid") == item["uuid"] and
+                 only(actual, "usage").attrib == {"type": "vtpm"} and node_text(actual, "usage/name") == item["usage"],
+                 "Existing secret UUID belongs to another owner")
+            # A private libvirt secret cannot be read back. Set the exact root-
+            # custodied original value while the domain is stopped; successful
+            # emulator state loading and live profile verification gate resume.
+            secret.setValue(raw, 0)
+
+    def qualified_processes(self, p, domain, source=False):
+        processes = {"qemu": [], "swtpm": []}
+        tpm_candidates = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                exe = os.readlink(proc / "exe")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if exe == node_text(domain, "devices/emulator") and b"-uuid" in args:
+                i = args.index(b"-uuid")
+                if i + 1 < len(args) and args[i + 1].decode() == p["uuid"]:
+                    processes["qemu"].append((int(proc.name), args, exe))
+            if exe == "/usr/bin/swtpm" and b"--tpmstate" in args:
+                i = args.index(b"--tpmstate")
+                if i + 1 < len(args):
+                    tpm_candidates.append((int(proc.name), args, exe))
+        need(len(processes["qemu"]) == 1, "Original QEMU process identity is ambiguous")
+        qemu_args = processes["qemu"][0][1]
+        sockets = set()
+        for index, arg in enumerate(qemu_args[:-1]):
+            if arg != b"-chardev":
+                continue
+            value = qemu_args[index + 1]
+            if value.startswith(b"{"):
+                item = json.loads(value)
+                address = item.get("addr", {})
+                if item.get("backend") == "socket":
+                    if isinstance(item.get("path"), str):
+                        sockets.add(item["path"])
+                    if address.get("type") == "unix":
+                        sockets.add(address.get("path", address.get("data", {}).get("path")))
+            else:
+                item = command_options(value)
+                if "socket" in item and isinstance(item.get("path"), str):
+                    sockets.add(item["path"])
+        for entry in tpm_candidates:
+            _, args, _ = entry
+            if b"--ctrl" not in args or args.index(b"--ctrl") + 1 >= len(args):
+                continue
+            ctrl = command_options(args[args.index(b"--ctrl") + 1])
+            state = command_options(args[args.index(b"--tpmstate") + 1])
+            if ctrl.get("type") == "unixio" and ctrl.get("path") in sockets and (source or state.get("dir") == p["state"]["tpm"]["path"]):
+                processes["swtpm"].append(entry)
+        need(all(len(v) == 1 for v in processes.values()), "Current domain does not have one exact QEMU and TPM writer")
+        summary = {}
+        for kind, entries in processes.items():
+            pid, args, exe = entries[0]
+            if not source:
+                self.inspect_mounts(p, pid)
+            status = Path("/proc/" + str(pid) + "/status").read_text()
+            uids = re.search(r"^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$", status, re.M)
+            expected_uid = self.runtime["qemu_uid" if kind == "qemu" else "swtpm_uid"]
+            need(uids and all(int(x) == expected_uid for x in uids.groups()), "Guest writer runs under an unqualified identity")
+            gids = re.search(r"^Gid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$", status, re.M)
+            groups = re.search(r"^Groups:([^\n]*)$", status, re.M)
+            need(gids and all(int(x) == self.runtime[kind + "_gid"] for x in gids.groups()) and groups is not None and
+                 sorted(int(x) for x in groups.group(1).split()) == self.runtime[kind + "_groups"],
+                 "Guest writer groups differ from the qualified NFS identity")
+            if kind == "swtpm":
+                flags = command_options(args[args.index(b"--tpmstate") + 1])
+                if not source:
+                    need(flags.get("lock") in (True, "true", "1") and flags.get("fsync") in (True, "true", "1") and
+                         flags.get("backup", False) in (False, "false", "0"), "Actual TPM writer lacks current-state durability controls")
+                need(b"--tpm2" in args, "Actual emulator changed TPM generation")
+                if b"--key" in args:
+                    index = args.index(b"--key")
+                    need(index + 1 < len(args), "Original TPM key argument is incomplete")
+                    key = command_options(args[index + 1])
+                    need(set(key) == {"pwdfd", "mode"} and key["mode"] == "aes-256-cbc" and
+                         re.fullmatch(r"[0-9]+", key["pwdfd"]), "TPM encryption is not the qualified libvirt secret transport")
+                if not source:
+                    need((b"--key" in args) == bool(p["state"]["secrets"]), "Actual TPM encryption was added or removed")
+            loaded = set()
+            for row in Path("/proc/" + str(pid) + "/maps").read_text().splitlines():
+                cols = row.split(None, 5)
+                if len(cols) != 6 or "x" not in cols[1] or not cols[5].startswith("/"):
+                    continue
+                path = cols[5]
+                need(path in self.runtime["assets"], "Running writer loaded an unenrolled executable mapping")
+                if not source:
+                    need(p["state"]["guest_assets"].get(path) == self.runtime["assets"][path],
+                         "Running writer loaded code outside the original guest runtime")
+                st = os.stat(path, follow_symlinks=False)
+                major, minor = (int(x, 16) for x in cols[3].split(":"))
+                need(st.st_ino == int(cols[4]) and os.major(st.st_dev) == major and os.minor(st.st_dev) == minor and
+                     hash_file(path) == self.runtime["assets"][path], "Running asset differs from its pinned file")
+                loaded.add(path)
+            need(exe in loaded, "Actual running executable could not be verified")
+            summary[kind] = {"executable": exe, "assets": sorted(loaded)}
+        if source:
+            args = processes["swtpm"][0][1]
+            state = command_options(args[args.index(b"--tpmstate") + 1])
+            summary["source_tpm_path"] = absolute(state.get("dir"))
+            summary["source_encrypted"] = b"--key" in args
+        return summary
+
+    def capture_source(self, vid):
+        """Record actual running hardware before the original clean stop."""
+        info = self.request(vid, "MATERIAL")
+        need(info["host_id"] == self.hid and info["state"] == 3 and info["lcm_state"] == 3 and
+             not info["driver_pending"] and info["record"] is None, "Source observation requires the original unenrolled RUNNING VM")
+        p = {"vm_id": vid, "vm_stime": info["vm_stime"], "uuid": identity(info["deploy_id"])}
+        with self.lock(p):
+            dom = self.domain(p)
+            import libvirt
+            need(dom is not None and dom.state(0)[0] == libvirt.VIR_DOMAIN_RUNNING and not dom.autostart(),
+                 "Original source must be running without independent autostart")
+            raw = original_domain(dom.XMLDesc(0).encode())
+            domain = xml(raw)
+            self.inspect_runtime(p, domain, check_mounts=False)
+            runtime = self.qualified_processes(p, domain, source=True)
+            secrets = []
+            encryption = domain.findall("devices/tpm/backend/encryption")
+            need(len(encryption) <= 1 and bool(encryption) == runtime["source_encrypted"],
+                 "Actual original encryption key does not match domain metadata")
+            for element in encryption:
+                secret_uuid = identity(element.get("secret"))
+                secret = xml(self.libvirt().secretLookupByUUIDString(secret_uuid).XMLDesc(0).encode())
+                need(secret.get("ephemeral") == "no" and node_text(secret, "uuid") == secret_uuid and
+                     only(secret, "usage").attrib == {"type": "vtpm"},
+                     "Original TPM secret usage differs")
+                # Private secrets cannot be exported through virSecretGetValue.
+                # Read system libvirt's root-owned persistent store, never the
+                # consumed emulator pipe or a newly supplied replacement value.
+                secret_path = "/etc/libvirt/secrets/" + secret_uuid
+                stored = xml(read_file(secret_path + ".xml", private=True))
+                need(node_text(stored, "uuid") == secret_uuid and node_text(stored, "usage/name") == node_text(secret, "usage/name"),
+                     "Persistent original secret definition differs")
+                encoded = read_file(secret_path + ".base64", private=True, limit=8192).strip()
+                value = base64.b64decode(encoded, validate=True)
+                need(base64.b64encode(value) == encoded and 0 < len(value) <= 4096, "Original secret value is invalid")
+                custody_path = self.journal + "/original-secret-" + secret_uuid + "-" + digest(value) + ".bin"
+                try:
+                    need(read_file(custody_path, private=True, limit=4096) == value, "Original secret custody changed")
+                except FileNotFoundError:
+                    publish(custody_path, value)
+                secrets.append({"uuid": secret_uuid, "usage": node_text(secret, "usage/name"),
+                                "sha256": digest(value), "custody_path": custody_path})
+            disks = []
+            for disk in domain.findall("devices/disk"):
+                source = only(disk, "source")
+                need(disk.get("type") == "file" and set(source.attrib) == {"file"}, "Source disk is not a single file")
+                path = absolute(source.get("file"))
+                with self.daemon("qemu"):
+                    image = json.loads(run(["/usr/bin/qemu-img", "info", "--output=json", "--force-share", path]))
+                need(image.get("format") in ("raw", "qcow2") and not image.get("backing-filename") and
+                     not image.get("snapshots") and not image.get("format-specific", {}).get("data", {}).get("data-file"),
+                     "Original disk graph has unenrolled state")
+                native_mount = mount_for(path, mounts())
+                bindings = [m for m in self.runtime["mounts"] if m["path"] == native_mount["path"] and
+                            m["source"] == native_mount["source"] and m["root"] == native_mount["root"]]
+                need(len(bindings) == 1, "Original disk lacks an exact qualified native datastore")
+                disks.append({"path": path, "format": image["format"], "readonly": bool(disk.findall("readonly")),
+                              "virtual_size": integer(image["virtual-size"], 1, (1 << 63) - 1), "datastore_id": bindings[0]["datastore_id"]})
+            final = self.request(vid, "MATERIAL")
+            need(final == info and original_domain(dom.XMLDesc(0).encode()) == raw and
+                 self.qualified_processes(p, domain, source=True) == runtime,
+                 "Source changed during original hardware observation")
+            native = {k: info[k] for k in ("vm_id", "vm_stime", "uid", "gid", "vm_material_sha256", "history_sequence",
+                                         "history_stime", "datastore_id", "deploy_id")}
+            observation = {"schema": "onedrs.shared-security-source/v1", "host_id": self.hid,
+                           "host_uuid": self.host["uuid"], "host_incarnation": self.host["incarnation"],
+                           "host_boot_id": self.boot, "runtime_sha256": digest(canonical(self.runtime)),
+                           "fence_configuration_sha256": self.catalog["fence_configuration_sha256"],
+                           "native": native, "domain_base64": base64.b64encode(raw).decode(), "domain_sha256": digest(raw),
+                           "source_tpm_path": runtime["source_tpm_path"], "secrets": secrets, "disks": disks,
+                           "guest_assets": {path: self.runtime["assets"][path] for path in
+                                            sorted(set(runtime["qemu"]["assets"] + runtime["swtpm"]["assets"] + [node_text(domain, "os/loader")]))}}
+            path = self.journal + "/source-" + str(vid) + "-" + str(p["vm_stime"]) + "-" + str(info["history_sequence"]) + "-" + self.boot + ".json"
+            saved = canonical(observation) + b"\n"
+            try:
+                need(read_file(path, private=True) == saved, "Original source observation cannot be recaptured with different hardware")
+            except FileNotFoundError:
+                publish(path, saved)
+            return {"source_observation_path": path, "source_observation_sha256": digest(saved), "secret_custody": secrets}
+
+    def source_observation(self, path, expected=None):
+        need(os.path.dirname(absolute(path)) == self.journal and os.path.basename(path).startswith("source-"),
+             "Original observation must be in this source's durable journal")
+        raw = read_file(path, private=True, limit=4 << 20)
+        need(expected is None or digest(raw) == expected, "Original source observation digest changed")
+        observation = exact_json(raw, 4 << 20)
+        fields(observation, "schema host_id host_uuid host_incarnation host_boot_id runtime_sha256 fence_configuration_sha256 native domain_base64 domain_sha256 source_tpm_path secrets disks guest_assets")
+        need(observation["schema"] == "onedrs.shared-security-source/v1" and observation["host_id"] == self.hid and
+             observation["host_uuid"] == self.host["uuid"] and observation["host_incarnation"] == self.host["incarnation"] and
+             observation["host_boot_id"] == self.boot and observation["runtime_sha256"] == digest(canonical(self.runtime)) and
+             observation["fence_configuration_sha256"] == self.catalog["fence_configuration_sha256"],
+             "Original observation belongs to a different source, boot or qualified runtime")
+        domain = base64.b64decode(observation["domain_base64"], validate=True)
+        need(digest(domain) == observation["domain_sha256"] and original_domain(domain) == domain,
+             "Original source domain bytes changed")
+        return observation, digest(raw)
+
+    def prepared_domain(self, observation, p):
+        """Only host storage custody and durability policy may change."""
+        d = xml(base64.b64decode(observation["domain_base64"], validate=True))
+        osnode = only(d, "os")
+        osnode.attrib.pop("firmware", None)
+        for element in osnode.findall("firmware"):
+            osnode.remove(element)  # The actual resolved loader stays pinned.
+        nvram = only(osnode, "nvram")
+        need((nvram.text or "").strip() == p["state"]["nvram"]["source_path"] and
+             nvram.get("format", "raw") == "raw" and not list(nvram), "Original NVRAM is not the captured raw file")
+        nvram.attrib.clear(); nvram.set("format", "raw"); nvram.text = p["state"]["nvram"]["path"]
+        backend = only(d, "devices/tpm/backend")
+        need(backend.get("type") == "emulator" and backend.get("version") == "2.0", "Original TPM generation differs")
+        sources = backend.findall("source")
+        need(len(sources) <= 1 and (not sources or sources[0].attrib == {"type": "dir", "path": observation["source_tpm_path"]}),
+             "Original TPM XML differs from its actual process directory")
+        for source in sources:
+            backend.remove(source)
+        ET.SubElement(backend, "source", {"type": "dir", "path": p["state"]["tpm"]["path"]})
+        backend.attrib.update({"persistent_state": "yes", "fsync": "yes", "backup": "no"})
+        for disk in d.findall("devices/disk"):
+            driver = only(disk, "driver")
+            driver.set("error_policy", "stop"); driver.set("discard", "ignore")
+            if not disk.findall("readonly"):
+                driver.set("cache", "directsync")
+        for interface in d.findall("devices/interface"):
+            for target in interface.findall("target"):
+                interface.remove(target)  # Host tap names are allocated locally.
+        cpu = only(d, "cpu")
+        need(cpu.get("mode") == "custom" and cpu.get("match", "exact") == "exact", "Original concrete CPU profile required")
+        cpu.set("match", "exact"); cpu.set("check", "full")
+        metadata = d.findall("metadata")
+        need(len(metadata) <= 1 and not d.findall("metadata/{" + NAMESPACE + "}custody"), "Original domain already has custody metadata")
+        metadata = metadata[0] if metadata else ET.SubElement(d, "metadata")
+        ET.SubElement(metadata, "{" + NAMESPACE + "}custody", {"enrollment": p["enrollment_id"], "generation": p["state_generation"]})
+        return ET.tostring(d, encoding="utf-8")
+
+    def prepare_profile(self, observation_path, specification, output):
+        observation, observation_sha = self.source_observation(observation_path)
+        spec = exact_json(read_file(specification, limit=1 << 20, private=True))
+        fields(spec, "schema host_ids nvram_path tpm_path nvram_maximum_bytes secrets")
+        need(spec["schema"] == "onedrs.shared-security-enrollment-input/v1" and
+             isinstance(spec["host_ids"], list) and spec["host_ids"] == sorted(set(spec["host_ids"])) and self.hid in spec["host_ids"],
+             "Enrollment input needs explicit qualified hosts")
+        for hid in spec["host_ids"]:
+            integer(hid)
+            need(len([h for h in self.catalog["hosts"] if h["id"] == hid]) == 1, "Target is outside qualified host catalog")
+        need([{k: s[k] for k in ("uuid", "usage", "sha256")} for s in spec["secrets"]] ==
+             [{k: s[k] for k in ("uuid", "usage", "sha256")} for s in observation["secrets"]],
+             "Enrollment cannot replace original TPM secret identity or value")
+        native = observation["native"]
+        enrollment = digest(canonical({"observation_sha256": observation_sha, "input": spec}))
+        domain = xml(base64.b64decode(observation["domain_base64"], validate=True))
+        p = {k: native[k] for k in ("vm_id", "vm_stime", "uid", "gid", "vm_material_sha256", "datastore_id")}
+        p.update({"uuid": native["deploy_id"], "source_host_id": self.hid, "source_history_sequence": native["history_sequence"],
+                  "enrollment_id": enrollment, "state_generation": digest(("onedrs-current-state:" + enrollment).encode()),
+                  "host_ids": spec["host_ids"], "state": {
+                      "nvram": {"path": absolute(spec["nvram_path"]), "source_path": node_text(domain, "os/nvram"),
+                                "format": "raw", "maximum_bytes": integer(spec["nvram_maximum_bytes"], 1, MAX_STATE)},
+                      "tpm": {"path": absolute(spec["tpm_path"]), "source_path": observation["source_tpm_path"]},
+                      "disks": observation["disks"], "secrets": spec["secrets"], "guest_assets": observation["guest_assets"],
+                      "source_domain_sha256": observation["domain_sha256"],
+                      "source_observation_path": observation_path, "source_observation_sha256": observation_sha}})
+        raw = self.prepared_domain(observation, p)
+        self.validate_domain(p, xml(raw))
+        self.inspect_mounts(p)
+        for secret in p["state"]["secrets"]:
+            need(digest(read_file(secret["path"], private=True, limit=4096)) == secret["sha256"], "Custodied original secret differs")
+        p["domain_base64"] = base64.b64encode(raw).decode(); p["domain_sha256"] = digest(raw)
+        publish(output, canonical(p) + b"\n")
+        return {"profile_path": output, "profile_sha256": digest(canonical(p))}
+
+    def verify_live(self, p, expected, dom):
+        actual = xml(dom.XMLDesc(0).encode())
+        need(dom.UUIDString() == p["uuid"] and dom.name() == "one-" + str(p["vm_id"]), "Running domain identity differs")
+        # Libvirt may append addresses, aliases and generated device details.
+        # Every explicitly enrolled element/attribute must remain exact; extra
+        # state-bearing devices and firmware/CPU choices are independently closed.
+        def contains(want, got):
+            need(want.tag == got.tag and all(got.get(k) == v for k, v in want.attrib.items()) and
+                 (want.text or "").strip() == (got.text or "").strip(), "Actual domain changed an enrolled hardware field")
+            by_tag = {}
+            for child in got:
+                by_tag.setdefault(child.tag, []).append(child)
+            offsets = {}
+            for child in want:
+                index = offsets.get(child.tag, 0)
+                options = by_tag.get(child.tag, [])
+                need(index < len(options), "Actual domain omitted an enrolled hardware element")
+                contains(child, options[index]); offsets[child.tag] = index + 1
+        contains(expected, actual)
+        for tag in ("disk", "tpm", "filesystem", "hostdev", "nvram", "interface", "controller"):
+            need(len(actual.findall("devices/" + tag)) == len(expected.findall("devices/" + tag)),
+                 "Actual domain added a device outside its original identity")
+        need(len(actual.findall("os/loader")) == 1 and len(actual.findall("os/nvram")) == 1 and
+             len(actual.findall("cpu")) == 1, "Actual security profile is ambiguous")
+        processes = self.qualified_processes(p, expected)
+        return digest(canonical({"profile_sha256": digest(canonical(p)), "host_id": self.hid,
+                                 "host_boot_id": self.boot, "processes": processes}))
+
+    def authorize(self, p, journal):
+        reply = self.request(p, "AUTHORIZE", journal["history_sequence"], journal["driver_token"])
+        need(reply["host_id"] == self.hid and reply["driver_pending"] is True and
+             reply["driver_token"] == journal["driver_token"] and reply["expires_at"] > int(time.time()),
+             "Original native authorization expired or changed")
+        return reply["expires_at"]
+
+    def boot(self, vid, deployment):
+        p, raw, domain = self.profile(vid)
+        need(read_file(deployment, owners=(0, self.runtime["opennebula_uid"]), limit=MAX_XML) == raw,
+             "Native deployment differs from the protected original domain")
+        with self.lock(p):
+            self.inspect_runtime(p, domain)
+            info = self.request(p, "INFO")
+            need(info["host_id"] == self.hid and info["driver_pending"] is True and info["record"] is not None,
+                 "Native boot has no original pending request and enrollment")
+            token = hex64(info["driver_token"])
+            journal = self.journal_read(p, token)
+            if journal is None:
+                self.no_writers(p)
+                files = self.inspect_files(p)
+                if not info["record"]["attempts"]:
+                    need(self.hid == p["source_host_id"] and self.boot == info["record"]["enrollment_boot_id"],
+                         "First boot is not on the original enrolled source boot")
+                    enrollment = exact_json(read_file(self.enrollment_path(p), private=True))
+                    need(digest(canonical(enrollment["evidence"])) == enrollment["evidence_sha256"] ==
+                         info["record"]["enrollment_evidence_sha256"] and
+                         all(files[key] == enrollment["evidence"][key] for key in ("nvram_sha256", "tpm_sha256")),
+                         "First boot no longer consumes the original enrolled current state")
+                journal = {"schema": "onedrs.shared-security-attempt/v1", "catalog_sha256": self.pin,
+                           "profile_sha256": digest(canonical(p)), "host_id": self.hid, "host_boot_id": self.boot,
+                           "vm_id": vid, "vm_stime": p["vm_stime"], "history_sequence": info["history_sequence"],
+                           "driver_token": token, "phase": "INTENT", "evidence_sha256": digest(canonical(files))}
+                self.journal_write(journal, False)
+            need(journal["history_sequence"] == info["history_sequence"] and journal["phase"] != "STOPPED",
+                 "Original host attempt is already closed or has a different history")
+            attempts = info["record"]["attempts"]
+            found = [a for a in attempts if a["driver_token"] == token]
+            if not found:
+                need(journal["phase"] == "INTENT", "Start was attempted without an acknowledged native owner")
+                info = self.request(p, "BEGIN", journal["history_sequence"], token)
+            else:
+                need(len(found) == 1 and found[0] == attempts[-1] and found[0]["host_id"] == self.hid and
+                     found[0]["host_boot_id"] == self.boot, "Original native attempt is not the current owner")
+            if journal["phase"] == "INTENT":
+                self.no_writers(p)
+                need(digest(canonical(self.inspect_files(p))) == journal["evidence_sha256"],
+                     "Current state changed after the original boot intent")
+                self.install_secrets(p)
+                deadline = self.authorize(p, journal)
+                journal["phase"] = "CREATE_ATTEMPTED"
+                self.journal_write(journal, True)
+                need(int(time.time()) < deadline, "Authorization expired before original create")
+                import libvirt
+                self.libvirt().createXML(raw.decode(), libvirt.VIR_DOMAIN_START_PAUSED | libvirt.VIR_DOMAIN_START_VALIDATE)
+            dom = self.domain(p)
+            need(dom is not None and dom.isActive(), "Original create outcome is unresolved; it will not be replayed")
+            import libvirt
+            state, _ = dom.state(0)
+            need(state in (libvirt.VIR_DOMAIN_PAUSED, libvirt.VIR_DOMAIN_RUNNING), "Original domain is not paused or running")
+            evidence = self.verify_live(p, domain, dom)
+            if journal["phase"] == "CREATE_ATTEMPTED":
+                need(state == libvirt.VIR_DOMAIN_PAUSED, "Unacknowledged create is not paused")
+                journal["phase"] = "PAUSED_VERIFIED"
+                journal["evidence_sha256"] = evidence
+                self.journal_write(journal, True)
+            if journal["phase"] == "PAUSED_VERIFIED":
+                need(state == libvirt.VIR_DOMAIN_PAUSED and journal["evidence_sha256"] == evidence,
+                     "Verified paused state changed")
+                deadline = self.authorize(p, journal)
+                journal["phase"] = "RESUME_ATTEMPTED"
+                self.journal_write(journal, True)
+                need(int(time.time()) < deadline, "Authorization expired before original resume")
+                dom.resume()
+            state, _ = dom.state(0)
+            need(state == libvirt.VIR_DOMAIN_RUNNING and journal["phase"] in ("RESUME_ATTEMPTED", "RUNNING"),
+                 "Original resume outcome is unresolved; it will not be replayed")
+            evidence = self.verify_live(p, domain, dom)
+            need(journal["evidence_sha256"] == evidence, "Current runtime differs from paused verification")
+            self.request(p, "RUNNING", journal["history_sequence"], token, evidence)
+            if journal["phase"] != "RUNNING":
+                journal["phase"] = "RUNNING"
+                self.journal_write(journal, True)
+            return p["uuid"]
+
+    def enrollment_path(self, p):
+        return self.journal + "/enrollment-" + p["enrollment_id"] + ".json"
+
+    def enroll(self, vid):
+        p, _, domain = self.profile(vid)
+        need(self.hid == p["source_host_id"], "Only the original source can enroll current state")
+        with self.lock(p):
+            self.inspect_runtime(p, domain)
+            info = self.request(p, "INFO")
+            need(info["host_id"] == self.hid and info["history_sequence"] == p["source_history_sequence"] and
+                 info["state"] == 8 and info["lcm_state"] == 0 and not info["driver_pending"] and
+                 info["deploy_id"] == p["uuid"] and info["vm_material_sha256"] == p["vm_material_sha256"],
+                 "Enrollment requires the original native POWEROFF history")
+            path = self.enrollment_path(p)
+            if info["record"] is not None:
+                saved = exact_json(read_file(path, private=True))
+                need(saved["evidence_sha256"] == info["record"]["enrollment_evidence_sha256"] and
+                     not info["record"]["attempts"], "Original enrollment already has a writer or a different receipt")
+                return info
+            self.no_writers(p, original=True)
+            owners = self.owners()
+            state = p["state"]
+            observation, _ = self.source_observation(state["source_observation_path"], state["source_observation_sha256"])
+            need(observation["domain_sha256"] == state["source_domain_sha256"] and
+                 all(observation["native"][key] == info[key] for key in ("vm_id", "vm_stime", "uid", "gid",
+                     "vm_material_sha256", "history_sequence", "history_stime", "datastore_id", "deploy_id")) and
+                 observation["source_tpm_path"] == state["tpm"]["source_path"] and observation["disks"] == state["disks"] and
+                 observation["guest_assets"] == state["guest_assets"] and
+                 [{k: s[k] for k in ("uuid", "usage", "sha256")} for s in observation["secrets"]] ==
+                 [{k: s[k] for k in ("uuid", "usage", "sha256")} for s in state["secrets"]] and
+                 self.prepared_domain(observation, p) == base64.b64decode(p["domain_base64"], validate=True),
+                 "Enrollment changed the observed original identity, hardware or native history")
+            dom = self.domain(p)
+            need(dom is None or digest(original_domain(dom.XMLDesc(0).encode())) == state["source_domain_sha256"],
+                 "Stopped original domain differs from the enrolled runtime")
+            with self.daemon("qemu"):
+                nv = read_file(state["nvram"]["source_path"], owners=owners, limit=state["nvram"]["maximum_bytes"])
+            source_tpm = state["tpm"]["source_path"] + "/tpm2-00.permall"
+            with self.daemon("swtpm"):
+                tpm = read_file(source_tpm, owners=owners, limit=MAX_STATE)
+                need(set(os.listdir(state["tpm"]["source_path"])) <= {"tpm2-00.permall", ".lock"},
+                     "Original TPM directory has unresolved volatile, backup or temporary state")
+            evidence = {"schema": "onedrs.shared-security-enrollment/v1", "catalog_sha256": self.pin,
+                        "profile_sha256": digest(canonical(p)), "host_id": self.hid, "host_boot_id": self.boot,
+                        "vm_id": vid, "vm_stime": p["vm_stime"], "history_sequence": p["source_history_sequence"],
+                        "state_generation": p["state_generation"], "source_observation_sha256": state["source_observation_sha256"],
+                        "nvram_sha256": digest(nv), "tpm_sha256": digest(tpm)}
+            try:
+                prior = exact_json(read_file(path, private=True))
+                need(prior["evidence"] == evidence, "Original enrollment intent changed; no recapture is permitted")
+            except FileNotFoundError:
+                publish(path, canonical({"evidence": evidence, "evidence_sha256": digest(canonical(evidence))}) + b"\n")
+            self.copy_current(state["nvram"]["path"], nv, "qemu")
+            self.copy_current(state["tpm"]["path"] + "/tpm2-00.permall", tpm, "swtpm")
+            self.inspect_files(p)
+            self.sync_state(p)
+            self.no_writers(p, original=True)
+            with self.daemon("qemu"):
+                need(read_file(state["nvram"]["source_path"], owners=owners, limit=state["nvram"]["maximum_bytes"]) == nv,
+                     "Original NVRAM changed during enrollment")
+            with self.daemon("swtpm"):
+                need(read_file(source_tpm, owners=owners, limit=MAX_STATE) == tpm, "Original TPM state changed during enrollment")
+            return self.request(p, "ENROLL", p["source_history_sequence"], evidence=digest(canonical(evidence)))
+
+    def copy_current(self, target, data, kind):
+        """All NFS directories are preprovisioned by the storage authority.
+
+        Create as the enrolled daemon UID so root_squash is never bypassed.
+        A prior interrupted copy is reusable only when its exact bytes match.
+        """
+        parent, name = os.path.dirname(target), os.path.basename(target)
+        temporary = ".onedrs-enroll-" + digest(data) + "-" + name
+        with self.daemon(kind):
+            fd = open_path(parent, owners=self.owners(), directory=True)
+            try:
+                need(os.fstat(fd).st_uid == self.runtime[kind + "_uid"], "State directory has the wrong daemon owner")
+                try:
+                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if current.st_nlink == 2:
+                        prepared = os.stat(temporary, dir_fd=fd, follow_symlinks=False)
+                        need(stat.S_ISREG(current.st_mode) and current.st_uid == self.runtime[kind + "_uid"] and
+                             (current.st_dev, current.st_ino) == (prepared.st_dev, prepared.st_ino),
+                             "Current state has a link outside the original prepared enrollment")
+                        os.unlink(temporary, dir_fd=fd)
+                        os.fsync(fd)
+                    need(read_file(target, owners=self.owners(), limit=len(data)) == data, "Existing shared state cannot be replaced")
+                    os.fsync(fd)
+                    return
+                except FileNotFoundError:
+                    pass  # Only an unacknowledged original enrollment creates state.
+                out = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=fd)
+                try:
+                    st = os.fstat(out)
+                    need(stat.S_ISREG(st.st_mode) and st.st_uid == self.runtime[kind + "_uid"] and
+                         st.st_nlink == 1 and st.st_mode & 0o077 == 0 and st.st_size <= len(data),
+                         "Original prepared enrollment copy has different custody")
+                    # The native ENROLL has not been acknowledged and the source
+                    # is stopped. Only this deterministic original temporary is
+                    # repaired; the named current state is never overwritten.
+                    os.ftruncate(out, 0)
+                    with os.fdopen(os.dup(out), "wb") as stream:
+                        stream.write(data); stream.flush()
+                    os.fsync(out)
+                    # NFSv4 has no portable RENAME_NOREPLACE operation. A
+                    # no-clobber link is durable before removing its one known
+                    # original temporary. The exact inode pair above reconciles
+                    # a crash in that window without replacing current state.
+                    os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                    os.fsync(fd)
+                    os.unlink(temporary, dir_fd=fd)
+                    os.fsync(fd)
+                finally:
+                    os.close(out)
+                need(read_file(target, owners=self.owners(), limit=len(data)) == data, "Published current-state copy differs")
+            finally:
+                os.close(fd)
+
+    def sync_state(self, p):
+        owners = self.owners()
+        for path, _ in self.state_paths(p):
+            kind = "swtpm" if path.endswith("/tpm2-00.permall") else "qemu"
+            with self.daemon(kind):
+                fd = open_path(path, owners=owners)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                sync_directory(os.path.dirname(path), owners)
+
+    def stopped(self, vid, token):
+        p, _, _ = self.profile(vid)
+        with self.lock(p):
+            journal = self.journal_read(p, hex64(token))
+            need(journal is not None, "Original local writer journal is absent")
+            self.inspect_mounts(p)
+            self.no_writers(p)
+            self.sync_state(p)
+            self.no_writers(p)
+            evidence = digest(canonical({"profile_sha256": digest(canonical(p)), "host_boot_id": self.boot,
+                                         "driver_token": token, "closed_files": self.inspect_files(p)}))
+            result = self.request(p, "STOPPED", journal["history_sequence"], token, evidence)
+            if journal["phase"] != "STOPPED":
+                journal["phase"] = "STOPPED"
+                self.journal_write(journal, True)
+            return result
+
+    def observed_running(self, vid, token):
+        p, _, domain = self.profile(vid)
+        with self.lock(p):
+            journal = self.journal_read(p, hex64(token))
+            need(journal is not None and journal["phase"] in ("RESUME_ATTEMPTED", "RUNNING"),
+                 "Running reconciliation needs the original durable resume attempt")
+            self.inspect_runtime(p, domain)
+            dom = self.domain(p)
+            import libvirt
+            need(dom is not None and dom.state(0)[0] == libvirt.VIR_DOMAIN_RUNNING, "Original runtime is not running")
+            evidence = self.verify_live(p, domain, dom)
+            need(evidence == journal["evidence_sha256"], "Original verified runtime changed")
+            result = self.request(p, "OBSERVE_RUNNING", journal["history_sequence"], token, evidence)
+            journal["phase"] = "RUNNING"
+            self.journal_write(journal, True)
+            return result
+
+    def abort_start(self, vid, token):
+        """Explicit original-attempt stop; never restore or replay a start."""
+        p, _, domain = self.profile(vid)
+        with self.lock(p):
+            token = hex64(token)
+            journal = self.journal_read(p, token)
+            need(journal is not None, "Original start journal is absent")
+            info = self.request(p, "INFO")
+            record = info["record"]
+            need(record is not None and record["attempts"], "Original native writer attempt is absent")
+            owner = record["attempts"][-1]
+            need(owner["driver_token"] == token and owner["host_id"] == self.hid and owner["host_boot_id"] == self.boot and
+                 owner["phase"] != "EXCLUDED" and info["host_id"] == self.hid and
+                 owner["current_sequence"] == info["history_sequence"], "Original writer is no longer owned by this host")
+            dom = self.domain(p)
+            if journal["phase"] not in ("ABORT_ATTEMPTED", "STOPPED"):
+                journal["phase"] = "ABORT_ATTEMPTED"
+                self.journal_write(journal, True)
+                if dom is not None and dom.isActive():
+                    # A lost destroy response is reconciled by actual process
+                    # closure. This same native libvirt operation is not replayed.
+                    dom.destroyFlags(0)
+            # Libvirt may have lost a transient definition while a helper still
+            # exists. Identify only this original UUID/directory and signal its
+            # pinned executable once through a pidfd, avoiding PID reuse.
+            for kind in ("qemu", "swtpm"):
+                executable = node_text(domain, "devices/emulator") if kind == "qemu" else "/usr/bin/swtpm"
+                need(executable in self.runtime["assets"] and hash_file(executable) == self.runtime["assets"][executable],
+                     "Original writer executable changed before abort")
+                matches = []
+                for proc in Path("/proc").iterdir():
+                    if not proc.name.isdigit():
+                        continue
+                    try:
+                        args = (proc / "cmdline").read_bytes().split(b"\0")
+                        if os.readlink(proc / "exe") != executable:
+                            continue
+                        match = False
+                        if kind == "qemu" and b"-uuid" in args and args.index(b"-uuid") + 1 < len(args):
+                            match = args[args.index(b"-uuid") + 1] == p["uuid"].encode()
+                        if kind == "swtpm" and b"--tpmstate" in args and args.index(b"--tpmstate") + 1 < len(args):
+                            match = command_options(args[args.index(b"--tpmstate") + 1]).get("dir") == p["state"]["tpm"]["path"]
+                        if match:
+                            status = (proc / "status").read_text()
+                            uids = re.search(r"^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$", status, re.M)
+                            need(uids and all(int(x) == self.runtime[kind + "_uid"] for x in uids.groups()),
+                                 "Original writer identity changed before abort")
+                            start = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                            matches.append((int(proc.name), start))
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                need(len(matches) <= 1, "Original writer process identity is ambiguous")
+                if not matches:
+                    continue
+                pid, start = matches[0]
+                intent_path = self.journal_path(p, token) + ".abort-" + kind
+                intent = {"driver_token": token, "host_boot_id": self.boot, "uuid": p["uuid"], "kind": kind,
+                          "pid": pid, "start_ticks": start, "executable_sha256": self.runtime["assets"][executable]}
+                try:
+                    need(exact_json(read_file(intent_path, private=True)) == intent,
+                         "Another process replaced an already attempted original abort")
+                except FileNotFoundError:
+                    descriptor = os.pidfd_open(pid, 0)
+                    try:
+                        current_start = Path("/proc/" + str(pid) + "/stat").read_text().rsplit(")", 1)[1].split()[19]
+                        need(current_start == start, "Original process changed before pidfd abort")
+                        publish(intent_path, canonical(intent) + b"\n")
+                        signal.pidfd_send_signal(descriptor, signal.SIGTERM, None, 0)
+                    finally:
+                        os.close(descriptor)
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    self.no_writers(p)
+                    break
+                except Refused:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+        # Reacquire the VM lock and re-read the original journal; no new start
+        # is permitted from ABORT_ATTEMPTED while the closed record is published.
+        return self.stopped(vid, token)
+
+    def stopped_uuid(self, guest_uuid):
+        identity(guest_uuid)
+        matches = [p for p in self.catalog["vms"] if p["uuid"] == guest_uuid]
+        need(len(matches) <= 1, "Guest UUID is ambiguous")
+        if not matches:
+            return {"enrolled": False}
+        p, _, _ = self.profile(matches[0]["vm_id"])
+        info = self.request(p, "INFO")
+        record = info["record"]
+        if record is None or not record["attempts"]:
+            need(self.hid == p["source_host_id"], "Only the original source can close a pre-enrollment stop")
+            self.no_writers(p, original=True)
+            return {"enrolled": record is not None, "writer_started": False}
+        original = record["attempts"][-1]
+        need(original["host_id"] == self.hid and original["host_boot_id"] == self.boot and
+             original["phase"] != "EXCLUDED", "This host no longer owns the original writer")
+        return self.stopped(p["vm_id"], original["driver_token"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("info", "material", "capture-source", "enroll", "inspect"):
+        item = sub.add_parser(action)
+        item.add_argument("vm_id", type=int)
+    boot = sub.add_parser("boot")
+    boot.add_argument("vm_id", type=int)
+    boot.add_argument("deployment")
+    for action in ("observe-stopped", "observe-running", "abort-start"):
+        observed = sub.add_parser(action)
+        observed.add_argument("vm_id", type=int)
+        observed.add_argument("driver_token")
+    by_uuid = sub.add_parser("observe-stopped-uuid")
+    by_uuid.add_argument("uuid")
+    prepare = sub.add_parser("prepare-profile")
+    prepare.add_argument("observation")
+    prepare.add_argument("specification")
+    prepare.add_argument("output")
+    args = parser.parse_args()
+    if hasattr(args, "vm_id"):
+        integer(args.vm_id)
+    def deadline_expired(signum, frame):
+        raise Refused("Host operation deadline expired; reconcile its original attempt")
+    signal.signal(signal.SIGALRM, deadline_expired)
+    signal.alarm(180)
+    authority = Authority()
+    if args.action == "boot":
+        print(authority.boot(args.vm_id, absolute(args.deployment)))
+        return
+    if args.action == "observe-stopped-uuid":
+        result = authority.stopped_uuid(args.uuid)
+    elif args.action == "prepare-profile":
+        result = authority.prepare_profile(absolute(args.observation), absolute(args.specification), absolute(args.output))
+    elif args.action == "capture-source":
+        result = authority.capture_source(args.vm_id)
+    elif args.action == "material":
+        result = authority.request(args.vm_id, "MATERIAL")
+    elif args.action == "info":
+        result = authority.request(authority.profile(args.vm_id)[0], "INFO")
+    elif args.action == "enroll":
+        result = authority.enroll(args.vm_id)
+    elif args.action == "observe-stopped":
+        result = authority.stopped(args.vm_id, args.driver_token)
+    elif args.action == "observe-running":
+        result = authority.observed_running(args.vm_id, args.driver_token)
+    elif args.action == "abort-start":
+        result = authority.abort_start(args.vm_id, args.driver_token)
+    else:
+        p, _, domain = authority.profile(args.vm_id)
+        authority.inspect_runtime(p, domain)
+        result = {"profile_sha256": digest(canonical(p)), "current_files": authority.inspect_files(p)}
+    print(canonical(result).decode())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        # Secret bytes, credentials and native fault payloads are never logged.
+        detail = str(error) if isinstance(error, Refused) else type(error).__name__
+        print("OneDRS shared-state operation refused: " + detail, file=sys.stderr)
+        sys.exit(1)

@@ -209,4 +209,13 @@ public:
     void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
 };
 
+class HostSharedSecurityXRPC : public RequestXRPC, public HostAPI
+{
+public:
+    HostSharedSecurityXRPC() :
+        RequestXRPC("one.host.onedrssecurestate", "Native shared current-state custody", "A:siiss"),
+        HostAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
+};
+
 #endif

@@ -7,6 +7,7 @@
 #include "Plan.h"
 #include "RaftManager.h"
 #include "NativeDriverRequest.h"
+#include "OneDRSNativeContext.h"
 #include "VirtualMachine.h"
 #include "Host.h"
 #include "SqlDB.h"
@@ -1624,6 +1625,54 @@ bool persist_move_journal(int vm_id, const std::string& archive_nonce,
         return false;
     }
     return true;
+}
+
+bool persist_shared_security(const VirtualMachine& vm, const std::string& expected,
+                             const std::string& body, bool boot_transition,
+                             std::string& error)
+{
+    if (vm.get_oid() < 0 || vm.get_stime() <= 0 || body.empty() ||
+        body.size() > 2 * 1024 * 1024 || expected.size() > 2 * 1024 * 1024)
+    { error = "Invalid native shared-state record bound"; return false; }
+    MutationScope scope;
+    if (!scope.ready()) { error = "Native material authority is unresolved"; return false; }
+    bool owned = false;
+    if (boot_transition)
+    {
+        if (!vm.driver_request_pending() || vm.driver_request().operation != "DEPLOY" ||
+            vm.driver_request().owner != one_drs_driver::instance())
+        { error = "Shared-state transition lacks the original current driver request"; return false; }
+        if (vm.capacity_enforced() && !vm.plan_action_generation().empty())
+        {
+            Context context;
+            if (!context_from_history(vm, Transition::DISPATCH, context, error) ||
+                continue_dispatch(context, error) != OK) return false;
+            const auto tx = outer();
+            owned = tx && same_action(tx->state, context) && tx->state.lease_state == "ACTIVE";
+            if (!owned) { error = "Shared-state transition does not own the active native action"; return false; }
+        }
+    }
+    const auto name = "ONE_DRS_SHARED_SECURITY_V1_" + std::to_string(vm.get_oid()) + '_' + std::to_string(vm.get_stime());
+    auto& nd = Nebula::instance();
+    std::string actual;
+    if (nd.select_sys_attribute(name, actual) != 0 || actual != expected)
+    { error = "Native shared-state previous-body comparison failed"; return false; }
+    if (!material_begin("ONE_DRS_SHARED_SECURITY", vm.get_oid(), owned))
+    { error = "Shared-state material publication refused"; return false; }
+    int rc;
+    {
+        // Only the generated key and already-validated canonical body are
+        // written. Generic SystemDB writes retain their conservative boundary.
+        Bypass exact_custody_write;
+        rc = expected.empty() ? nd.insert_sys_attribute(name, body, error) : nd.update_sys_attribute(name, body, error);
+    }
+    if (rc != 0 || nd.select_sys_attribute(name, actual) != 0 || actual != body)
+    {
+        poisoned = true;
+        error = "Native shared-state persistence is uncertain; reconcile the original attempt";
+        scope.finish(-1); return false;
+    }
+    return scope.finish(0) == 0;
 }
 }
 

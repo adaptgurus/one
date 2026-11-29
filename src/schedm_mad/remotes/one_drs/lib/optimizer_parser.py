@@ -245,6 +245,8 @@ class OptimizerParser:
         hosts, requirements, policy, groups, background, recovery, degraded = self._reserve_state
         if self._reserve_input.binding.resource_id != plan.id:
             raise ValueError("Native reserve proof resource differs from emitted plan")
+        if any(action.vm_id in self._reserve_input.live_pinned_ids for action in plan.action):
+            raise ValueError("Serialized action moves an enrolled current-state resident")
         if not policy.enabled:
             # Correlate and consume this native input without claiming a
             # reserve proof. Explicit native NO remains ordinary unprotected
@@ -254,6 +256,7 @@ class OptimizerParser:
         protection, digest = validate_outcome(
             plan, current_placement, proposed_placement, hosts, requirements, policy, groups,
             background_ids=background, recovery_ids=recovery, degraded_recovery=degraded,
+            live_pinned_ids=self._reserve_input.live_pinned_ids,
             stranded=self._reserve_input.stranded,
         )
         return AdmissionProof(self._reserve_input.binding, protection, digest, len(plan.action), qualification)
@@ -577,6 +580,10 @@ class OptimizerParser:
         )
 
         fixed_residents = set()
+        if self._reserve_input is not None:
+            # Live pinning does not erase qualified crash-recovery destinations
+            # from the independent resilience requirement map captured above.
+            fixed_residents.update(self._reserve_input.live_pinned_ids)
         if self._reserve_input is not None and self.mode.upper() == "PLACE":
             fixed_residents.update(self._reserve_input.background_ids)
             if production_only and self._reserve_input.recovery_only:

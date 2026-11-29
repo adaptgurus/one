@@ -33,7 +33,19 @@ VMDIR="$(/var/tmp/one/vgpu "DATASTORE" "$deploy_id")"
 # Back up vTPM directory from libvirt to /tpm in VM dir
 #---------------------------------------------------------------------------
 domxml="$(virsh --connect $LIBVIRT_URI dumpxml "$deploy_id")"
-if echo "$domxml" | "$XPATH" -t '/domain/devices/tpm/backend[@type="emulator"]' > /dev/null 2>&1; then
+shared_security=false
+if [[ "$domxml" == *'urn:layersentry:onedrs:shared-security:1'* ]]; then
+    shared_security=true
+fi
+
+acknowledge_shared_stop()
+{
+    if $shared_security || [ -f /etc/one/onedrs-shared-security-host.json ]; then
+        sudo -n /usr/libexec/onedrs-shared-security observe-stopped-uuid "$deploy_id" >/dev/null || return 1
+    fi
+}
+
+if ! $shared_security && echo "$domxml" | "$XPATH" -t '/domain/devices/tpm/backend[@type="emulator"]' > /dev/null 2>&1; then
     DOM_UUID=$(echo "$domxml" | "$XPATH" '/domain/uuid')
     (sudo -l | grep -q vtpm_setup) && sudo /var/tmp/one/vtpm_setup backup "$DOM_UUID" "$VMDIR"
 fi
@@ -41,7 +53,10 @@ fi
 shutdown_command="virsh --connect $LIBVIRT_URI shutdown $deploy_id"
 
 # Check if the domain is already shutdown
-virsh --connect $LIBVIRT_URI --readonly dominfo $deploy_id > /dev/null 2>&1 || exit 0
+if ! virsh --connect $LIBVIRT_URI --readonly dominfo "$deploy_id" > /dev/null 2>&1; then
+    acknowledge_shared_stop || exit 1
+    exit 0
+fi
 
 #If VM does not have ACPI enabled do not try to use it, destroy instead shutdown
 if [ "x$CANCEL_NO_ACPI" = "xyes" ]; then
@@ -84,6 +99,11 @@ retry $TIMEOUT monitor
 
 force_shutdown "$deploy_id" \
     "virsh --connect $LIBVIRT_URI destroy $deploy_id"
+
+acknowledge_shared_stop || {
+    error_message "Original shared-state writer closure is unresolved"
+    exit 1
+}
 
 # Destroy vGPU. Only if supported by node
 (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$VMDIR/vm.xml"

@@ -18,7 +18,7 @@
 class Sudoers
 
     NODECMDS = [:NET, :NETNS, :OVS, :LVM, :LXC, :MEM, :VGPU, :VTPM, :NFS, :SCSI, :FABRIC,
-                :FS]
+                :FS, :ONEDRS_CUSTODY]
 
     attr_accessor :cmds
 
@@ -89,6 +89,8 @@ class Sudoers
             :MEM => ['sysctl vm.drop_caches=3 vm.compact_memory=1'],
             :VGPU => ['sudo', '/var/tmp/one/vgpu'],
             :VTPM => ['sudo', '/var/tmp/one/vtpm_setup'],
+            :ONEDRS_CUSTODY => ['/usr/libexec/onedrs-shared-security boot *',
+                               '/usr/libexec/onedrs-shared-security observe-stopped-uuid *'],
             :NFS => ['mount', 'umount', '/usr/bin/sed -i -f /proc/self/fd/0 /etc/fstab'],
             :SCSI => [
                 'blockdev',

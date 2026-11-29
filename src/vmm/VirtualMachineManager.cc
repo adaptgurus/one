@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSSharedSecurity.h"
 #include "VirtualMachineManager.h"
 #include "NebulaLog.h"
 #include "XenDriver.h"
@@ -338,6 +339,14 @@ static int do_context_command(VirtualMachine * vm, const string& password,
 {
     prolog_cmd = "";
     disk_path  = "";
+
+    std::string domain, custody_error;
+    const auto custody = one_drs_shared_security::deployment(*vm, domain, custody_error);
+    if (custody == one_drs_shared_security::INVALID)
+    { vm->log("VMM", Log::ERROR, custody_error); return -1; }
+    // The captured context ISO is part of the fixed disk graph. Rebuilding it
+    // here would modify the enrolled guest media after preboot validation.
+    if (custody == one_drs_shared_security::PRESENT) return 0;
 
     ostringstream os;
 
@@ -1441,6 +1450,14 @@ void VirtualMachineManager::trigger_attach(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "ATTACH", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_attach_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1577,6 +1594,14 @@ void VirtualMachineManager::trigger_detach(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "DETACH", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_detach_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1677,6 +1702,14 @@ void VirtualMachineManager::trigger_snapshot_create(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "SNAPSHOT_CREATE", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_snapshot_create_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1750,6 +1783,14 @@ void VirtualMachineManager::trigger_snapshot_revert(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "SNAPSHOT_REVERT", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_snapshot_revert_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1820,6 +1861,14 @@ void VirtualMachineManager::trigger_snapshot_delete(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "SNAPSHOT_DELETE", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_snapshot_delete_failure(vid);
             return;
         }
 
@@ -1904,6 +1953,14 @@ void VirtualMachineManager::trigger_disk_snapshot_create(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "DISK_SNAPSHOT_CREATE", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_disk_snapshot_failure(vid);
             return;
         }
 
@@ -2013,6 +2070,14 @@ void VirtualMachineManager::trigger_disk_resize(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "DISK_RESIZE", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_disk_resize_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -2119,6 +2184,14 @@ void VirtualMachineManager::trigger_update_conf(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "UPDATE_CONF", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_update_conf_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             os << "update_conf_action, VM has no history";
@@ -2210,6 +2283,14 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "ATTACH_NIC", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_attach_nic_failure(vid);
             return;
         }
 
@@ -2314,6 +2395,14 @@ void VirtualMachineManager::trigger_detach_nic(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "DETACH_NIC", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_detach_nic_failure(vid);
             return;
         }
 
@@ -2483,6 +2572,14 @@ void VirtualMachineManager::trigger_resize(int vid)
             return;
         }
 
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "RESIZE", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_resize_failure(vid);
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -2551,6 +2648,14 @@ void VirtualMachineManager::trigger_backup(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+
+        std::string shared_state_error;
+        if (!one_drs_shared_security::action_allowed(*vm, "BACKUP", shared_state_error))
+        {
+            vm->log("VMM", Log::ERROR, shared_state_error);
+            lcm->trigger_backup_failure(vid);
             return;
         }
 

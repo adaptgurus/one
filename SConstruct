@@ -70,6 +70,7 @@ add_bison(main_env)
 # Include dirs
 main_env.Append(CPPPATH=[
     cwd+'/include',
+    cwd+'/share/vendor',
     cwd+'/src/rm/xml-rpc',
     cwd+'/src/rm/api',
     cwd+'/src/monitor/include',

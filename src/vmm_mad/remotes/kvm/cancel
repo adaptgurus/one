@@ -21,6 +21,12 @@ source $(dirname $0)/../../scripts_common.sh
 
 deploy_id=$1
 
+domxml="$(virsh --connect "$LIBVIRT_URI" dumpxml "$deploy_id" 2>/dev/null)"
+shared_security=false
+if [[ "$domxml" == *'urn:layersentry:onedrs:shared-security:1'* ]]; then
+    shared_security=true
+fi
+
 TIMEOUT=60
 
 function destroy_and_monitor
@@ -44,6 +50,13 @@ retry $TIMEOUT destroy_and_monitor
 if [ "x$?" != "x0" ]; then
     error_message "Could not destroy $deploy_id"
     exit 1
+fi
+
+if $shared_security || [ -f /etc/one/onedrs-shared-security-host.json ]; then
+    sudo -n /usr/libexec/onedrs-shared-security observe-stopped-uuid "$deploy_id" >/dev/null || {
+        error_message "Original shared-state writer closure is unresolved"
+        exit 1
+    }
 fi
 
 # Compact memory

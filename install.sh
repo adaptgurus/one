@@ -240,6 +240,7 @@ INSTALL_FILES=(
     MAD_RUBY_LIB_FILES:"$VAR_LOCATION"/remotes
     MADS_LIB_FILES:"$LIB_LOCATION"/mads
      ONEDRS_CPU_COLLECTOR_FILES:"$ONEDRS_CPU_COLLECTOR_LOCATION"
+    ONEDRS_SHARED_SECURITY_FILES:"$ONEDRS_CPU_COLLECTOR_LOCATION"
     REMOTE_FILES:"$VAR_LOCATION"/remotes
 
     IM_PROBES_FILES:"$VAR_LOCATION"/remotes/im
@@ -350,7 +351,7 @@ INSTALL_TREES=(
     src/im_mad/remotes/lib/python:"$VAR_LOCATION"/remotes/im/lib/python:pyoneai
     src/im_mad/remotes/lib/python/pyoneai:"$VAR_LOCATION"/remotes/im/lib/python/pyoneai:tests
     src/vmm_mad/remotes/lib:"$VAR_LOCATION"/remotes/vmm/lib:kvm,lxc
-     src/vmm_mad/remotes/kvm:"$VAR_LOCATION"/remotes/vmm/kvm:kvmrc,vgpu,vtpm_setup,onedrs_cpu_preflight
+     src/vmm_mad/remotes/kvm:"$VAR_LOCATION"/remotes/vmm/kvm:kvmrc,vgpu,vtpm_setup,onedrs_cpu_preflight,onedrs-shared-security
     src/tm_mad/lib:"$VAR_LOCATION"/remotes/tm/lib
     src/tm_mad/lvm:"$VAR_LOCATION"/remotes/tm/lvm
     src/datastore_mad/remotes/dummy:"$VAR_LOCATION"/remotes/datastore/dummy
@@ -677,6 +678,12 @@ MAD_RUBY_LIB_FILES="src/mad/ruby/DriverLogger.rb \
 #-------------------------------------------------------------------------------
 
 ONEDRS_CPU_COLLECTOR_FILES="src/vmm_mad/remotes/kvm/onedrs_cpu_preflight"
+ONEDRS_SHARED_SECURITY_FILES=""
+# The sudo entry point belongs to the system host package. It must never be
+# copied below an administrator-writable remotes or custom ONE_LOCATION tree.
+if [ -z "$ROOT" ]; then
+    ONEDRS_SHARED_SECURITY_FILES="src/vmm_mad/remotes/kvm/onedrs-shared-security"
+fi
 
 MADS_LIB_FILES="src/mad/sh/madcommon.sh \
               src/vmm_mad/exec/one_vmm_exec.rb \
@@ -1317,7 +1324,14 @@ for i in $INSTALL_SET; do
     fi
 
     for f in $SRC_FILES; do
-        do_file "$f" "$DST"
+        if [ "$SRC" = "ONEDRS_SHARED_SECURITY_FILES" ]; then
+            OLD_LINK=$LINK
+            LINK="no"
+            do_file "$f" "$DST"
+            LINK=$OLD_LINK
+        else
+            do_file "$f" "$DST"
+        fi
     done
 done
 
@@ -1388,6 +1402,11 @@ if [ "$UNINSTALL" = "no" ] ; then
     for d in $CHOWN_DIRS; do
         chown -R "$ONEADMIN_USER:$ONEADMIN_GROUP" "$DESTDIR$d"
     done
+
+    if [ -n "$ONEDRS_SHARED_SECURITY_FILES" ]; then
+        chown 0:0 "$DESTDIR$ONEDRS_CPU_COLLECTOR_LOCATION/onedrs-shared-security" || exit 1
+        chmod 0755 "$DESTDIR$ONEDRS_CPU_COLLECTOR_LOCATION/onedrs-shared-security" || exit 1
+    fi
 
     if [ "$ARCH" = 'x86_64' ]; then
         rm -rf "$DESTDIR$LIB_LOCATION"/python/pulp/solverdir/cbc/linux/arm64/cbc

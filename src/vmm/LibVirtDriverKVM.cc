@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "LibVirtDriver.h"
+#include "OneDRSSharedSecurity.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -571,6 +572,18 @@ int LibVirtDriver::deployment_description_kvm(
         const VirtualMachine *  vm,
         const string&           file_name) const
 {
+    std::string enrolled_domain, custody_error;
+    const auto custody = one_drs_shared_security::deployment(*vm, enrolled_domain, custody_error);
+    if (custody == one_drs_shared_security::INVALID)
+    { vm->log("VMM", Log::ERROR, custody_error); return -1; }
+    if (custody == one_drs_shared_security::PRESENT)
+    {
+        std::ofstream out(file_name, std::ios::out | std::ios::trunc);
+        out << enrolled_domain;
+        out.close();
+        if (out.fail()) { vm->log("VMM", Log::ERROR, "Could not write enrolled shared-state domain"); return -1; }
+        return 0;
+    }
     ofstream  file;
 
     int       num;

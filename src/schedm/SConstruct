@@ -33,6 +33,7 @@ source_files=[
     'OneDRSMoveCPU.cc',
     'OneDRSFenceProof.cc',
     'OneDRSFencedRecovery.cc',
+    'OneDRSSharedSecurity.cc',
     'SchedulerManagerDriver.cc',
     'Plan.cc',
     'PlanManager.cc',

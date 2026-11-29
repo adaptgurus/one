@@ -123,6 +123,7 @@ def validate_outcome(
     *,
     background_ids=frozenset(),
     recovery_ids=frozenset(),
+    live_pinned_ids=frozenset(),
     degraded_recovery: bool = False,
     stranded: Collection[StrandedResident] = (),
 ) -> tuple[str, str]:
@@ -184,16 +185,16 @@ def validate_outcome(
         if new is None and (policy.enabled or vm.state is not VMState.PENDING):
             _refuse("incomplete protected or resident proposed placement")
 
-    background_ids, recovery_ids = set(background_ids), set(recovery_ids)
-    for vm_id in background_ids | recovery_ids:
+    background_ids, recovery_ids, live_pinned_ids = set(background_ids), set(recovery_ids), set(live_pinned_ids)
+    for vm_id in background_ids | recovery_ids | live_pinned_ids:
         _integer(vm_id, "native scope VM ID")
-    if not (background_ids | recovery_ids) <= by_vm.keys() or background_ids & recovery_ids:
+    if not (background_ids | recovery_ids | live_pinned_ids) <= by_vm.keys() or (background_ids | live_pinned_ids) & recovery_ids:
         _refuse("invalid background/recovery identity scope")
-    for vm_id in background_ids:
+    for vm_id in background_ids | live_pinned_ids:
         if current.get(vm_id) is None or proposed[vm_id] is None:
             _refuse("background VM lacks resident custody")
         if _location(current[vm_id]) != _location(proposed[vm_id]):
-            _refuse("background resident was moved")
+            _refuse("fixed native resident was moved")
     if degraded_recovery:
         if not policy.enabled or plan.id != -1 or not recovery_ids:
             _refuse("degraded recovery lacks explicit protected PLACE scope")
@@ -251,7 +252,7 @@ def validate_outcome(
         if vm_id not in by_vm or proposed[vm_id] is None:
             _refuse("action lacks exact proposed allocation")
         old, new = current.get(vm_id), proposed[vm_id]
-        if vm_id in background_ids or (degraded_recovery and vm_id not in recovery_ids):
+        if vm_id in background_ids | live_pinned_ids or (degraded_recovery and vm_id not in recovery_ids):
             _refuse("action moves a resident outside the selected native scope")
         if (action.host_id != new.host_id or action.ds_id != new.dstore_id
                 or _nics(((nic.nic_id, nic.network_id) for nic in action.nic), "action") != dict(new.nics)):

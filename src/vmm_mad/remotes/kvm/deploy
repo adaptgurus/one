@@ -25,6 +25,19 @@ DEP_FILE_LOCATION=$(dirname $DEP_FILE)
 mkdir -p $DEP_FILE_LOCATION
 cat > $DEP_FILE
 
+# Native enrollment renders this immutable domain from protected catalog bytes.
+# The root authority owns both create and resume, including their durable
+# attempt records. No legacy seed, TPM restore or second virsh create may run.
+ls_shared="$(xmllint --xpath 'count(/domain/metadata/*[namespace-uri()="urn:layersentry:onedrs:shared-security:1" and local-name()="custody"])' "$DEP_FILE" 2>/dev/null)"
+if [ "$ls_shared" != "0" ] && [ -n "$ls_shared" ]; then
+    ls_shared_name="$(xmllint --xpath 'string(/domain/name)' "$DEP_FILE" 2>/dev/null)"
+    if ! [[ "$ls_shared" == "1" && "$ls_shared_name" =~ ^one-([0-9]+)$ ]]; then
+        error_message "Malformed native shared-state deployment identity"
+        exit 1
+    fi
+    exec sudo -n /usr/libexec/onedrs-shared-security boot "${BASH_REMATCH[1]}" "$DEP_FILE"
+fi
+
 #-------------------------------------------------------------------------------
 # Resolve disk.<disk_id> links for file-based disks
 #-------------------------------------------------------------------------------

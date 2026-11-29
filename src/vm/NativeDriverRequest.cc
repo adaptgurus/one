@@ -2,6 +2,7 @@
 #include "VirtualMachine.h"
 #include "VirtualMachinePool.h"
 #include "OneDRSNativeContext.h"
+#include "OneDRSSharedSecurity.h"
 
 #include <openssl/rand.h>
 #include <sstream>
@@ -104,6 +105,9 @@ bool prepare(VirtualMachine* vm, VirtualMachinePool* pool,
              const std::string& operation, std::string& payload)
 {
     if (!vm || !vm->hasHistory()) return false;
+    std::string custody_error;
+    if (!one_drs_shared_security::action_allowed(*vm, operation, custody_error))
+    { vm->log("VMM", Log::ERROR, custody_error); return false; }
     if (operation_family(vm, operation).empty())
     {
         // Vendor background disk transfers and post-delete cleanup have no
@@ -290,8 +294,10 @@ bool manual_recovery(VirtualMachine* vm, VirtualMachinePool* pool,
         return false;
     }
     if (!vm->driver_request_pending()) return true;
+    const auto observed = one_drs_shared_security::reconciled_driver(*vm, error);
+    if (observed == one_drs_shared_security::INVALID) return false;
     auto request = vm->driver_request();
-    if (request.owner == instance())
+    if (request.owner == instance() && observed != one_drs_shared_security::PRESENT)
     {
         error = "Native driver request is still outstanding; recovery cannot supersede its reply";
         return false;

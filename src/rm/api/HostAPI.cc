@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSSharedSecurity.h"
 #include "HostAPI.h"
 #include "OneDRSFencedRecovery.h"
 #include "InformationManager.h"
@@ -249,4 +250,13 @@ Request::ErrorCode HostAPI::fenced_recovery_info(int oid, std::string& receipt, 
 {
     if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
     return one_drs_fenced_recovery::info(oid, receipt, att.resp_msg) == 0 ? Request::SUCCESS : Request::ACTION;
+}
+
+Request::ErrorCode HostAPI::shared_security(int oid, int vm_id, const std::string& action,
+                                          const std::string& input, std::string& receipt,
+                                          RequestAttributes& att)
+{
+    if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
+    return one_drs_shared_security::host_request(oid, vm_id, att.uid, action, input, receipt, att.resp_msg) == 0 ?
+        Request::SUCCESS : Request::ACTION;
 }

@@ -188,3 +188,10 @@ void HostFencedRecoveryInfoXRPC::request_execute(xmlrpc_c::paramList const& para
     auto ec = fenced_recovery_info(params.getInt(1), receipt, att);
     response(ec, receipt, att);
 }
+
+void HostSharedSecurityXRPC::request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att)
+{
+    std::string receipt;
+    const auto ec = shared_security(params.getInt(1), params.getInt(2), params.getString(3), params.getString(4), receipt, att);
+    response(ec, receipt, att);
+}

@@ -18,6 +18,14 @@ enum Result { KNOWN = 0, ABSENT = 1, INVALID = -1 };
 // defaults. target_hid=-1 validates source eligibility for scheduler input.
 bool security_supported(const VirtualMachine& vm, int target_hid, std::string& error);
 
+// Shared-state consumers call these under native MutationScope. These perform
+// only coherent get_ro/SystemDB reads and never take the authority writer mutex.
+bool configuration_identity(std::string& sha256, std::string& error);
+bool configured_host_identity(int host_id, const std::string& uuid,
+                              const std::string& incarnation, std::string& error);
+bool physical_hold(int host_id, const std::string& boot_id, int target_host_id,
+                   std::int64_t& expires_at, std::string& error);
+
 // Read-only native snapshots, safe while the caller holds VM -> VMGroup. No
 // mutable peer VM/host lock is acquired. KNOWN is a source placement fact only;
 // it does not authorize membership/policy edits or bypass pending transitions.

@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSSharedSecurity.h"
 #include "SchedulerManagerDriver.h"
 #include "SchedulerHostContext.h"
 #include "OneDRSEligibility.h"
@@ -476,6 +477,16 @@ int SchedulerManagerDriver::scheduler_message(SchedRequest& sr, std::ostringstre
         << "</RECOVERY_ONLY><BACKGROUND_VMS>";
     for (int vid : sr.reserve_background) oss << "<ID>" << vid << "</ID>";
     oss << "</BACKGROUND_VMS>";
+    oss << "<LIVE_PINNED_VMS>";
+    for (const auto& item : sr.match.requirements)
+    {
+        const auto vm = sr.vmpool.get(item.first);
+        std::string custody_error;
+        if (vm && vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::RUNNING &&
+            !one_drs_shared_security::action_allowed(*vm, "MIGRATE", custody_error))
+            oss << "<ID>" << item.first << "</ID>";
+    }
+    oss << "</LIVE_PINNED_VMS>";
     if (!sr.reserve_stranded.empty())
     {
         if (!sr.reserve_recovery_only) return -1;
@@ -981,6 +992,11 @@ int match_hosts(SchedRequest& sr, VirtualMachine * vm, std::string& error)
             if (!driver || !driver->fenced_recovery_security_supported(vm, host, cluster, policy_error))
                 continue;
         }
+
+        // Qualified shared-state VMs retain cold recovery destinations while
+        // their running allocation is pinned separately for live optimization.
+        if (one_drs_shared_security::security_supported(*vm, host_id, policy_error) ==
+            one_drs_shared_security::INVALID) continue;
 
         //VM cannot be migrated to its current Host
         if (vm->is_resched() &&

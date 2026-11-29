@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSSharedSecurity.h"
 #include "VirtualMachineManagerDriver.h"
 #include "NebulaLog.h"
 #include "LifeCycleManager.h"
@@ -136,6 +137,11 @@ bool VirtualMachineManagerDriver::fenced_recovery_security_supported(
         const VirtualMachine* vm, const Host* host, const Cluster* cluster,
         std::string& error) const
 {
+    if (!vm || !host || !cluster)
+    { error = "Fenced recovery security-state context is incomplete"; return false; }
+    const auto shared = one_drs_shared_security::security_supported(*vm, host->get_oid(), error);
+    if (shared != one_drs_shared_security::ABSENT)
+        return shared == one_drs_shared_security::PRESENT;
     const auto refuse = [&error](const std::string& detail)
     {
         error = "Fenced recovery requires verified durable security-state custody: " + detail;

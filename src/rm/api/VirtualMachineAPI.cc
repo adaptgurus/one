@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "OneDRSSharedSecurity.h"
 #include "VirtualMachineAPI.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
@@ -798,6 +799,8 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
         return Request::NO_EXISTS;
     }
 
+    if (!one_drs_shared_security::action_allowed(*vm, action_str, att.resp_msg)) return Request::ACTION;
+
     if (vm->driver_request_pending() || vm->capacity_admission_pending())
     {
         att.resp_msg = "Native admission or driver request is unresolved; wait for completion or reconcile";
@@ -993,6 +996,13 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
 
         return Request::NO_EXISTS;
     }
+
+    const bool same_shared_ds = ds_id == -1 || ds_id == vm->get_ds_id();
+    const std::string custody_action = !live && same_shared_ds &&
+        vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::UNKNOWN ?
+        "fenced-migrate" : !live && same_shared_ds && vm->get_state() == VirtualMachine::POWEROFF ?
+        "cold-migrate" : "MIGRATE";
+    if (!one_drs_shared_security::action_allowed(*vm, custody_action, att.resp_msg)) return Request::ACTION;
 
     if (vm->driver_request_pending() || vm->capacity_admission_pending())
     {
@@ -1395,6 +1405,11 @@ Request::ErrorCode VirtualMachineAPI::disk_save_as(int vid,
                                                    int& image_id,
                                                    RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_SAVEAS_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_save_as", att.resp_msg)) return Request::ACTION;
+
     Nebula& nd = Nebula::instance();
 
     ImagePool *     ipool  = nd.get_ipool();
@@ -1669,6 +1684,11 @@ Request::ErrorCode VirtualMachineAPI::disk_snapshot_create(int vid,
                                                            int& snap_id,
                                                            RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_SNAPSHOT_CREATE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_snapshot_create", att.resp_msg)) return Request::ACTION;
+
     PoolObjectAuth vm_perms;
 
     VirtualMachineDisk* disk;
@@ -1854,6 +1874,11 @@ Request::ErrorCode VirtualMachineAPI::disk_snapshot_delete(int vid,
                                                            int snap_id,
                                                            RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_SNAPSHOT_DELETE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_snapshot_delete", att.resp_msg)) return Request::ACTION;
+
     Nebula& nd = Nebula::instance();
 
     const VirtualMachineDisk * disk;
@@ -1948,6 +1973,11 @@ Request::ErrorCode VirtualMachineAPI::disk_snapshot_revert(int vid,
                                                            int snap_id,
                                                            RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_SNAPSHOT_REVERT_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_snapshot_revert", att.resp_msg)) return Request::ACTION;
+
     const VirtualMachineDisk * disk;
 
     if (auto vm = vmpool->get_ro(vid))
@@ -2053,6 +2083,11 @@ Request::ErrorCode VirtualMachineAPI::disk_attach(int vid,
                                                   const std::string& str_tmpl,
                                                   RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_ATTACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_attach", att.resp_msg)) return Request::ACTION;
+
     // -------------------------------------------------------------------------
     // Check if the VM is a Virtual Router
     // -------------------------------------------------------------------------
@@ -2217,6 +2252,11 @@ Request::ErrorCode VirtualMachineAPI::disk_detach(int vid,
                                                   int disk_id,
                                                   RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_DETACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_detach", att.resp_msg)) return Request::ACTION;
+
     // -------------------------------------------------------------------------
     // Authorize the operation
     // -------------------------------------------------------------------------
@@ -2277,6 +2317,11 @@ Request::ErrorCode VirtualMachineAPI::disk_resize(int vid,
                                                   const string& size_str,
                                                   RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::DISK_RESIZE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "disk_resize", att.resp_msg)) return Request::ACTION;
+
     Nebula& nd = Nebula::instance();
 
     Template ds_deltas;
@@ -2458,6 +2503,11 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
                                                  VirtualMachineTemplate& tmpl,
                                                  RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::NIC_ATTACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "nic_attach", att.resp_msg)) return Request::ACTION;
+
     Nebula& nd = Nebula::instance();
 
     HostPool* hpool = nd.get_hpool();
@@ -2638,6 +2688,11 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
                                                  const std::string& str_tmpl,
                                                  RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::NIC_ATTACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "nic_attach", att.resp_msg)) return Request::ACTION;
+
     VirtualMachineTemplate  tmpl;
 
     // -------------------------------------------------------------------------
@@ -2709,6 +2764,11 @@ Request::ErrorCode VirtualMachineAPI::nic_detach(int vid,
                                                  int nic_id,
                                                  RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::NIC_DETACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "nic_detach", att.resp_msg)) return Request::ACTION;
+
     // -------------------------------------------------------------------------
     // Authorize the operation
     // -------------------------------------------------------------------------
@@ -2741,6 +2801,11 @@ Request::ErrorCode VirtualMachineAPI::nic_update(int vid,
                                                  int append,
                                                  RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::NIC_UPDATE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "nic_update", att.resp_msg)) return Request::ACTION;
+
     VirtualMachineTemplate tmpl;
     PoolObjectAuth vm_perms;
 
@@ -2940,6 +3005,11 @@ Request::ErrorCode VirtualMachineAPI::snapshot_create(int vid,
                                                       int& snap_id,
                                                       RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::SNAPSHOT_CREATE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "snapshot_create", att.resp_msg)) return Request::ACTION;
+
     PoolObjectAuth   vm_perms;
 
     int     cid = -1;
@@ -3030,6 +3100,11 @@ Request::ErrorCode VirtualMachineAPI::snapshot_delete(int vid,
                                                       int snap_id,
                                                       RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::SNAPSHOT_DELETE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "snapshot_delete", att.resp_msg)) return Request::ACTION;
+
     // -------------------------------------------------------------------------
     // Authorize the operation
     // -------------------------------------------------------------------------
@@ -3059,6 +3134,11 @@ Request::ErrorCode VirtualMachineAPI::snapshot_revert(int vid,
                                                       int snap_id,
                                                       RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::SNAPSHOT_REVERT_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "snapshot_revert", att.resp_msg)) return Request::ACTION;
+
     // -------------------------------------------------------------------------
     // Authorize the operation
     // -------------------------------------------------------------------------
@@ -3089,6 +3169,11 @@ Request::ErrorCode VirtualMachineAPI::resize(int vid,
                                              bool no_overcommit,
                                              RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::RESIZE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "resize", att.resp_msg)) return Request::ACTION;
+
     float ncpu, ocpu, dcpu;
     long  nmemory, omemory, dmemory;
     int   nvcpu, ovcpu, dvcpu;
@@ -3263,6 +3348,11 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
                                                   int update_type,
                                                   RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::UPDATECONF_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "update_conf", att.resp_msg)) return Request::ACTION;
+
     if ( update_type < 0 || update_type > 1 )
     {
         att.resp_msg = "Wrong update type";
@@ -3430,6 +3520,8 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
 
         return Request::NO_EXISTS;
     }
+
+    if (!one_drs_shared_security::recovery_allowed(*vm, op, att.resp_msg)) return Request::ACTION;
 
     if (!one_drs_driver::manual_recovery(vm.get(), vmpool, att.resp_msg))
     {
@@ -3821,6 +3913,11 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
                                              int bj_id,
                                              RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::BACKUP_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "backup", att.resp_msg)) return Request::ACTION;
+
 
     Nebula&        nd = Nebula::instance();
     DatastorePool* dspool = nd.get_dspool();
@@ -4018,6 +4115,11 @@ Request::ErrorCode VirtualMachineAPI::restore(int vid,
                                int disk_id,
                                RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::RESTORE_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "restore", att.resp_msg)) return Request::ACTION;
+
     Nebula& nd = Nebula::instance();
     ImagePool *ipool  = nd.get_ipool();
 
@@ -4100,6 +4202,11 @@ Request::ErrorCode VirtualMachineAPI::pci_attach(int vid,
                                                  const std::string& str_tmpl,
                                                  RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::PCI_ATTACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "pci_attach", att.resp_msg)) return Request::ACTION;
+
     att.set_auth_op(VMActions::PCI_ATTACH_ACTION);
 
         // -------------------------------------------------------------------------
@@ -4207,6 +4314,11 @@ Request::ErrorCode VirtualMachineAPI::pci_detach(int vid,
                                                 int pci_id,
                                                 RequestAttributes& att)
 {
+    att.set_auth_op(VMActions::PCI_DETACH_ACTION);
+    if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
+    if (auto enrolled = vmpool->get_ro(vid))
+        if (!one_drs_shared_security::action_allowed(*enrolled, "pci_detach", att.resp_msg)) return Request::ACTION;
+
     // -------------------------------------------------------------------------
     // Authorize the operation, restricted attributes
     // -------------------------------------------------------------------------

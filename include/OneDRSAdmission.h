@@ -182,6 +182,14 @@ bool read_only_snapshot_token(std::string& token);
 bool persist_move_journal(int vm_id, const std::string& archive_nonce,
                           const std::string& expected, const std::string& body);
 
+// The shared-state owner validates the entire record transition first. This
+// writes only this VM's generated custody key with exact previous-body CAS.
+// Boot transitions preserve only the already-dispatched matching native lease;
+// enrollment and stopped reconciliation invalidate unrelated material normally.
+bool persist_shared_security(const VirtualMachine& vm, const std::string& expected,
+                             const std::string& body, bool boot_transition,
+                             std::string& error);
+
 // A native caller may retain an already-observed coherent token while publishing
 // only its own plan/journal and acquiring the existing admission lease. Acquire
 // after every object lock and the move-journal lock; never take object locks or

@@ -1,5 +1,6 @@
 #include "OneDRSFencedRecovery.h"
 #include "OneDRSFenceProof.h"
+#include "OneDRSSharedSecurity.h"
 #include "OneDRSProduction.h"
 #include "OneDRSAdmission.h"
 #include "ClusterPool.h"
@@ -273,6 +274,7 @@ bool refresh_lineage(const wire::Proof& previous, const wire::Proof& incoming, s
         if (!vm || !snapshot_vm(*vm, current, error) || !(current == *next) ||
             !vm->fenced_canceled_source(old.sequence, static_cast<time_t>(old.history_stime)))
         { error = "Native refresh requires the exact acknowledged no-driver UNKNOWN cancellation lineage"; return false; }
+        if (!one_drs_shared_security::rebase_canceled_writer(*vm, old.sequence, old.history_stime, error)) return false;
     }
     return true;
 }
@@ -652,6 +654,43 @@ bool security_supported(const VirtualMachine& vm, int target_hid, std::string& e
         { error = "Fenced recovery security-state driver context is unavailable"; return false; }
         if (!driver->fenced_recovery_security_supported(&vm, host.get(), cluster.get(), error)) return false;
     }
+    error.clear(); return true;
+}
+
+bool configuration_identity(std::string& sha256, std::string& error)
+{
+    sha256.clear();
+    if (configured(error) != KNOWN) return false;
+    sha256 = configuration_sha;
+    return true;
+}
+
+bool physical_hold(int hid, const std::string& boot_id, int target_hid,
+                   std::int64_t& expires_at, std::string& error)
+{
+    expires_at = 0;
+    if (configured(error) != KNOWN) return false;
+    Current current;
+    if (!load(hid, current, error)) return false;
+    const auto& p = current.claim;
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    if (!current.present || !current.revocation.envelope.empty() || !p.survivor_scope ||
+        !wire::hex64(p.physical_evidence_sha256) || p.source_boot_id != boot_id ||
+        now <= 0 || p.issued_at > now + 5 || p.expires_at <= now || !host_matches(p, true, error))
+    { error = "Prior shared-state writer lacks a fresh independent physical hold for its exact boot"; return false; }
+    auto target = Nebula::instance().get_hpool()->get_ro(target_hid);
+    if (!target || !target_permitted(p, *target))
+    { error = "Shared-state target is outside a prior writer's current signed survivor scope"; return false; }
+    expires_at = p.expires_at; error.clear(); return true;
+}
+
+bool configured_host_identity(int hid, const std::string& uuid,
+                              const std::string& incarnation, std::string& error)
+{
+    if (configured(error) != KNOWN) return false;
+    const auto host = configuration.hosts.find(hid);
+    if (host == configuration.hosts.end() || host->second.uuid != uuid || host->second.incarnation != incarnation)
+    { error = "Shared-state host differs from its independent physical-fence binding"; return false; }
     error.clear(); return true;
 }
 
