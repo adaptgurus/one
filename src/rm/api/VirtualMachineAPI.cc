@@ -25,6 +25,7 @@
 #include "OneDRSMove.h"
 #include "OneDRSNativeContext.h"
 #include "OneDRSFencedRecovery.h"
+#include "OneDRSProduction.h"
 #include "ImagePool.h"
 #include "ScheduledActionPool.h"
 #include "VirtualNetworkPool.h"
@@ -1022,6 +1023,29 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_msg = "Migrate action is not available for state " + vm->state_str();
 
         return Request::ACTION;
+    }
+
+    if (vm->get_state() == VirtualMachine::ACTIVE &&
+        vm->get_lcm_state() == VirtualMachine::UNKNOWN)
+    {
+        // Direct native migrate must not opt out of the production fencing
+        // and capacity boundary. Read the canonical source policy before any
+        // history/quota mutation. A production C3 proof covers the original
+        // datastore, not arbitrary new storage or same-host reactivation.
+        auto source = nd.get_hpool()->get_ro(vm->get_hid());
+        auto source_cluster = source ? nd.get_clpool()->get_ro(source->get_cluster_id()) : nullptr;
+        bool production = false;
+        if (!source_cluster || !one_drs_production::policy(*source_cluster, production, att.resp_msg))
+        {
+            if (att.resp_msg.empty()) att.resp_msg = "UNKNOWN recovery source policy is unavailable";
+            return Request::ACTION;
+        }
+        if (production && (!enforce || !one_drs_production::selected(*vm) ||
+                           hid == vm->get_hid() || (ds_id != -1 && ds_id != vm->get_ds_id())))
+        {
+            att.resp_msg = "Production UNKNOWN recovery requires enforced fenced admission for a production VM on a distinct host and the original system datastore";
+            return Request::ACTION;
+        }
     }
 
     if (enforce && vm->get_state() == VirtualMachine::ACTIVE &&
