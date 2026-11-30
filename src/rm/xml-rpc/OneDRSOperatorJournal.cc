@@ -17,6 +17,25 @@ bool sha(const std::string& v)
 std::string tag(const std::string& key,const std::string& value)
 { return '<'+key+'>'+one_util::escape_xml(value)+"</"+key+'>'; }
 std::string tag(const std::string& key,int value){return tag(key,std::to_string(value));}
+// The native serializer deliberately uses CDATA for scalar values. Never
+// send a declaration, comment or processing instruction to ObjectXML;
+// literal markup inside complete CDATA spans remains valid operator data.
+bool safe_cdata_document(const std::string& body, std::size_t maximum)
+{
+    if (body.empty() || body.size()>maximum || body.find('\0')!=std::string::npos) return false;
+    for (std::size_t at=body.find('<'); at!=std::string::npos; at=body.find('<',at+1))
+    {
+        if (body.compare(at,9,"<![CDATA[")==0)
+        {
+            const auto end=body.find("]]>",at+9);
+            if (end==std::string::npos) return false;
+            at=end+2;
+        }
+        else if (body.compare(at,2,"<!")==0 || body.compare(at,2,"<?")==0)
+            return false;
+    }
+    return true;
+}
 JournalBackend native_backend()
 {
     return {
@@ -47,7 +66,7 @@ std::string Publication::to_xml() const
 bool Publication::from_xml(const std::string& body)
 {
     ObjectXML xml;
-    if(body.size()>16384 || xml.update_from_str(body)!=0 || xml.count_nodes("/OPERATOR_PUBLICATION/*")!=15)return false;
+    if(!safe_cdata_document(body,16384) || xml.update_from_str(body)!=0 || xml.count_nodes("/OPERATOR_PUBLICATION/*")!=15)return false;
     const std::string root="/OPERATOR_PUBLICATION/";
     int rc=0;
     rc+=xml.xpath(vm_id,(root+"VM_ID").c_str(),-1);
@@ -72,7 +91,40 @@ bool Publication::from_xml(const std::string& body)
     if(state=="PREPARED"&&(!acknowledgement_nonce.empty()||!acknowledgement_reason.empty()))return false;
     if(state=="COMPLETE"&&(!sha(acknowledgement_nonce)||acknowledgement_nonce==nonce||
        acknowledgement_reason.empty()||acknowledgement_reason.size()>2048))return false;
+    return to_xml()==body;
+}
+namespace
+{
+bool parse_journal(const std::string& body, std::vector<Publication>& entries)
+{
+    if(!safe_cdata_document(body,4*1024*1024))return false;
+    ObjectXML xml;
+    if(xml.update_from_str(body)!=0||xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/VERSION")!=1||
+       xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/*[not(self::VERSION or self::OPERATOR_PUBLICATION)]")!=0||
+       xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION")>256)return false;
+    int version=-1;if(xml.xpath(version,"/ONE_DRS_OPERATOR_PUBLICATIONS/VERSION",-1)||version!=1)return false;
+    std::vector<xmlNodePtr> nodes;
+    xml.get_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION",nodes);
+    std::vector<Publication> parsed;
+    bool ok=true;std::set<int> groups,active_vms;std::set<std::string> nonces;
+    for(auto node:nodes)
+    {
+        ObjectXML child(node);std::ostringstream stream;stream << child;Publication p;
+        if(!p.from_xml(stream.str())||!groups.insert(p.group_id).second||!nonces.insert(p.nonce).second||
+           (!p.acknowledgement_nonce.empty()&&!nonces.insert(p.acknowledgement_nonce).second)||
+           (p.state=="PREPARED"&&!active_vms.insert(p.vm_id).second)){ok=false;break;}
+        parsed.push_back(std::move(p));
+    }
+    ObjectXML::free_nodes(nodes);
+    if(!ok||serialize(parsed)!=body)return false;
+    entries=std::move(parsed);
     return true;
+}
+}
+bool valid_journal_body(const std::string& body)
+{
+    std::vector<Publication> entries;
+    return parse_journal(body,entries);
 }
 Journal::Journal():Journal(native_backend()){}
 Journal::Journal(JournalBackend b):lock(mutex),backend(std::move(b))
@@ -80,25 +132,8 @@ Journal::Journal(JournalBackend b):lock(mutex),backend(std::move(b))
     std::string body;
     if(!backend.read||!backend.write||!backend.read(body))return;
     if(body.empty()){valid=true;return;}
-    if(body.size()>4*1024*1024)return;
-    ObjectXML xml;
-    if(xml.update_from_str(body)!=0||xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/VERSION")!=1||
-       xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/*[not(self::VERSION or self::OPERATOR_PUBLICATION)]")!=0||
-       xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION")>256)return;
-    int version=-1;if(xml.xpath(version,"/ONE_DRS_OPERATOR_PUBLICATIONS/VERSION",-1)||version!=1)return;
-    std::vector<xmlNodePtr> nodes;
-    xml.get_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION",nodes);
-    bool ok=true;std::set<int> groups,active_vms;std::set<std::string> nonces;
-    for(auto node:nodes)
-    {
-        ObjectXML child(node);std::ostringstream stream;stream << child;Publication p;
-        if(!p.from_xml(stream.str())||!groups.insert(p.group_id).second||!nonces.insert(p.nonce).second||
-           (p.state=="PREPARED"&&!active_vms.insert(p.vm_id).second)){ok=false;break;}
-        entries.push_back(std::move(p));
-    }
-    ObjectXML::free_nodes(nodes);
-    valid=ok&&serialize(entries)==body;
-    if(valid) previous_body=body;
+    valid=parse_journal(body,entries);
+    if(valid)previous_body=body;
 }
 const Publication* Journal::for_group(int id) const
 { for(const auto& p:entries)if(p.group_id==id)return &p;return nullptr; }
@@ -113,7 +148,7 @@ bool Journal::idle(int vid,int gid) const
 bool Journal::save(std::string& error)
 {
     const auto body=serialize(entries);
-    if(!valid||!backend.write(previous_body,body)){valid=false;error="Native membership journal persistence is unresolved";return false;}
+    if(!valid||!valid_journal_body(body)||!backend.write(previous_body,body)){valid=false;error="Native membership journal persistence is unresolved";return false;}
     previous_body=body;
     return true;
 }
@@ -145,7 +180,14 @@ bool Journal::acknowledge(const std::string& nonce,const std::string& acknowledg
     auto found=std::find_if(entries.begin(),entries.end(),[&](const auto& p){return p.nonce==nonce&&p.state=="PREPARED";});
     if(!valid||found==entries.end()||!sha(acknowledgement)||acknowledgement==nonce||reason.empty()||reason.size()>2048)
     {error="Native reconciliation identity is invalid";return false;}
-    found->state="COMPLETE";found->acknowledgement_nonce=acknowledgement;found->acknowledgement_reason=reason;
+    for(const auto& old:entries)
+        if(old.nonce==acknowledgement||old.acknowledgement_nonce==acknowledgement)
+        {error="Native reconciliation nonce was already recorded";return false;}
+    Publication proposed=*found,checked;
+    proposed.state="COMPLETE";proposed.acknowledgement_nonce=acknowledgement;proposed.acknowledgement_reason=reason;
+    if(!checked.from_xml(proposed.to_xml()))
+    {error="Native reconciliation record is invalid";return false;}
+    *found=std::move(proposed);
     return save(error);
 }
 }

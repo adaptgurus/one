@@ -369,6 +369,39 @@ try
         check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==changed,"newer original journal bytes survive stale CAS refusal");
         check(!one_drs_admission::persist_operator_journal(original,"<QUOTAS/>"),"typed operator persistence refuses a foreign record root");
     }
+    else if(mode=="operator_nonce_custody")
+    {
+        auto a=operator_sample(), b=a;
+        b.vm_id=54;b.group_id=24;b.nonce=std::string(64,'3');
+        a.reason="Literal <!DOCTYPE> and <?data?> stay inside CDATA";
+        const auto ack=std::string(64,'4');
+        {
+            one_drs_operator::Journal journal;
+            check(journal.prepare(a,error)&&journal.prepare(b,error),"independent publications retain literal CDATA data");
+            const auto prepared=journal.persisted_body();
+            const auto writes=db.writes;
+            check(!journal.acknowledge(a.nonce,b.nonce,"collision",error)&&journal.ready(),"publication nonce cannot acknowledge another publication");
+            check(!journal.acknowledge(a.nonce,ack,"]]><FORGED/>",error)&&journal.ready(),"invalid acknowledgement cannot poison a valid journal");
+            check(db.writes==writes&&journal.persisted_body()==prepared,"refused acknowledgements issue no SQL writes");
+            check(journal.acknowledge(a.nonce,ack,"Reviewed first publication",error),"independent reconciliation acknowledged");
+            const auto acknowledged=journal.persisted_body();
+            const auto later_writes=db.writes;
+            check(!journal.acknowledge(b.nonce,ack,"duplicate acknowledgement",error)&&journal.ready(),"retained acknowledgement nonce cannot be reused");
+            auto forged_a=a,forged_b=b;
+            forged_a.state="COMPLETE";forged_a.acknowledgement_nonce=ack;forged_a.acknowledgement_reason="Reviewed first publication";
+            forged_b.state="COMPLETE";forged_b.acknowledgement_nonce=ack;forged_b.acknowledgement_reason="duplicate acknowledgement";
+            const std::string open="<ONE_DRS_OPERATOR_PUBLICATIONS><VERSION>1</VERSION>",close="</ONE_DRS_OPERATOR_PUBLICATIONS>";
+            check(!one_drs_admission::persist_operator_journal(acknowledged,open+forged_a.to_xml()+forged_b.to_xml()+close),"direct persistence refuses duplicate retained acknowledgement custody");
+            check(!one_drs_admission::persist_operator_journal(acknowledged,open+"<OPERATOR_PUBLICATION><FORGED/></OPERATOR_PUBLICATION>"+close),"direct persistence refuses malformed nested publication");
+            check(db.writes==later_writes&&read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==acknowledged,"malformed proposed rows cannot overwrite original custody");
+        }
+        {
+            one_drs_operator::Journal journal;
+            check(journal.ready()&&journal.for_group(a.group_id)&&journal.for_group(a.group_id)->acknowledgement_nonce==ack&&journal.for_vm(b.vm_id),"reader reloads exact retained nonces and pending publication");
+            check(journal.acknowledge(b.nonce,std::string(64,'5'),"Reviewed second publication",error),"distinct nonce can complete second publication");
+        }
+        check(token()==initial,"nonce validation preserves reviewed material epoch");
+    }
     else if(mode=="compound_open_refused"||mode=="compound_open_ack"||
             mode=="compound_open_restart"||mode=="compound_close_refused"||
             mode=="compound_close_ack")

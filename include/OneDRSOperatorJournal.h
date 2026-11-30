@@ -16,6 +16,8 @@ struct Publication
     std::string to_xml() const;
     bool from_xml(const std::string&);
 };
+// Pure canonical validation; does not acquire the journal mutex or perform I/O.
+bool valid_journal_body(const std::string&);
 struct JournalBackend
 {
     // read: success with empty body means no previous native record.

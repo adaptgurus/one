@@ -88,6 +88,7 @@ struct NebulaLog
 
 PREAMBLE = r'''
 #include "OneDRSAdmission.h"
+#include "OneDRSOperatorJournal.h"
 #include "Nebula.h"
 #include "NebulaUtil.h"
 #include "Callbackable.h"
@@ -167,7 +168,7 @@ def main():
         'native_daemon_execution': False, 'replicated_raft_credit': False,
         'provider_calls': 0, 'steps': [],
         'source_pins': {str(p): sha(p) for p in [journal, operator_journal, source / 'src/schedm/OneDRSAdmission.cc',
-            source / 'include/OneDRSAdmission.h', reference / 'src/nebula/SystemDB.cc',
+            source / 'include/OneDRSAdmission.h', source / 'include/OneDRSOperatorJournal.h', reference / 'src/nebula/SystemDB.cc',
             reference / 'src/sql/SqlDB.cc', reference / 'src/sql/SqliteDB.cc',
             reference / 'src/xml/ObjectXML.cc', reference / 'src/common/NebulaUtil.cc',
             source / 'src/sql/LogDB.cc', test, Path(__file__)]},
@@ -218,7 +219,7 @@ def main():
             ('operator_first', 'operator'), ('operator_restart', 'operator'),
             ('operator_insert_fail', 'operator-insert'), ('operator_insert_restart', 'operator-insert'),
             ('operator_lost_ack', 'operator-lost'), ('operator_lost_ack_restart', 'operator-lost'),
-            ('operator_cas', 'operator-cas'), ('custody_first', 'custody'),
+            ('operator_cas', 'operator-cas'), ('operator_nonce_custody', 'operator-nonce'), ('custody_first', 'custody'),
             ('custody_restart', 'custody'), ('custody_lost_ack', 'custody-lost'),
             ('custody_lost_ack_restart', 'custody-lost'),
             ('compound_failure', 'compound-failure'),

@@ -1125,6 +1125,8 @@ int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
             return scope.finish(-1);
         // Require this exact original record in the canonical bounded journal,
         // not merely a caller-provided pair of material hashes.
+        if (!one_drs_operator::valid_journal_body(original.expected_journal()))
+            return scope.finish(-1);
         ObjectXML journal(original.expected_journal());
         std::vector<xmlNodePtr> entries;
         journal.get_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION", entries);
@@ -2970,36 +2972,10 @@ bool persist_move_journal(int vm_id, const std::string& archive_nonce,
 
 bool persist_operator_journal(const std::string& expected, const std::string& body)
 {
-    const std::string opening = "<ONE_DRS_OPERATOR_PUBLICATIONS>",
-                      closing = "</ONE_DRS_OPERATOR_PUBLICATIONS>";
-    if (body.empty() || body.size() > 4 * 1024 * 1024 || expected.size() > 4 * 1024 * 1024 ||
-        body.find('\0') != std::string::npos ||
-        body.compare(0, opening.size(), opening) != 0 || body.size() < closing.size() ||
-        body.compare(body.size() - closing.size(), closing.size(), closing) != 0) return false;
-    // Publication::to_xml emits CDATA for every scalar. Reject active
-    // declarations and processing instructions outside complete CDATA spans,
-    // not the canonical serializer's literal data. The journal owns its
-    // typed/canonical validation; this persistence boundary also refuses
-    // malformed XML before installing an exact-write marker.
-    for (std::size_t at = body.find('<'); at != std::string::npos;
-         at = body.find('<', at + 1))
-    {
-        if (body.compare(at, 9, "<![CDATA[") == 0)
-        {
-            const auto end = body.find("]]>", at + 9);
-            if (end == std::string::npos) return false;
-            at = end + 2;
-        }
-        else if (body.compare(at, 2, "<!") == 0 || body.compare(at, 2, "<?") == 0)
-            return false;
-    }
-    ObjectXML xml;
-    int version = -1;
-    if (xml.update_from_str(body) != 0 ||
-        xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/VERSION") != 1 ||
-        xml.xpath(version, "/ONE_DRS_OPERATOR_PUBLICATIONS/VERSION", -1) != 0 || version != 1 ||
-        xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/*[not(self::VERSION or self::OPERATOR_PUBLICATION)]") != 0 ||
-        xml.count_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION") > 256) return false;
+    // Share the full canonical schema and retained nonce validation with
+    // the journal reader; malformed custody must never reach exact_write.
+    if (!one_drs_operator::valid_journal_body(body) ||
+        (!expected.empty() && !one_drs_operator::valid_journal_body(expected))) return false;
     MutationScope scope;
     ExactWrite marker;
     marker.kind = "OPERATOR_JOURNAL"; marker.oid = 0; marker.stamp = 0;
