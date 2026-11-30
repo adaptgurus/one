@@ -1,5 +1,6 @@
 #include "OneDRSAdmission.h"
 #include "OneDRSMaterial.h"
+#include "OneDRSMoveCompletion.h"
 #include "OneDRSOperatorJournal.h"
 #include "Callbackable.h"
 #include "LogDB.h"
@@ -2446,6 +2447,93 @@ bool read_only_snapshot_token(std::string& token)
     // State also binds action/lease changes that need not change pool material.
     token = one_util::sha256_digest(state.to_xml());
     return sha(token);
+}
+
+bool completed_move_evidence(const VirtualMachine& vm, const Plan& plan,
+                             int source_host, int source_sequence,
+                             const std::string& token, std::string& evidence)
+{
+    evidence.clear();
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    std::string opening, closing;
+    if (!sha(token) || !read_only_snapshot_token(opening) || opening != token ||
+        source_sequence < 0 || source_sequence == INT_MAX || source_host < 0 ||
+        plan.cid() < 0 || plan.state() != PlanState::DONE ||
+        !plan.checked_execution() || !sha(plan.generation()) ||
+        !sha(plan.explicit_move_nonce()) || plan.actions().size() != 1 ||
+        !vm.hasHistory() || !vm.hasPreviousHistory() || !vm.is_history_open() ||
+        vm.is_previous_history_open() || vm.get_state() != VirtualMachine::ACTIVE ||
+        vm.get_lcm_state() != VirtualMachine::RUNNING || vm.driver_request_pending() ||
+        vm.capacity_admission_pending() || vm.cleanup_pending() ||
+        vm.history_sequence() != source_sequence + 1 ||
+        vm.get_previous_hid() != source_host || source_host == vm.get_hid() ||
+        vm.get_previous_cid() != plan.cid() || vm.get_cid() != plan.cid() ||
+        vm.get_previous_ds_id() != vm.get_ds_id() ||
+        vm.plan_id() != plan.cid() || vm.action_id() != 0 ||
+        vm.plan_action_generation() != plan.generation())
+        return false;
+    const auto& action = plan.actions().front();
+    if (action.id() != 0 || action.state() != PlanState::DONE ||
+        action.vm_id() != vm.get_oid() || action.host_id() != vm.get_hid() ||
+        action.ds_id() != vm.get_ds_id() || action.operation() != "migrate")
+        return false;
+
+    // The plan object's state is insufficient on its own: both canonical
+    // persisted XML and the duplicated SQL state index must agree.
+    Plan persisted;
+    std::string body, index;
+    bool present = false;
+    if (!read_plan(plan.cid(), persisted) || persisted.sha256() != plan.sha256() ||
+        !select_one(database, "SELECT state FROM plan_pool WHERE cid=" +
+                    std::to_string(plan.cid()), index, present) || !present ||
+        index != std::to_string(static_cast<int>(PlanState::DONE)))
+        return false;
+    std::string vm_xml, canonical, observed, error;
+    vm.to_xml(vm_xml);
+    if (!row(database, "vm_pool", vm.get_oid(), -1, body) || body.empty() ||
+        !one_drs_material::project("vm_pool", body, canonical, error) ||
+        !one_drs_material::project("vm_pool", vm_xml, observed, error) ||
+        canonical != observed)
+        return false;
+    std::string hashes = plan.sha256() + one_util::sha256_digest(canonical);
+
+    // Compare both independently stored History rows with the exact native
+    // VM snapshot, rather than treating a missing or unclosed predecessor
+    // as a completed move. Reject hidden or nonconsecutive successor rows.
+    for (bool previous : {true, false})
+    {
+        const int seq = previous ? source_sequence : source_sequence + 1;
+        const int hid = previous ? source_host : vm.get_hid();
+        std::string native;
+        vm.native_history_xml(native, previous);
+        if (!row(database, "history", vm.get_oid(), seq, body) ||
+            !one_drs_move_completion::history_row(body, native, vm.get_oid(),
+                seq, hid, plan.cid(), vm.get_ds_id(), previous, canonical))
+            return false;
+        hashes += one_util::sha256_digest(canonical);
+    }
+    if (!select_one(database, "SELECT COUNT(*) FROM history WHERE vid=" +
+                    std::to_string(vm.get_oid()) + " AND seq>" +
+                    std::to_string(source_sequence + 1), body, present) ||
+        !present || body != "0")
+        return false;
+
+    HostShareCapacity capacity;
+    vm.get_capacity(capacity);
+    if (vm.is_pinned() || !capacity.pci.empty() || !capacity.nodes.empty() ||
+        capacity.cpu <= 0 || capacity.mem <= 0)
+        return false;
+    for (int hid : {source_host, vm.get_hid()})
+    {
+        if (!row(database, "host_pool", hid, -1, body) ||
+            !one_drs_move_completion::host_row(body, hid, plan.cid(), vm.get_oid(),
+                hid == vm.get_hid(), capacity.cpu, capacity.mem, canonical))
+            return false;
+        hashes += one_util::sha256_digest(canonical);
+    }
+    if (!read_only_snapshot_token(closing) || closing != token) return false;
+    evidence = one_util::sha256_digest("one-drs-canonical-completed-move-v1:" + hashes);
+    return sha(evidence);
 }
 
 std::string status_xml()

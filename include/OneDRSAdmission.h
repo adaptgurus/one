@@ -212,6 +212,12 @@ int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error);
 int retire_undispatched_move(const VirtualMachine& locked_vm, const Context& context,
                             int sequence, const std::string& vm_sha256, bool retire,
                             std::string& error);
+// Read-only terminal explicit-move evidence. The caller's coherent token
+// must still cover the exact persisted plan, VM, two History rows and hosts.
+// Does not acquire, retire or renew any placement or physical authority.
+bool completed_move_evidence(const VirtualMachine& vm, const Plan& plan,
+                             int source_host, int source_sequence,
+                             const std::string& token, std::string& evidence);
 // Physically closed original VM, with durable running-quota accounting.
 // Retires only the matching busy marker after canonical host accounting checks.
 int retire_physically_closed_action(const VirtualMachine& locked_vm,

@@ -1,4 +1,5 @@
 #include "OneDRSMaterial.h"
+#include "OneDRSMoveCompletion.h"
 #include "OneDRSAdmission.h"
 #include "Plan.h"
 #include "NebulaUtil.h"
@@ -64,6 +65,52 @@ int main()
         check(initial != projection("host_pool", change(host, "<DRS_READY>YES", "<DRS_READY>NO")), "readiness loss is material");
         check(initial != projection("host_pool", change(host, "rack-a", "rack-b")), "owned failure domain is material");
         check(initial != projection("host_pool", change(host, "<VMS><ID>9", "<VMS><ID>10")), "native host membership is material");
+        // R27: exercise the same pure canonical-evidence validators used by
+        // native terminal reconciliation, not a second test implementation.
+        std::string evidence;
+        using one_drs_move_completion::history_row;
+        using one_drs_move_completion::host_row;
+        check(host_row(host, 7, 4, 9, true, 100, 131072, evidence) &&
+              evidence == initial, "settled target retains original VM and capacity");
+        check(!host_row(host, 7, 4, 9, false, 100, 131072, evidence) && evidence.empty(),
+              "source still owning VM blocks terminal settlement");
+        check(host_row(change(host, "<VMS><ID>9</ID></VMS>", "<VMS/>"),
+                       7, 4, 9, false, 100, 131072, evidence),
+              "original source with no VM membership is accepted");
+        check(!host_row(change(host, "<VMS><ID>9</ID></VMS>", "<VMS><ID>9</ID><ID>9</ID></VMS>"),
+                        7, 4, 9, true, 100, 131072, evidence),
+              "duplicate host membership is not terminal evidence");
+        check(!host_row(change(host, "<VMS><ID>9</ID></VMS>", "<VMS><ID>9x</ID></VMS>"),
+                        7, 4, 9, true, 100, 131072, evidence),
+              "noncanonical membership is not terminal evidence");
+        check(!host_row(change(host, "<MEM_USAGE>131072", "<MEM_USAGE>131071"),
+                        7, 4, 9, true, 100, 131072, evidence),
+              "insufficient target accounting blocks settlement");
+        check(!host_row(change(host, "<CLUSTER_ID>4", "<CLUSTER_ID>5"),
+                        7, 4, 9, true, 100, 131072, evidence),
+              "changed host cluster blocks settlement");
+        const std::string predecessor = "<HISTORY><OID>9</OID><SEQ>2</SEQ><HID>7</HID>"
+            "<CID>4</CID><DS_ID>100</DS_ID><STIME>100</STIME><ETIME>200</ETIME></HISTORY>";
+        const std::string successor = "<HISTORY><OID>9</OID><SEQ>3</SEQ><HID>8</HID>"
+            "<CID>4</CID><DS_ID>100</DS_ID><STIME>200</STIME><ETIME>0</ETIME></HISTORY>";
+        check(history_row(predecessor, predecessor, 9, 2, 7, 4, 100, true, evidence),
+              "exact closed predecessor is canonical");
+        check(history_row(successor, successor, 9, 3, 8, 4, 100, false, evidence),
+              "exact open successor is canonical");
+        const auto still_open = change(predecessor, "<ETIME>200", "<ETIME>0");
+        check(!history_row(still_open, still_open, 9, 2, 7, 4, 100, true, evidence),
+              "unclosed original source is refused even when copies agree");
+        const auto already_closed = change(successor, "<ETIME>0", "<ETIME>201");
+        check(!history_row(already_closed, already_closed, 9, 3, 8, 4, 100, false, evidence),
+              "closed destination is refused even when copies agree");
+        check(!history_row("", predecessor, 9, 2, 7, 4, 100, true, evidence),
+              "missing independently persisted History is refused");
+        check(!history_row(change(successor, "<SEQ>3", "<SEQ>4"), successor,
+                           9, 3, 8, 4, 100, false, evidence),
+              "persisted and in-memory successor mismatch is refused");
+        const auto wrong_host = change(successor, "<HID>8", "<HID>10");
+        check(!history_row(wrong_host, wrong_host, 9, 3, 8, 4, 100, false, evidence),
+              "wrong successor host is refused even when copies agree");
         const std::string vm = "<VM><ID>9</ID><STIME>1234</STIME><UID>3</UID><GID>5</GID><STATE>3</STATE><LCM_STATE>3</LCM_STATE>"
             "<MONITORING><CPU>20</CPU></MONITORING><TEMPLATE><CPU>1</CPU><MEMORY>128</MEMORY>"
             "<VMGROUP><VMGROUP_ID>4</VMGROUP_ID><ROLE>replica</ROLE></VMGROUP></TEMPLATE>"

@@ -29,8 +29,17 @@ transition are unchanged.
 terminal after later legitimate placement changes. Its `CURRENT` section reports
 present placement independently. `TERMINAL_PROOF_SHA256` is emitted only for
 SETTLED, from original native plan/action DONE, exact original VM history and
-generation, actual running destination, no pending driver/capacity/cleanup or
-previous history, and a coherent native material token. REJECTED requires the
+generation, actual running destination with open target History, closed
+predecessor History, no pending driver/capacity/cleanup, and a coherent native
+material token. For a newly inferred or published settlement (R27), the
+original adopted realm, resource, tenant, grant and owner must still match.
+Under that token the independently persisted plan XML and SQL state index,
+VM material, both canonical History rows, absence of any higher sequence and
+both host accounting rows must agree. The target must retain original CPU and
+memory demand and exclusive native host membership; missing or contradictory
+rows leave the original attempt UNKNOWN. This is native accounting evidence,
+not independent physical exclusion or guest/runtime qualification. Existing
+immutable terminal journal receipts are not rewritten. REJECTED requires the
 separate original no-dispatch proof. Ambiguous states stay UNKNOWN. A native
 PlanManager recovery pass may durably settle an already proven DONE plan; it
 does not retry a provider effect. Normal mutation ownership is released only

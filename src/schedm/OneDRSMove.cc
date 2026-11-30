@@ -25,6 +25,7 @@
 #include <openssl/rand.h>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -115,14 +116,16 @@ bool target_lineage(const Record& r,const VirtualMachine& vm)
 {
     return vm.hasHistory()&&vm.get_oid()==r.snapshot.vm_id&&
         vm.get_hid()==r.snapshot.target&&vm.get_cid()==r.snapshot.cluster&&
-        vm.get_ds_id()==r.snapshot.datastore&&vm.history_sequence()==r.snapshot.sequence+1&&
+        vm.get_ds_id()==r.snapshot.datastore&&
+        static_cast<long long>(vm.history_sequence())==static_cast<long long>(r.snapshot.sequence)+1&&
         vm.plan_id()==r.snapshot.cluster&&vm.action_id()==0&&
         vm.plan_action_generation()==r.generation;
 }
 bool settled(const Record& r,const VirtualMachine& vm)
 {
     return target_lineage(r,vm)&&vm.get_state()==VirtualMachine::ACTIVE&&
-        vm.get_lcm_state()==VirtualMachine::RUNNING&&!vm.driver_request_pending()&&
+        vm.get_lcm_state()==VirtualMachine::RUNNING&&vm.is_history_open()&&
+        vm.hasPreviousHistory()&&!vm.driver_request_pending()&&
         !vm.capacity_admission_pending()&&!vm.cleanup_pending()&&!vm.is_previous_history_open();
 }
 bool completed_plan(const Record& r,const Plan* plan)
@@ -133,20 +136,27 @@ bool completed_plan(const Record& r,const Plan* plan)
         plan->actions().front().vm_id()==r.snapshot.vm_id&&plan->actions().front().host_id()==r.snapshot.target&&
         plan->actions().front().ds_id()==r.snapshot.datastore&&plan->actions().front().operation()=="migrate";
 }
-bool observed_terminal(const Record& r,const VirtualMachine& vm,const Plan* plan)
-{
-    return r.phase=="SETTLED"||r.phase=="REJECTED"||r.phase=="PHYSICALLY_CLOSED"||
-        ((r.phase=="DISPATCHING"||r.phase=="DISPATCHED"||r.phase=="UNKNOWN")&&settled(r,vm)&&completed_plan(r,plan));
-}
 std::string completion_proof(const Record& r,const VirtualMachine& vm,const Plan& plan,const std::string& token)
 {
-    std::string material;
-    if(!settled(r,vm)||!completed_plan(r,&plan)||!vm_digest(vm,material)||!sha(token))return "";
+    std::string material, evidence, error;
+    Snapshot identity;
+    if(!settled(r,vm)||!completed_plan(r,&plan)||!vm_digest(vm,material)||!sha(token)||
+       !adopted_identity(vm,identity,error)||identity.realm!=r.snapshot.realm||
+       identity.resource!=r.snapshot.resource||identity.tenant!=r.snapshot.tenant||
+       identity.grant!=r.snapshot.grant||vm.get_uid()!=r.snapshot.uid||vm.get_gid()!=r.snapshot.gid||
+       !one_drs_admission::completed_move_evidence(vm,plan,r.snapshot.source,r.snapshot.sequence,token,evidence))
+        return "";
     std::ostringstream proof;
-    for(const auto& value:{std::string("one-drs-terminal-completion-v1"),r.request.nonce,r.snapshot.sha,
-                          r.request_sha,r.generation,material,plan.sha256(),token})
+    for(const auto& value:{std::string("one-drs-terminal-completion-v2"),r.request.nonce,r.snapshot.sha,
+                          r.request_sha,r.generation,material,plan.sha256(),token,evidence})
         one_drs_eligibility::field(proof,value);
     return one_util::sha256_digest(proof.str());
+}
+bool observed_terminal(const Record& r,const VirtualMachine& vm,const Plan* plan,const std::string& token)
+{
+    return r.phase=="SETTLED"||r.phase=="REJECTED"||r.phase=="PHYSICALLY_CLOSED"||
+        (plan&&(r.phase=="DISPATCHING"||r.phase=="DISPATCHED"||r.phase=="UNKNOWN")&&
+         sha(completion_proof(r,vm,*plan,token)));
 }
 void block(Snapshot& s,const std::string& code,const std::string& detail)
 {s.blocks.push_back({"",code,detail.empty()?"Native safety evidence is unavailable":detail.substr(0,2048)});}
@@ -205,7 +215,7 @@ bool collect(int vid,int target,bool live,const RequestAttributes& att,Pending& 
     s.vm_id=vid;s.uid=vm->get_uid();s.gid=vm->get_gid();s.source=vm->get_hid();
     s.target=target;s.cluster=vm->get_cid();s.datastore=vm->get_ds_id();
     s.sequence=vm->history_sequence();s.state=vm->get_state();s.lcm=vm->get_lcm_state();s.live=live;
-    if(s.source<0||s.cluster<0||s.datastore<0||s.sequence<0||!vm_digest(*vm,s.vm_sha))
+    if(s.source<0||s.cluster<0||s.datastore<0||s.sequence<0||s.sequence==INT_MAX||!vm_digest(*vm,s.vm_sha))
     {error="Native source custody is incomplete";return false;}
     auto source=nd.get_hpool()->get_ro(s.source);
     auto cluster=nd.get_clpool()->get_ro(s.cluster);
@@ -219,7 +229,7 @@ bool collect(int vid,int target,bool live,const RequestAttributes& att,Pending& 
         block(s,"NATIVE_PLAN_BUSY","A native plan already owns this cluster");
     {
         Journal journal(vid);const auto previous=journal.unresolved();
-        if(!journal.ready()||(previous&&!observed_terminal(*previous,*vm,plan.get())))
+        if(!journal.ready()||(previous&&!observed_terminal(*previous,*vm,plan.get(),out.token)))
             block(s,"NATIVE_MOVE_UNRESOLVED","The original native move must be reconciled before another mutation");
     }
     {
