@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "SystemAPI.h"
+#include "OneDRSAdmission.h"
 
 using namespace std;
 
@@ -57,6 +58,16 @@ Request::ErrorCode SystemAPI::sql(const std::string& sql, bool federate, Request
         return Request::AUTHORIZATION;
     }
 
+    // The existing generic SQL RPC can edit or delete the evidence that
+    // native no-dispatch/fencing recovery relies on. Do not offer a force
+    // bypass. Hold the native material guard across the legacy operation.
+    one_drs_admission::MutationScope material;
+    if (!material.ready() || !one_drs_admission::legacy_admin_sql_allowed(att.resp_msg))
+    {
+        if (att.resp_msg.empty()) att.resp_msg = "Native SQL maintenance authority is unresolved";
+        return Request::ACTION;
+    }
+
     if ( federate )
     {
         if (nd.is_federation_slave())
@@ -77,6 +88,7 @@ Request::ErrorCode SystemAPI::sql(const std::string& sql, bool federate, Request
     std::ostringstream oss(sql);
 
     int rc = db->exec_wr(oss);
+    rc = material.finish(rc);
 
     if ( federate )
     {
@@ -149,6 +161,16 @@ Request::ErrorCode SystemAPI::sql_query(std::string& sql, RequestAttributes& att
     }
 
 
+    // This legacy RPC passes arbitrary statements to exec_rd(), which
+    // does not enforce read-only semantics at either SQL backend. Treat it
+    // as arbitrary SQL rather than promising a read-only custody boundary.
+    one_drs_admission::MutationScope material;
+    if (!material.ready() || !one_drs_admission::legacy_admin_sql_allowed(att.resp_msg))
+    {
+        if (att.resp_msg.empty()) att.resp_msg = "Native SQL maintenance authority is unresolved";
+        return Request::ACTION;
+    }
+
     cb.set_callback();
 
     int rc = logdb->exec_rd(oss, &cb);
@@ -156,6 +178,7 @@ Request::ErrorCode SystemAPI::sql_query(std::string& sql, RequestAttributes& att
     result = cb.get_result();
 
     cb.unset_callback();
+    rc = material.finish(rc);
 
     if ( rc != 0 )
     {

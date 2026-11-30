@@ -256,11 +256,11 @@ bool Record::from_xml(const std::string& body)
        !hex(generation,64)||!hex(instance,64)||
        (!group_sha.empty()&&!hex(group_sha,64))||(!request.waive.empty()&&!hex(group_sha,64))||
        !hex(compatibility_proof_sha,64)||
-       !std::set<std::string>{"PREPARED","AUTHORIZED","DISPATCHING","DISPATCHED","UNKNOWN","SETTLED","REJECTED","PHYSICALLY_CLOSED"}.count(phase))return false;
+       !std::set<std::string>{"PREPARED","AUTHORIZED","DISPATCH_PENDING","DISPATCHING","API_REFUSED","DISPATCHED","UNKNOWN","SETTLED","REJECTED","PHYSICALLY_CLOSED"}.count(phase))return false;
     term=static_cast<unsigned long long>(parsed_term);exercised=active==1;
     if((phase=="REJECTED")!=!no_dispatch_proof.empty()||
        (!no_dispatch_proof.empty()&&!hex(no_dispatch_proof,64))||
-       (phase=="REJECTED"&&exercised)||((phase=="SETTLED"||phase=="PHYSICALLY_CLOSED")&&(!exercised||!hex(terminal_proof,64)))||
+       ((phase=="PREPARED"||phase=="AUTHORIZED"||phase=="DISPATCH_PENDING"||phase=="API_REFUSED"||phase=="REJECTED")&&exercised)||((phase=="SETTLED"||phase=="PHYSICALLY_CLOSED")&&(!exercised||!hex(terminal_proof,64)))||
        (phase!="SETTLED"&&phase!="PHYSICALLY_CLOSED"&&!terminal_proof.empty()))return false;
     return one_drs_move_xml::equivalent(body,to_xml());
 }
@@ -434,8 +434,11 @@ bool Journal::transition(const std::string& nonce,const std::string& expected,
 {
     auto found=std::find_if(records.begin(),records.end(),[&](const auto& record){return record.request.nonce==nonce;});
     const std::set<std::pair<std::string,std::string>> edges={
-        {"PREPARED","AUTHORIZED"},{"PREPARED","REJECTED"},{"AUTHORIZED","DISPATCHING"},{"AUTHORIZED","REJECTED"},
-        {"DISPATCHING","DISPATCHED"},{"DISPATCHING","REJECTED"},{"DISPATCHING","UNKNOWN"},{"DISPATCHING","SETTLED"},
+        {"PREPARED","AUTHORIZED"},{"PREPARED","REJECTED"},
+        {"AUTHORIZED","DISPATCH_PENDING"},{"AUTHORIZED","REJECTED"},
+        {"DISPATCH_PENDING","DISPATCHING"},{"DISPATCH_PENDING","REJECTED"},
+        {"DISPATCHING","API_REFUSED"},{"API_REFUSED","REJECTED"},
+        {"DISPATCHING","DISPATCHED"},{"DISPATCHING","UNKNOWN"},{"DISPATCHING","SETTLED"},
         {"DISPATCHED","SETTLED"},{"DISPATCHED","UNKNOWN"},{"UNKNOWN","SETTLED"},
         {"DISPATCHING","PHYSICALLY_CLOSED"},{"DISPATCHED","PHYSICALLY_CLOSED"},{"UNKNOWN","PHYSICALLY_CLOSED"}};
     if(!valid||found==records.end()||found->phase!=expected||!edges.count({expected,next})||

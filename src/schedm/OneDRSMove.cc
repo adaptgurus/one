@@ -21,6 +21,7 @@
 #include "VirtualNetworkPool.h"
 #include "Nebula.h"
 #include "NebulaUtil.h"
+#include "NebulaLog.h"
 #include <openssl/rand.h>
 #include <algorithm>
 #include <chrono>
@@ -369,7 +370,8 @@ namespace
 {
 bool undispatched(const Record& r)
 {
-    return !r.exercised && (r.phase == "PREPARED" || r.phase == "AUTHORIZED");
+    return !r.exercised && (r.phase == "PREPARED" || r.phase == "AUTHORIZED" ||
+        r.phase == "DISPATCH_PENDING" || r.phase == "API_REFUSED");
 }
 
 bool reconcile_one_undispatched(int vid, std::string& error)
@@ -741,22 +743,25 @@ bool action_dispatch(const Plan& plan,const PlanAction& action,std::string& erro
     Journal journal(action.vm_id());const auto record=journal.find(plan.explicit_move_nonce());
     if(!journal.ready()||!record||!current_record(*record,plan,action))
     {error="Native dispatch lacks the original explicit move claim";return false;}
-    return journal.transition(record->request.nonce,"AUTHORIZED","DISPATCHING",false,"",error);
+    // This phase authorizes entry into the synchronous API, not creation of
+    // target History. The final API check publishes DISPATCHING separately.
+    return journal.transition(record->request.nonce,"AUTHORIZED","DISPATCH_PENDING",false,"",error);
 }
 
-void action_result(const Plan& plan,const PlanAction& action,bool accepted)
+void action_result(const Plan& plan,const PlanAction& action,bool accepted,bool api_invoked)
 {
-    if(plan.explicit_move_nonce().empty())return;
-    std::string token,closing,vm_sha,host_xml;
+    if(plan.explicit_move_nonce().empty() || !api_invoked)return;
+    std::string token,closing,vm_sha;
     if(!one_drs_admission::read_only_snapshot_token(token))return;
     auto vm=Nebula::instance().get_vmpool()->get_ro(action.vm_id());
     auto target=Nebula::instance().get_hpool()->get_ro(action.host_id());
     if(!vm||!target||!vm_digest(*vm,vm_sha))return;
-    target->to_xml(host_xml);
     if(!one_drs_admission::read_only_snapshot_token(closing)||closing!=token)return;
     Journal journal(action.vm_id());const auto original=journal.find(plan.explicit_move_nonce());
     if(!journal.ready()||!original||!current_record(*original,plan,action))return;
     const auto record=*original;std::string ignored;
+    one_drs_admission::SnapshotGuard material(token);
+    if(!material.ready())return;
     const bool exercised=target_lineage(record,*vm);
     if(accepted)
     {
@@ -775,12 +780,11 @@ void action_result(const Plan& plan,const PlanAction& action,bool accepted)
         !vm->capacity_admission_pending()&&!vm->cleanup_pending()&&!target->get_vm_ids().count(action.vm_id());
     if(no_dispatch)
     {
-        std::ostringstream proof;
-        for(const auto& value:{std::string("one-drs-no-dispatch-v1"),record.request.nonce,record.generation,
-                              record.snapshot.vm_sha,vm_sha,one_util::sha256_digest(host_xml),token})
-            one_drs_eligibility::field(proof,value);
-        journal.transition(record.request.nonce,record.phase,"REJECTED",false,
-                           one_util::sha256_digest(proof.str()),ignored);
+        // This is the observed API failure, not yet a terminal no-effect
+        // receipt. The original locked plan, source History, host accounting,
+        // absent successor History and unused reserve must be reconciled
+        // before releasing the original nonce.
+        journal.transition(record.request.nonce,record.phase,"API_REFUSED",false,"",ignored);
     }
     else if(record.phase=="DISPATCHING")
         journal.transition(record.request.nonce,record.phase,"UNKNOWN",exercised,"",ignored);
@@ -866,9 +870,10 @@ bool dispatch_vm(const VirtualMachine& vm,int target,bool live,
         if(!journal.ready()||!stored){error="Original native move claim is unavailable";return false;}
         record=*stored;
     }
-    auto& nd=Nebula::instance();auto raft=nd.get_raftm();std::string actual;
+    auto& nd=Nebula::instance();auto raft=nd.get_raftm();std::string actual, opening;
     const auto now=static_cast<long long>(time(nullptr));
-    if(record.phase!="DISPATCHING"||record.instance!=nd.get_planm()->request_instance()||
+    if(!one_drs_admission::read_only_snapshot_token(opening) ||
+       record.phase!="DISPATCH_PENDING"||record.instance!=nd.get_planm()->request_instance()||
        !raft||record.term!=raft->get_term()||(!raft->is_leader()&&!raft->is_solo())||
        att.checked_plan_id!=record.snapshot.cluster||att.checked_action_id!=0||
        att.checked_plan_generation!=record.generation||att.plan_action.generation!=record.generation||
@@ -911,6 +916,22 @@ bool dispatch_vm(const VirtualMachine& vm,int target,bool live,
         if(UserPool::authorize(auth)!=0||!waiver_policy(*cluster,maximum))
         {error="Native placement override authority was revoked";return false;}
     }
+    if(final_history)
+    {
+        // Still holding the original VM lock, bracket the final review with
+        // the material token and compare the original durable journal bytes.
+        // An unacknowledged transition must never permit add_history().
+        Journal journal(vm.get_oid());
+        const auto current=journal.find(record.request.nonce);
+        one_drs_admission::SnapshotGuard material(opening);
+        const auto finished=static_cast<long long>(time(nullptr));
+        if(!journal.ready() || !current || current->to_xml()!=record.to_xml() ||
+           !material.ready() || finished>=record.snapshot.expires_at ||
+           (!record.request.waive.empty()&&finished>=record.request.expires_at) ||
+           record.term!=raft->get_term() || (!raft->is_leader()&&!raft->is_solo()))
+        {error="Original pre-History admission changed or expired";return false;}
+        return journal.transition(record.request.nonce,"DISPATCH_PENDING","DISPATCHING",false,"",error);
+    }
     return true;
 }
 
@@ -931,7 +952,7 @@ bool placement_waivers(const VirtualMachine& vm,int target,const VMGroup& group,
         record=*stored;
     }
     if(record.request.waive.empty())return true;
-    const bool original_call=!explicit_nonce.empty()&&record.phase=="DISPATCHING"&&
+    const bool original_call=!explicit_nonce.empty()&&record.phase=="DISPATCH_PENDING"&&
         vm.hasHistory()&&vm.history_sequence()==record.snapshot.sequence&&vm.get_hid()==record.snapshot.source;
     const bool continuation=explicit_nonce.empty()&&target_lineage(record,vm)&&
         (record.phase=="DISPATCHING"||record.phase=="DISPATCHED");
@@ -1006,9 +1027,8 @@ bool readback(int vid,const std::string& nonce,const RequestAttributes& att,
     else if(lineage&&(record.phase=="DISPATCHING"||record.phase=="DISPATCHED")&&
             (vm->driver_request_pending()||vm->capacity_admission_pending()))
         status="IN_PROGRESS";
-    else if(record.phase=="DISPATCHING"&&!lineage&&vm->hasHistory()&&
-            vm->history_sequence()==record.snapshot.sequence&&vm->get_hid()==record.snapshot.source)
-        status="DISPATCHED";
+    // A durable History intent alone is not a dispatched operation.
+    // With no target lineage, retain UNKNOWN until actual terminal evidence.
     std::string drift="NONE";
     const bool exercised=record.exercised||lineage;
     if(!record.request.waive.empty()&&exercised&&record.phase!="REJECTED")

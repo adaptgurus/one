@@ -2041,10 +2041,38 @@ int retire_undispatched_move(const VirtualMachine& vm, const Context& ctx,
         !one_drs_material::project("vm_pool", body, material, failure) ||
         one_util::sha256_digest(material) != vm_sha256)
         return refuse("canonical VM is not the reviewed source");
-    bool next_present = false;
-    if (!select_one(database, "SELECT body FROM history WHERE vid=" + std::to_string(ctx.vm_id) +
-                    " AND seq=" + std::to_string(sequence + 1), body, next_present) || next_present)
-        return refuse("next History is present or unprovable");
+    // A separately persisted History row is authoritative, not merely the
+    // embedded copy in vm_pool. Never infer no dispatch from a sequence gap.
+    if (!row(database, "history", ctx.vm_id, sequence, body) || body.empty())
+        return refuse("original source History is unavailable");
+    ObjectXML history;
+    int vid = -1, seq = -1, hid = -1, cid = -1, ds = -1, pending = -1;
+    long long stime = -1, etime = -1;
+    if (history.update_from_str(body) != 0 ||
+        history.xpath(vid, "/HISTORY/OID", -1) != 0 ||
+        history.xpath(seq, "/HISTORY/SEQ", -1) != 0 ||
+        history.xpath(hid, "/HISTORY/HID", -1) != 0 ||
+        history.xpath(cid, "/HISTORY/CID", -1) != 0 ||
+        history.xpath(ds, "/HISTORY/DS_ID", -1) != 0 ||
+        history.xpath(stime, "/HISTORY/STIME", -1LL) != 0 ||
+        history.xpath(etime, "/HISTORY/ETIME", -1LL) != 0 ||
+        history.xpath(pending, "/HISTORY/DRIVER_REQUEST_PENDING", -1) != 0 ||
+        vid != ctx.vm_id || seq != sequence || hid != ctx.source_host_id ||
+        cid != ctx.plan_id || ds != ctx.datastore_id ||
+        stime != vm.get_history_stime() || stime <= 0 || etime != 0 || pending != 0)
+        return refuse("canonical source History differs from the original open placement");
+    // Verify all higher sequences, including a partially published or
+    // nonconsecutive successor, rather than just sequence + 1.
+    bool count_present = false;
+    if (!select_one(database, "SELECT COUNT(*) FROM history WHERE vid=" + std::to_string(ctx.vm_id) +
+                    " AND seq>" + std::to_string(sequence), body, count_present) ||
+        !count_present || body != "0")
+        return refuse("successor History is present or unprovable");
+    HostShareCapacity capacity;
+    vm.get_capacity(capacity);
+    if (vm.is_pinned() || !capacity.pci.empty() || !capacity.nodes.empty() ||
+        capacity.cpu <= 0 || capacity.mem <= 0)
+        return refuse("original source demand is not supported");
     for (int hid : {ctx.source_host_id, ctx.target_host_id})
     {
         if (!row(database, "host_pool", hid, -1, body) || body.empty())
@@ -2057,6 +2085,14 @@ int retire_undispatched_move(const VirtualMachine& vm, const Context& ctx,
         if (unique.size() != ids.size() ||
             (unique.count(ctx.vm_id) != 0) != (hid == ctx.source_host_id))
             return refuse("source or target host membership changed");
+        if (hid == ctx.source_host_id)
+        {
+            long long cpu = -1, memory = -1;
+            host.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
+            host.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
+            if (cpu < capacity.cpu || memory < capacity.mem)
+                return refuse("original source capacity is not accounted");
+        }
     }
     if (state.lease_state == "NONE" || state.plan_id != ctx.plan_id ||
         state.generation != ctx.generation)
@@ -2075,19 +2111,8 @@ int retire_undispatched_move(const VirtualMachine& vm, const Context& ctx,
             state.target_sequence != sequence + 1 || state.cleanup_state != "NONE" ||
             (state.action_state != "ADMITTING" && state.action_state != "RECOVERY_REQUIRED"))
             return refuse("matching reserve action is not an unused admission");
-        HostShareCapacity capacity;
-        vm.get_capacity(capacity);
-        if (vm.is_pinned() || !capacity.pci.empty() || !capacity.nodes.empty() ||
-            capacity.cpu != state.cpu || capacity.mem != state.memory)
+        if (capacity.cpu != state.cpu || capacity.mem != state.memory)
             return refuse("original demand differs from retained reserve");
-        if (!row(database, "host_pool", ctx.source_host_id, -1, body) || body.empty())
-            return refuse("source capacity readback is unavailable");
-        ObjectXML source(body);
-        long long cpu = -1, memory = -1;
-        source.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
-        source.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
-        if (cpu < state.cpu || memory < state.memory)
-            return refuse("original source capacity is not accounted");
     }
     if (!retire || (state.lease_state == "INVALID" && state.action_state == "NONE"))
     { error.clear(); return OK; }
@@ -2240,6 +2265,49 @@ int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
         return PROOF_REQUIRED;
     }
     return OK;
+}
+
+bool legacy_admin_sql_allowed(std::string& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    auto& nd = Nebula::instance();
+    for (const auto name : {"ONE_DRS_INSTALLATION_UUID", "ONE_DRS_FENCE_CONFIG",
+                            "ONE_DRS_SHARED_SECURITY_CONFIG"})
+    {
+        std::string value;
+        nd.get_configuration_attribute(name, value);
+        if (!value.empty())
+        {
+            error = "Arbitrary live SQL is disabled in a managed OneDRS realm; use native APIs";
+            return false;
+        }
+    }
+    auto tx = outer();
+    State state;
+    bool present = false;
+    if (!tx || !tx->active || !tx->usable || tx->failed || poisoned ||
+        exact_pending_local || !control_before.empty() ||
+        !load_state(state, present) || !present ||
+        state.to_xml() != tx->state.to_xml() || state.phase != "STABLE" ||
+        state.exact.present() || state.lease_state == "ACTIVE" ||
+        state.action_state != "NONE" || !same_term(state.term))
+    {
+        error = "Original native admission or material custody is unresolved";
+        return false;
+    }
+    std::string count;
+    bool observed = false;
+    if (!select_one(database, "SELECT COUNT(*) FROM system_attributes WHERE "
+        "name LIKE 'ONE_DRS_MOVE_V1_%' OR name LIKE 'ONE_DRS_SHARED_SECURITY_V1_%' OR "
+        "name LIKE 'ONE_DRS_FENCED_RECOVERY_V1_%' OR "
+        "name = 'ONE_DRS_OPERATOR_PUBLICATIONS_V1'", count, observed) ||
+        !observed || count != "0")
+    {
+        error = "Original OneDRS custody records exist or cannot be read; arbitrary live SQL is refused";
+        return false;
+    }
+    error.clear();
+    return true;
 }
 
 bool read_only_ready()

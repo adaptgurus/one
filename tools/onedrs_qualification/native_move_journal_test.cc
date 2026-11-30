@@ -84,8 +84,12 @@ try
         check(!journal.refuse(refusal,error),"existing move claim cannot be reclassified as pre-claim refusal");
         check(!journal.transition(original.request.nonce,"PREPARED","DISPATCHED",false,"",error),"skipping native authorization and dispatch is refused");
         check(journal.transition(original.request.nonce,"PREPARED","AUTHORIZED",false,"",error),"exact original plan authorization persists");
-        check(journal.transition(original.request.nonce,"AUTHORIZED","DISPATCHING",false,"",error),"dispatch intent is persisted once before provider call");
-        check(!journal.transition(original.request.nonce,"AUTHORIZED","DISPATCHING",false,"",error),"dispatch intent cannot be replayed");
+        check(!journal.transition(original.request.nonce,"AUTHORIZED","DISPATCHING",false,"",error),"final History intent cannot skip pre-History authorization");
+        check(journal.transition(original.request.nonce,"AUTHORIZED","DISPATCH_PENDING",false,"",error),"pre-History API authorization is persisted");
+        check(!journal.transition(original.request.nonce,"AUTHORIZED","DISPATCH_PENDING",false,"",error),"API authorization cannot be replayed");
+        check(!journal.transition(original.request.nonce,"DISPATCH_PENDING","DISPATCHED",true,"",error),"API authorization alone cannot report dispatch");
+        check(journal.transition(original.request.nonce,"DISPATCH_PENDING","DISPATCHING",false,"",error),"final History intent is persisted once");
+        check(!journal.transition(original.request.nonce,"DISPATCHING","REJECTED",false,std::string(64,'3'),error),"History intent cannot directly release the nonce on refusal");
     }
     {
         Journal journal(42,backend);check(journal.ready()&&journal.find(original.request.nonce)->phase=="DISPATCHING","original dispatch claim survives process-local cache loss");
@@ -100,6 +104,19 @@ try
         check(journal.transition(second.request.nonce,"PREPARED","AUTHORIZED",false,"",error),"next original authorization persists");
         check(!journal.transition(second.request.nonce,"AUTHORIZED","REJECTED",false,"",error),"no-effect rejection requires immutable proof");
         check(journal.transition(second.request.nonce,"AUTHORIZED","REJECTED",false,std::string(64,'3'),error),"pre-dispatch causal zero-effect evidence can retire original claim");
+    }
+    body.clear();
+    {
+        Journal journal(42,backend);
+        check(journal.prepare(original,error),"new pre-History recovery fixture");
+        check(journal.transition(original.request.nonce,"PREPARED","AUTHORIZED",false,"",error),"original authorization");
+        check(journal.transition(original.request.nonce,"AUTHORIZED","DISPATCH_PENDING",false,"",error),"original pending API entry");
+        check(journal.transition(original.request.nonce,"DISPATCH_PENDING","DISPATCHING",false,"",error),"original History intent");
+        check(journal.transition(original.request.nonce,"DISPATCHING","API_REFUSED",false,"",error),"observed API refusal is nonterminal");
+        check(!journal.idle(),"observed API refusal retains original nonce");
+        check(!journal.transition(original.request.nonce,"API_REFUSED","DISPATCHING",false,"",error),"API refusal never permits replay");
+        check(!journal.transition(original.request.nonce,"API_REFUSED","REJECTED",false,"",error),"terminal refusal needs original canonical proof");
+        check(journal.transition(original.request.nonce,"API_REFUSED","REJECTED",false,std::string(64,'3'),error),"terminal original no-effect proof releases claim");
     }
     body.clear();
     {

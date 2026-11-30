@@ -109,7 +109,14 @@ try
     Nebula::instance().bind(&db);
     one_drs_admission::enable(&db);
     std::string error,epoch;
-    check(one_drs_admission::capture_start(epoch,error)==one_drs_admission::OK,"actual admission state initializes in real SQLite");
+    const int opening=one_drs_admission::capture_start(epoch,error);
+    if(fresh)
+        check(opening==one_drs_admission::OK,"actual admission state initializes in real SQLite");
+    else
+    {
+        check(opening==one_drs_admission::STALE,"a new process must reload after native reconciliation");
+        check(one_drs_admission::capture_start(epoch,error)==one_drs_admission::OK,"reloaded source admission becomes coherent");
+    }
     const auto initial=token();auto original=sample();
     if(mode=="first")
     {
@@ -119,9 +126,10 @@ try
         check(db.hot_inserts==1&&!read(name(42)).empty(),"first native journal is physically stored once");
         check(token()==initial,"accepted first journal metadata preserves native admission token");
         check(journal.transition(original.request.nonce,"PREPARED","AUTHORIZED",false,"",error),"later native claim transition updates existing hot row");
-        check(journal.transition(original.request.nonce,"AUTHORIZED","DISPATCHING",false,"",error),"dispatch intent is durable before any hypothetical driver");
+        check(journal.transition(original.request.nonce,"AUTHORIZED","DISPATCH_PENDING",false,"",error),"pre-History API authorization is durable");
+        check(journal.transition(original.request.nonce,"DISPATCH_PENDING","DISPATCHING",false,"",error),"History intent is durable before any hypothetical driver");
         check(journal.transition(original.request.nonce,"DISPATCHING","UNKNOWN",false,"",error),"UNKNOWN original lineage persists through actual SQL");
-        check(db.hot_updates==3&&token()==initial,"journal transitions do not invalidate their own material authority");
+        check(db.hot_updates==4&&token()==initial,"journal transitions do not invalidate their own material authority");
     }
     else if(mode=="restart_unknown")
     {
@@ -201,6 +209,30 @@ try
         {Journal journal(43);check(journal.ready()&&journal.prepare(sample(43,"fresh-review-after-fault"),error),"separate recovered process verifies archive before a newly reviewed claim");}
         check(prior.empty()?db.archive_inserts==1:db.archive_inserts==0,"recovery inserts only an absent archive and never rewrites a committed one");
         {Journal journal(43);check(journal.find(sample(43).request.nonce)->to_xml()==completed_archive(),"original archived receipt survives actual storage-fault recovery");}
+    }
+    else if(mode=="legacy_guard")
+    {
+        {
+            one_drs_admission::MutationScope material;
+            check(material.ready()&&one_drs_admission::legacy_admin_sql_allowed(error),
+                  "empty unmanaged stable fixture permits legacy SQL");
+            check(material.finish(0)==0,"legacy observation does not mutate material");
+        }
+        Nebula::instance().set_test_realm("managed-test-realm");
+        {
+            one_drs_admission::MutationScope material;
+            check(!one_drs_admission::legacy_admin_sql_allowed(error),
+                  "managed realm refuses arbitrary SQL before custody creation");
+            material.finish(0);
+        }
+        Nebula::instance().set_test_realm("");
+        {Journal journal(42);check(journal.prepare(original,error),"original move custody is durable");}
+        {
+            one_drs_admission::MutationScope material;
+            check(!one_drs_admission::legacy_admin_sql_allowed(error),
+                  "durable native custody refuses arbitrary SQL even without a realm setting");
+            material.finish(0);
+        }
     }
     else if(mode=="concurrent")
     {

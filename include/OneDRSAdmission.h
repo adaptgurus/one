@@ -219,6 +219,10 @@ int require_source_restore(int vm_id, int target_host_id, bool enforced, std::st
 // Read-only readiness for reconciliation endpoints. Never initializes or
 // invalidates metadata, changes poison state, or writes a native record.
 bool read_only_ready();
+// Privileged arbitrary SQL cannot guarantee immutable OneDRS evidence or
+// replicated read-only semantics. Refuse it in a managed realm or while
+// durable custody/material uncertainty exists. Caller owns MutationScope.
+bool legacy_admin_sql_allowed(std::string& error);
 // Coherent observation only: read the current leader/process/material identity
 // without initialization, invalidation, lease acquisition or any metadata write.
 // Compare two tokens around all native RO reads; changed/unavailable is UNKNOWN.

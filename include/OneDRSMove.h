@@ -144,7 +144,9 @@ bool reconcile_physical_closure(int vid, int plan_id, int action_id,
                                 const std::string& identity, std::string& error);
 bool action_authority(const Plan&, const PlanAction&, bool& live, std::string& error);
 bool action_dispatch(const Plan&, const PlanAction&, std::string& error);
-void action_result(const Plan&, const PlanAction&, bool api_accepted);
+// api_invoked is true only at the synchronous native API return boundary.
+// Other planner failures cannot manufacture an observed API refusal.
+void action_result(const Plan&, const PlanAction&, bool api_accepted, bool api_invoked=false);
 void action_finished(const Plan&, bool successful);
 bool placement_waivers(const VirtualMachine&, int target, const VMGroup&,
                        const std::string& explicit_nonce,

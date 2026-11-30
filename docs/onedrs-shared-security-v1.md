@@ -605,3 +605,50 @@ reconciliation. The scan batch and inter-item time budget are bounded;
 individual native lock/database waits are not given a hard latency bound.
 R24 has been reviewed at source/interface level and not compiled, tested,
 packaged or deployed.
+
+## R25 separate pre-History authorization and observed API refusal
+
+The original explicit move now progresses PREPARED -> AUTHORIZED ->
+DISPATCH_PENDING -> DISPATCHING. DISPATCH_PENDING permits synchronous native
+API validation only. The final original VM-locked CPU/network, caller and
+placement-exception checks bracket the unchanged material token and re-read
+the exact journal before committing DISPATCHING. Only an acknowledged
+DISPATCHING transition permits the original API to publish target History.
+A nonterminal or unacknowledged journal cannot acquire new dispatch authority.
+
+A synchronous API failure with the original unexercised source observation
+can record API_REFUSED. It is not a terminal no-effect receipt. Only the
+actual API return boundary, never a generic planner failure, can supply that
+observation. The bounded R24 owner scan now handles DISPATCH_PENDING and
+API_REFUSED in addition to PREPARED/AUTHORIZED. It requires the original
+separately persisted open History, its exact source placement and no pending
+driver, a count of zero for *all* higher History sequences, and consistent
+source/target membership and source demand. Only then may it fail the exact
+matching plan, retire the unused matching reserve and publish REJECTED last.
+Other DISPATCHING/UNKNOWN attempts retain custody; a lost acknowledgement
+is not evidence of zero effect. Readback does not label a mere source-side
+DISPATCHING intent as dispatched. Existing terminal receipt format is retained.
+
+R25 deliberately protects retained evidence against the legacy unrestricted
+SQL maintenance APIs. Both one.system.sql and one.system.sqlquery are
+refused in a configured OneDRS realm or when durable original custody,
+an active action/lease, or unresolved material exists. The latter RPC's
+legacy backend call is not guaranteed read-only. Use the supported native
+information/readback APIs or independently controlled read-only database
+access for managed realms. This is an explicit maintenance compatibility
+restriction, not a claim to constrain a privileged administrator with direct
+database or filesystem access. Offline generic fsck refuses before its first
+fix when custody records, running-quota receipts or nonterminal admission
+state exist. Dry inspection remains possible subject to existing checks.
+Do not purge or renumber original native History, edit custody records,
+or bypass the guard to make a recovery appear successful. A custody-aware
+maintenance/migration procedure is required for such data.
+
+The native move-journal and selected real-SQL source fixtures now cover the
+new phase transitions, nonterminal API refusal, replay prohibition, source
+reconciliation reload boundary and legacy SQL guard. These are test sources
+only; no compiler, backend execution or automated qualification was run.
+Uniform R25 native writers are required. Earlier writers do not understand
+the new intermediate phases. Arbitrary multi-row mutation ambiguity, old
+unproven dispatch intent, changed original custody and actual external
+authority/runtime/enrollment prerequisites remain fail-closed.

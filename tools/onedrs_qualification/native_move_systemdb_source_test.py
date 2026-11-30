@@ -47,11 +47,15 @@ class Nebula
 {
     SystemDB* system=nullptr;
     RaftManager raft;
+    std::string realm;
 public:
     static Nebula& instance(){static Nebula value;return value;}
     void bind(SqlDB* db){delete system;system=new SystemDB(db);}
     void unbind(){delete system;system=nullptr;}
     RaftManager* get_raftm(){return &raft;}
+    void set_test_realm(const std::string& value){realm=value;}
+    void get_configuration_attribute(const std::string& name,std::string& value) const
+    {value=name=="ONE_DRS_INSTALLATION_UUID"?realm:"";}
     int select_sys_attribute(const std::string& key,std::string& value)
     {return system->select_sys_attribute(key,value);}
     int insert_sys_attribute(const std::string& key,const std::string& value,std::string& error)
@@ -109,10 +113,12 @@ namespace
 def selected(text):
     globals_ = text[text.index('constexpr const char* RECORD'):text.index('bool same_action(')]
     mutation = text[text.index('struct MutationScope::Impl'):text.index('\nnamespace\n{\nMutationScope::Impl* outer')]
+    helpers = text[text.index('\nnamespace\n{\nMutationScope::Impl* outer'):
+                   text.index('\nint write(SqlDB* db,')]
     bodies = [PREAMBLE, globals_, '\n}\n', function(text, 'void enable(SqlDB* db)'),
-              mutation, '\nnamespace\n{\n', function(text, 'MutationScope::Impl* outer()'),
-              function(text, 'bool material_begin('), '\n}\n',
+              mutation, helpers,
               function(text, 'int capture_start('),
+              function(text, 'bool legacy_admin_sql_allowed('),
               function(text, 'bool read_only_ready()'),
               function(text, 'bool read_only_snapshot_token('),
               function(text, 'bool persist_move_journal('),
@@ -133,10 +139,9 @@ def main():
     assert out.parent.is_dir() and out.parent.stat().st_uid == os.geteuid()
     assert os.statvfs(out.parent).f_bavail * os.statvfs(out.parent).f_frsize >= 1024**3
     text = (source / 'src/schedm/OneDRSAdmission.cc').read_text()
-    baseline = (reference / 'src/schedm/OneDRSAdmission.cc').read_text()
-    # The fallback is tested exactly and is not globally relaxed for this fix.
-    assert function(text, 'int raw_write(') == function(baseline, 'int raw_write(')
-    logdb = (reference / 'src/sql/LogDB.cc').read_text()
+    # R22-R25 deliberately changed the raw-write boundary. Extract the
+    # current production bodies verbatim, not the older reference guard.
+    logdb = (source / 'src/sql/LogDB.cc').read_text()
     assert 'return one_drs_admission::raw_write(this, cmd, [&]() { return _exec_wr_untracked(cmd, federated); });' in logdb
     out.mkdir(mode=0o700)
     stub = out / 'explicit-test-doubles'
@@ -156,7 +161,7 @@ def main():
             source / 'include/OneDRSAdmission.h', reference / 'src/nebula/SystemDB.cc',
             reference / 'src/sql/SqlDB.cc', reference / 'src/sql/SqliteDB.cc',
             reference / 'src/xml/ObjectXML.cc', reference / 'src/common/NebulaUtil.cc',
-            reference / 'src/sql/LogDB.cc', test, Path(__file__)]},
+            source / 'src/sql/LogDB.cc', test, Path(__file__)]},
         'generated_admission_sha256': sha(generated), 'database_receipts': []}
     started = time.monotonic()
 
@@ -199,7 +204,7 @@ def main():
             ('archive_fail', 'archive-failure'), ('archive_fault_restart', 'archive-failure'),
             ('archive_readback_fail', 'archive-readback'), ('archive_fault_restart', 'archive-readback'),
             ('hot_update_fail', 'hot-index-failure'), ('archive_fault_restart', 'hot-index-failure'),
-            ('concurrent', 'concurrent')]
+            ('concurrent', 'concurrent'), ('legacy_guard', 'legacy-guard')]
         for index, (mode, database) in enumerate(cases):
             path = out / (database + '.sqlite')
             run(str(index).zfill(2) + '-' + mode, [str(binary), mode, str(path)], 45)

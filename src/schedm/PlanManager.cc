@@ -753,11 +753,13 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     if(!one_drs_move::action_dispatch(plan,action,admission_error))
     {
         action.state(PlanState::ERROR);
-        if(admission==one_drs_admission::OK)
+        if(admission==one_drs_admission::OK && plan.explicit_move_nonce().empty())
         {
             context.transition=one_drs_admission::Transition::CLEANUP;
             std::string ignored;one_drs_admission::finish_action(context,false,ignored);
         }
+        // Explicit moves retain the exact unused action until their journal
+        // and canonical no-History evidence are reconciled by the owner.
         plan_pool->update(&plan);
         NebulaLog::error("PLM",admission_error);
         return false;
@@ -805,7 +807,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     }
 
     owner.reset(); // End identity before later planner/error writes.
-    one_drs_move::action_result(plan,action,rc==Request::SUCCESS);
+    one_drs_move::action_result(plan,action,rc==Request::SUCCESS,true);
     action.timestamp(time(nullptr));
 
     if (rc != Request::SUCCESS)
@@ -819,7 +821,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
                 vm->plan_id() == context.plan_id && vm->action_id() == context.action_id &&
                 vm->plan_action_generation() == context.generation &&
                 vm->get_hid() == context.target_host_id && vm->get_ds_id() == context.datastore_id;
-            if (vm && !published)
+            if (vm && !published && plan.explicit_move_nonce().empty())
             {
                 context.transition = one_drs_admission::Transition::CLEANUP;
                 string ignored;
