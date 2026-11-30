@@ -100,6 +100,91 @@ inline bool exact_text(ObjectXML& xml, const char* path, const std::string& expe
         xml.xpath(text, path, "") == 0 && text == expected;
 }
 
+// Compare the independently persisted original History with the caller's
+// locked native record. Unlike a settled move, the target may have STIME=0
+// before dispatch; this does not grant authority to skip driver correlation.
+inline bool source_restore_history(const std::string& body, const std::string& native,
+                                   int vm, int seq, int hid, int cid, int ds, bool source)
+{
+    std::string actual, observed, error;
+    if (body.empty() || native.empty() ||
+        !one_drs_material::project("history", body, actual, error) ||
+        !one_drs_material::project("history", native, observed, error) || actual != observed)
+        return false;
+    ObjectXML history;
+    int id = -1, sequence = -1, host = -1, cluster = -1, datastore = -1;
+    long long start = -1, end = -1;
+    return history.update_from_str(actual) == 0 &&
+        exact_number(history, "/HISTORY/OID", id) && id == vm &&
+        exact_number(history, "/HISTORY/SEQ", sequence) && sequence == seq &&
+        exact_number(history, "/HISTORY/HID", host) && host == hid &&
+        exact_number(history, "/HISTORY/CID", cluster) && cluster == cid &&
+        exact_number(history, "/HISTORY/DS_ID", datastore) && datastore == ds &&
+        exact_number(history, "/HISTORY/STIME", start) && start >= (source ? 1 : 0) &&
+        exact_number(history, "/HISTORY/ETIME", end) && end >= 0 &&
+        (end == 0 || end >= start);
+}
+
+// The independently stored current History is the authority for the
+// original cancellation markers and ETIME just written by the LCM. The
+// embedded VM copy may lag these fields, but no other material may differ.
+// Markers are monotonic; an already closed embedded time cannot be replaced.
+inline bool source_restore_vm(const std::string& body, const std::string& native,
+                              int vm, long long stamp, int seq, int hid, int cid, int ds)
+{
+    std::string actual, observed, error;
+    if (body.empty() || native.empty() ||
+        !one_drs_material::project("vm_pool", body, actual, error) ||
+        !one_drs_material::project("vm_pool", native, observed, error)) return false;
+    ObjectXML a, b;
+    if (a.update_from_str(actual) != 0 || b.update_from_str(observed) != 0) return false;
+    int prior_cancel = -1, prior_shared = -1;
+    long long prior_end = -1;
+    for (auto* xml : {&a, &b})
+    {
+        int id = -1, sequence = -1, history_id = -1, host = -1, cluster = -1, datastore = -1;
+        int canceling = -1, shared = -1;
+        long long start = -1, end = -1;
+        if (xml->count_nodes("/VM/HISTORY_RECORDS") != 1 ||
+            xml->count_nodes("/VM/HISTORY_RECORDS/HISTORY") != 1 ||
+            !exact_number(*xml, "/VM/ID", id) || id != vm ||
+            !exact_number(*xml, "/VM/STIME", start) || start != stamp || start <= 0 ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/OID", history_id) || history_id != vm ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/SEQ", sequence) || sequence != seq ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/HID", host) || host != hid ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/CID", cluster) || cluster != cid ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/DS_ID", datastore) || datastore != ds ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/ENFORCED_ADMISSION_CANCELING", canceling) ||
+            (canceling != 0 && canceling != 1) ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/ONE_DRS_SHARED_NOP_CANCELLATION", shared) ||
+            (shared != 0 && shared != 1) || shared > canceling ||
+            !exact_number(*xml, "/VM/HISTORY_RECORDS/HISTORY/ETIME", end) || end < 0)
+            return false;
+        if (xml == &a)
+        {
+            prior_cancel = canceling; prior_shared = shared; prior_end = end;
+        }
+        else if (canceling < prior_cancel || shared < prior_shared ||
+                 (prior_end != 0 && prior_end != end)) return false;
+        xml->remove_nodes("/VM/HISTORY_RECORDS/HISTORY/ENFORCED_ADMISSION_CANCELING");
+        xml->remove_nodes("/VM/HISTORY_RECORDS/HISTORY/ONE_DRS_SHARED_NOP_CANCELLATION");
+        xml->remove_nodes("/VM/HISTORY_RECORDS/HISTORY/ETIME");
+    }
+    // Preserve the root deployment identifier even though it is excluded
+    // from the ordinary material projection.
+    ObjectXML raw_a, raw_b;
+    std::string deploy_a, deploy_b;
+    if (raw_a.update_from_str(body) != 0 || raw_b.update_from_str(native) != 0 ||
+        raw_a.count_nodes("/VM/DEPLOY_ID") != 1 || raw_b.count_nodes("/VM/DEPLOY_ID") != 1 ||
+        raw_a.count_nodes("/VM/DEPLOY_ID/*") != 0 || raw_b.count_nodes("/VM/DEPLOY_ID/*") != 0 ||
+        raw_a.xpath(deploy_a, "/VM/DEPLOY_ID", "") != 0 ||
+        raw_b.xpath(deploy_b, "/VM/DEPLOY_ID", "") != 0 || deploy_a != deploy_b) return false;
+    std::ostringstream ax, bx;
+    ax << a; bx << b;
+    return one_drs_material::project("vm_pool", ax.str(), actual, error) &&
+        one_drs_material::project("vm_pool", bx.str(), observed, error) && actual == observed;
+}
+
 // A terminal source restoration can crash between clearing the independent
 // History flag and clearing the VM's embedded flag. The two copies must
 // otherwise describe exactly the same material History. No other differences

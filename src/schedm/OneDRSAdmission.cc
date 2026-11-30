@@ -2552,15 +2552,139 @@ void invalidate(const std::string& reason, bool unrelated)
     else if (tx && tx->active) tx->state = state;
 }
 
-int require_source_restore(int vm_id, int target_host_id, bool enforced, std::string& error)
+int require_source_restore(const VirtualMachine& vm, int cluster_id, int target_host_id,
+                           const HostShareCapacity& demand, bool accounted, bool enforced,
+                           std::string& error)
 {
-    if (active_context && active_context->transition == Transition::CLEANUP &&
-        enforced && active_context->vm_id == vm_id && active_context->operation == "migrate" &&
-        target_host_id >= 0 && target_host_id == active_context->source_host_id &&
-        active_context->target_host_id >= 0 && target_host_id != active_context->target_host_id)
-        return OK;
-    error = "Native cleanup capacity may restore only the exact original source under enforced capacity";
-    return PROOF_REQUIRED;
+    const auto refuse = [&](const std::string& reason)
+    { error = "Native original-source capacity restoration refused: " + reason; return PROOF_REQUIRED; };
+    if (!active_context || active_context->transition != Transition::CLEANUP || !enforced ||
+        active_context->operation != "migrate" || active_context->vm_id != vm.get_oid() ||
+        demand.vmid != vm.get_oid() || demand.cpu <= 0 || demand.mem <= 0 ||
+        !demand.nodes.empty() || !demand.pci.empty() || vm.is_pinned() ||
+        !vm.capacity_enforced() || !vm.hasHistory() || !vm.hasPreviousHistory() ||
+        vm.driver_request_pending() || vm.cleanup_pending() ||
+        target_host_id < 0 || target_host_id != active_context->source_host_id ||
+        vm.get_previous_hid() != target_host_id || vm.get_hid() != active_context->target_host_id ||
+        vm.get_hid() == target_host_id || cluster_id < 0 || vm.get_cid() != cluster_id ||
+        vm.get_previous_cid() != cluster_id || vm.get_ds_id() != active_context->datastore_id ||
+        vm.get_previous_ds_id() != vm.get_ds_id() || vm.history_sequence() <= 0 ||
+        vm.history_sequence() == INT_MAX)
+        return refuse("locked original placement or simple demand changed");
+    HostShareCapacity original_demand;
+    vm.get_capacity(original_demand);
+    if (original_demand.cpu != demand.cpu || original_demand.mem != demand.mem ||
+        !original_demand.nodes.empty() || !original_demand.pci.empty())
+        return refuse("capacity does not match the locked original VM");
+
+    const auto& ticket = vm.driver_request();
+    const int origin = vm.enforced_admission_state(), origin_lcm = vm.enforced_admission_lcm_state();
+    const bool migration_origin = (origin == VirtualMachine::ACTIVE &&
+                                  (origin_lcm == VirtualMachine::RUNNING || origin_lcm == VirtualMachine::UNKNOWN)) ||
+        ((origin == VirtualMachine::POWEROFF || origin == VirtualMachine::SUSPENDED) &&
+          origin_lcm == VirtualMachine::LCM_INIT);
+    // Only the two explicit original rollback paths may increase capacity.
+    // A generic terminal callback's server Context is not this authority.
+    const bool canceled = vm.enforced_admission_canceling() && migration_origin && ticket.token.empty() &&
+        !vm.checked_capacity_pending();
+    const bool transfer_failed = !vm.enforced_admission_canceling() && !vm.is_history_open() &&
+        vm.get_state() == VirtualMachine::ACTIVE && vm.get_lcm_state() == VirtualMachine::PROLOG_MIGRATE_FAILURE &&
+        origin == VirtualMachine::ACTIVE && origin_lcm == VirtualMachine::RUNNING &&
+        sha(ticket.token) && ticket.owner == one_drs_driver::instance() &&
+        ticket.operation == "TRANSFER" && ticket.result == "FAILURE" && !vm.checked_capacity_pending();
+    if (!canceled && !transfer_failed)
+        return refuse("no durable cancellation marker or exact original transfer failure");
+
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    bool present = false;
+    auto tx = outer();
+    if (!enabled.load() || !database || !tx || !tx->active || transaction->chain_failed() ||
+        exact_pending_local || !control_before.empty() ||
+        !load_state(state, present) || !present || state.exact.present() ||
+        state.process != instance || !same_term(state.term) ||
+        state.to_xml() != tx->state.to_xml() ||
+        (state.phase == "STABLE" ? poisoned : state.phase != "UNKNOWN" || state.uncertainty != "OWNED"))
+        return refuse("current durable admission or original material is unresolved");
+
+    const auto& context = *active_context;
+    const int sequence = vm.history_sequence();
+    if (same_action(state, context))
+    {
+        if (state.lease_state != "INVALID" || state.cleanup_state != "NONE" ||
+            state.source_sequence != sequence - 1 || state.target_sequence != sequence ||
+            state.cpu != demand.cpu || state.memory != demand.mem || !cleanup_plan_current(state) ||
+            context.generation != vm.plan_action_generation() ||
+            context.plan_id != vm.plan_id() || context.action_id != vm.action_id() ||
+            (state.phase != "STABLE" && state.cleanup_forbidden) ||
+            (transfer_failed && (state.action_state != "DISPATCH_AUTHORIZED" || state.cleanup_forbidden)) ||
+            (canceled && state.action_state != "ADMITTING" && state.action_state != "DISPATCH_AUTHORIZED" &&
+                         state.action_state != "RECOVERY_REQUIRED"))
+            return refuse("durable original protected action does not authorize this rollback");
+    }
+    else
+    {
+        // Preserve ordinary unprotected pre-driver cancellation, never
+        // infer that a missing/changed protected lease became unprotected.
+        if (!canceled || state.phase != "STABLE" || protected_cluster(cluster_id) != 0 ||
+            (state.action_state != "NONE" && state.vm_id == vm.get_oid()) ||
+            context.generation != vm.plan_action_generation())
+            return refuse("no exact original protected action or explicitly unprotected cancellation");
+        if (!context.generation.empty())
+        {
+            Plan plan;
+            State reviewed;
+            reviewed.plan_id = context.plan_id; reviewed.generation = context.generation;
+            reviewed.action_id = context.action_id; reviewed.vm_id = context.vm_id;
+            reviewed.target_host_id = context.target_host_id; reviewed.datastore_id = context.datastore_id;
+            if (context.plan_id != vm.plan_id() || context.action_id != vm.action_id() ||
+                !sha(context.generation) || !read_plan(context.plan_id, plan) ||
+                (plan.admission_proof().present() && plan.admission_proof().protection != "UNPROTECTED") ||
+                plan_protected(plan) != 0 || !cleanup_plan_current(reviewed))
+                return refuse("original unprotected plan identity or policy changed");
+        }
+    }
+
+    std::string persisted, observed, canonical;
+    vm.to_xml(observed);
+    if (!row(database, "vm_pool", vm.get_oid(), -1, persisted) ||
+        !one_drs_move_completion::source_restore_vm(persisted, observed, vm.get_oid(), vm.get_stime(),
+            sequence, vm.get_hid(), cluster_id, vm.get_ds_id()))
+        return refuse("canonical VM differs from the locked original");
+    for (bool previous : {true, false})
+    {
+        const int seq = previous ? sequence - 1 : sequence;
+        const int hid = previous ? target_host_id : vm.get_hid();
+        vm.native_history_xml(observed, previous);
+        if (!row(database, "history", vm.get_oid(), seq, persisted) ||
+            !one_drs_move_completion::source_restore_history(persisted, observed, vm.get_oid(), seq, hid,
+                cluster_id, vm.get_ds_id(), previous))
+            return refuse("canonical original History differs from the locked VM");
+    }
+    bool count_present = false;
+    if (!select_one(database, "SELECT COUNT(*) FROM history WHERE vid=" + std::to_string(vm.get_oid()) +
+                    " AND seq>" + std::to_string(sequence), persisted, count_present) ||
+        !count_present || persisted != "0")
+        return refuse("a newer or partially published History exists");
+    for (int host_id : {target_host_id, vm.get_hid()})
+    {
+        const bool source = host_id == target_host_id;
+        if (!row(database, "host_pool", host_id, -1, persisted) ||
+            !one_drs_move_completion::host_row(persisted, host_id, cluster_id, vm.get_oid(),
+                source && accounted, demand.cpu, demand.mem, canonical))
+            return refuse("source membership or target accounting is unresolved");
+        if (source && transfer_failed)
+        {
+            ObjectXML host(persisted);
+            int health = -1;
+            if (!one_drs_move_completion::exact_number(host, "/HOST/STATE", health) ||
+                health != Host::MONITORED)
+                return refuse("original running source is not monitored");
+        }
+    }
+    if (!same_term(state.term)) return refuse("native leader changed during restoration review");
+    error.clear();
+    return OK;
 }
 
 int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
@@ -2569,9 +2693,11 @@ int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
     if (!increase) return OK;
     if (active_context && active_context->transition == Transition::CLEANUP)
     {
-        // This is an original-source accounting restoration in a validated
-        // native rollback path, not a new placement or protection grant.
-        return require_source_restore(vm_id, target_host_id, enforced, error);
+        // A generic positive demand request cannot borrow cleanup authority.
+        // The explicit HostPool restoration path supplies its locked VM,
+        // original demand, independently persisted rows and durable lease.
+        error = "Original source restoration requires the explicit native rollback path";
+        return PROOF_REQUIRED;
     }
     if (!enabled.load() || !database)
     { error = "Native reserve admission has not initialized"; return STORAGE_ERROR; }

@@ -1102,7 +1102,7 @@ void LifeCycleManager::trigger_prolog_failure(int vid, const NativeDriverReply& 
                                    "failed target capacity release")) return;
                     std::string cleanup_error;
                     if (!persisted(hpool->add_capacity(vm->get_previous_hid(), sr, true,
-                                   &cleanup_error, {}, true), "original source capacity reservation")) return;
+                                   &cleanup_error, {}, vm.get()), "original source capacity reservation")) return;
                     one_drs_admission::CleanupIdentity cleanup;
                     if (one_drs_admission::begin_cleanup(original, vm->history_sequence() + 1,
                                                         cleanup, cleanup_error) != one_drs_admission::OK)

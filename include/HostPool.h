@@ -238,7 +238,7 @@ public:
     int add_capacity(int oid, HostShareCapacity &sr, bool enforce = false,
                      std::string* error = nullptr,
                      const std::function<int()>& persist_request = {},
-                     bool restore_source = false)
+                     const VirtualMachine* restore_source = nullptr)
     {
         auto host = get(oid);
         if (!host)
@@ -252,7 +252,8 @@ public:
         one_drs_admission::MutationScope admission(db);
         std::string reason;
         const int authority = restore_source ?
-            one_drs_admission::require_source_restore(sr.vmid, oid, enforce, reason) :
+            one_drs_admission::require_source_restore(*restore_source, host->get_cluster_id(), oid,
+                sr, host->get_vm_ids().count(sr.vmid) != 0, enforce, reason) :
             one_drs_admission::require_demand_proof(host->get_cluster_id(), sr.vmid,
                 oid, enforce, true, reason);
         if ((!admission.ready() && enforce && !restore_source) ||

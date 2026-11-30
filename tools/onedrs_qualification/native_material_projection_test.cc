@@ -112,6 +112,61 @@ int main()
         check(!history_row(wrong_host, wrong_host, 9, 3, 8, 4, 100, false, evidence),
               "wrong successor host is refused even when copies agree");
 
+        // R36: positive rollback capacity must refer to the exact current
+        // VM incarnation and both independently stored History records.
+        using one_drs_move_completion::source_restore_history;
+        using one_drs_move_completion::source_restore_vm;
+        const auto pending_target = change(successor, "<STIME>200", "<STIME>0");
+        check(source_restore_history(pending_target, pending_target, 9, 3, 8, 4, 100, false),
+              "original pre-driver target may have zero start time");
+        check(!source_restore_history(pending_target, pending_target, 9, 3, 8, 4, 100, true),
+              "source history requires an original start time");
+        check(source_restore_history(predecessor, predecessor, 9, 2, 7, 4, 100, true),
+              "closed original source history agrees with locked record");
+        check(!source_restore_history(change(predecessor, "<SEQ>2", "<SEQ>1"), predecessor,
+                                     9, 2, 7, 4, 100, true),
+              "changed independently stored source sequence is refused");
+        check(!source_restore_history(change(successor, "<CID>4", "<CID>5"), successor,
+                                     9, 3, 8, 4, 100, false),
+              "changed independently stored target cluster is refused");
+        const auto pending_history = change(pending_target, "</HISTORY>",
+            "<ENFORCED_ADMISSION_CANCELING>0</ENFORCED_ADMISSION_CANCELING>"
+            "<ONE_DRS_SHARED_NOP_CANCELLATION>0</ONE_DRS_SHARED_NOP_CANCELLATION></HISTORY>");
+        const auto canceling_history = change(pending_history,
+            "<ENFORCED_ADMISSION_CANCELING>0", "<ENFORCED_ADMISSION_CANCELING>1");
+        const auto restore_vm = [](const std::string& h)
+        {
+            return "<VM><ID>9</ID><STIME>1234</STIME><DEPLOY_ID>one-9</DEPLOY_ID>"
+                "<STATE>3</STATE><TEMPLATE><CPU>1</CPU><MEMORY>128</MEMORY></TEMPLATE>"
+                "<HISTORY_RECORDS>" + h + "</HISTORY_RECORDS></VM>";
+        };
+        check(source_restore_vm(restore_vm(pending_history), restore_vm(canceling_history),
+                               9, 1234, 3, 8, 4, 100),
+              "only the independently published forward cancellation marker may lag");
+        const auto shared_cancel = change(canceling_history,
+            "<ONE_DRS_SHARED_NOP_CANCELLATION>0", "<ONE_DRS_SHARED_NOP_CANCELLATION>1");
+        check(source_restore_vm(restore_vm(pending_history), restore_vm(shared_cancel),
+                               9, 1234, 3, 8, 4, 100),
+              "original shared cancellation marker may lag with its cancellation marker");
+        check(!source_restore_vm(restore_vm(canceling_history), restore_vm(pending_history),
+                                9, 1234, 3, 8, 4, 100),
+              "cancellation marker cannot be rolled back by stale VM observation");
+        check(!source_restore_vm(restore_vm(pending_history),
+            change(restore_vm(canceling_history), "<CPU>1", "<CPU>2"), 9, 1234, 3, 8, 4, 100),
+              "changed VM demand cannot authorize original capacity");
+        check(!source_restore_vm(restore_vm(pending_history),
+            change(restore_vm(canceling_history), "one-9", "one-10"), 9, 1234, 3, 8, 4, 100),
+              "changed deployment identity cannot authorize original capacity");
+        check(!source_restore_vm(restore_vm(pending_history),
+            change(restore_vm(canceling_history), "<STIME>1234", "<STIME>1235"), 9, 1234, 3, 8, 4, 100),
+              "changed original VM incarnation cannot authorize capacity");
+        check(source_restore_vm(restore_vm(pending_history),
+            restore_vm(change(pending_history, "<ETIME>0", "<ETIME>210")), 9, 1234, 3, 8, 4, 100),
+              "newly closed independent History may precede embedded VM publication");
+        check(!source_restore_vm(restore_vm(change(pending_history, "<ETIME>0", "<ETIME>210")),
+            restore_vm(change(pending_history, "<ETIME>0", "<ETIME>220")), 9, 1234, 3, 8, 4, 100),
+              "an already closed original History time cannot be rewritten");
+
         // R31: a split terminal marker is only recoverable if all other
         // persisted material matches the original source restoration.
         const auto cleanup_history = change(successor, "</HISTORY>",

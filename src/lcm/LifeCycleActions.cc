@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include <climits>
 #include "LifeCycleManager.h"
 #include "TransferManager.h"
 #include "DispatchManager.h"
@@ -457,7 +458,8 @@ bool LifeCycleManager::cancel_enforced_admission(
                             vm->get_cid() == vm->get_previous_cid();
     HostShareCapacity capacity;
     vm->get_capacity(capacity);
-    if ((!initial && !migration) || vm->is_pinned() ||
+    if ((!initial && !migration) || vm->history_sequence() < 0 ||
+        (migration && vm->history_sequence() == INT_MAX) || vm->is_pinned() ||
         !capacity.nodes.empty() || !capacity.pci.empty())
         return refused("origin, pinning, PCI, NUMA, datastore or cluster requires explicit reconciliation");
 
@@ -514,7 +516,7 @@ bool LifeCycleManager::cancel_enforced_admission(
         // existing source membership is idempotent and must not be double added.
         std::string capacity_error;
         const int rc = hpool->add_capacity(vm->get_previous_hid(), capacity, true,
-                                           &capacity_error, {}, true);
+                                           &capacity_error, {}, vm.get());
         if (!persisted(rc, "source capacity reservation")) return false;
     }
     vm->set_template_error_message("Enforced admission canceled before driver dispatch");

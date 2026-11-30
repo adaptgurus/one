@@ -11,6 +11,7 @@ class ObjectXML;
 class Plan;
 class PlanAction;
 class VirtualMachine;
+struct HostShareCapacity;
 
 namespace one_drs_admission
 {
@@ -245,7 +246,9 @@ int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
                          bool enforced, bool increase, std::string& error);
 // Only a validated native rollback may restore its exact original source.
 // This is cleanup authority, never a lease or protected dispatch grant.
-int require_source_restore(int vm_id, int target_host_id, bool enforced, std::string& error);
+int require_source_restore(const VirtualMachine& locked_vm, int cluster_id, int target_host_id,
+                           const HostShareCapacity& demand, bool accounted, bool enforced,
+                           std::string& error);
 // Read-only readiness for reconciliation endpoints. Never initializes or
 // invalidates metadata, changes poison state, or writes a native record.
 bool read_only_ready();
