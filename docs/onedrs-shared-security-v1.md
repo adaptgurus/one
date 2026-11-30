@@ -566,3 +566,42 @@ invent evidence. Native SQL backend behavior, lock ordering, term transitions,
 marker replay, capacity accounting and lifecycle compatibility still require
 compilation and targeted crash-injection qualification. No build, runtime
 test, RPM or deployment is claimed by this source delivery.
+
+## R24 abandoned explicit-move pre-dispatch reconciliation
+
+The PlanManager leader timer now scans a bounded batch of VM IDs for an
+unresolved, unexercised PREPARED or AUTHORIZED explicit move. The scanner
+shares the checked admission per-VM owner and takes the existing plan/VM,
+journal and material locks in that order. A current, unexpired AUTHORIZED
+READY action owned by the current term/instance is not canceled by the scan.
+An abandoned PREPARED publication, expired or superseded authorization, or
+failed original plan is eligible only if the original reviewed source can
+still be proven.
+
+The canonical VM projection must match the original review digest, the
+adopted identity and source placement must match, the VM must remain
+ACTIVE/RUNNING with its original open History and no pending driver,
+capacity, cleanup or reschedule operation, and an actual SELECT must prove
+absence of the next History row. Source and target membership must be
+consistent with no placement transfer. For a retained matching reserve,
+the single-step action must be unused, its exact identity and sequence
+must agree, and the original source capacity must remain accounted.
+
+The scanner validates these conditions before persisting ERROR for the
+matching original plan, then revalidates and retires only the matching
+unused reserve. It publishes a REJECTED move record last, with a
+no-dispatch proof bound to the original request, generation, owner, term,
+review, VM/host material, observed plan and post-retirement material token.
+A newer unrelated plan is never overwritten. Interruption leaves the
+original PREPARED/AUTHORIZED journal available for another bounded scan;
+no dispatch or replay is issued. The existing REJECTED readback shape
+is retained; AUTHORIZED rejection now follows this reconciliation path.
+
+This path does not settle DISPATCHING, DISPATCHED or UNKNOWN attempts, or
+infer no-dispatch from an absent original cluster plan, changed VM material,
+ambiguous canonical writes, a conflicting History or incomplete accounting.
+Those cases remain fail-closed and require their applicable authoritative
+reconciliation. The scan batch and inter-item time budget are bounded;
+individual native lock/database waits are not given a hard latency bound.
+R24 has been reviewed at source/interface level and not compiled, tested,
+packaged or deployed.

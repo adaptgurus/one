@@ -182,6 +182,13 @@ int finish_action(const Context& context, bool success, std::string& error);
 // Read canonical no-driver cancellation evidence; retire only its busy marker.
 // UNPROTECTED here means no matching retained action, not a dispatch grant.
 int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error);
+// The original explicit move journal is still PREPARED/AUTHORIZED, with
+// checked owner and plan/VM/journal locks held. Confirm canonical source
+// material and absence of target History/accounting before retiring only
+// the matching unused reserve admission.
+int retire_undispatched_move(const VirtualMachine& locked_vm, const Context& context,
+                            int sequence, const std::string& vm_sha256, bool retire,
+                            std::string& error);
 // Physically closed original VM, with durable running-quota accounting.
 // Retires only the matching busy marker after canonical host accounting checks.
 int retire_physically_closed_action(const VirtualMachine& locked_vm,

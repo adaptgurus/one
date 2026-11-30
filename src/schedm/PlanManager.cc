@@ -620,6 +620,7 @@ void PlanManager::timer_action()
     NebulaLog::info("PLM", "Starting Plan Manager timer action...");
 
     recover_generating_requests();
+    one_drs_move::reconcile_undispatched();
     execute_plans();
 
     // Periodically run DRS (Cluster optimization) for all clusters

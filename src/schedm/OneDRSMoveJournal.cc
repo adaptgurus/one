@@ -434,7 +434,7 @@ bool Journal::transition(const std::string& nonce,const std::string& expected,
 {
     auto found=std::find_if(records.begin(),records.end(),[&](const auto& record){return record.request.nonce==nonce;});
     const std::set<std::pair<std::string,std::string>> edges={
-        {"PREPARED","AUTHORIZED"},{"AUTHORIZED","DISPATCHING"},{"AUTHORIZED","REJECTED"},
+        {"PREPARED","AUTHORIZED"},{"PREPARED","REJECTED"},{"AUTHORIZED","DISPATCHING"},{"AUTHORIZED","REJECTED"},
         {"DISPATCHING","DISPATCHED"},{"DISPATCHING","REJECTED"},{"DISPATCHING","UNKNOWN"},{"DISPATCHING","SETTLED"},
         {"DISPATCHED","SETTLED"},{"DISPATCHED","UNKNOWN"},{"UNKNOWN","SETTLED"},
         {"DISPATCHING","PHYSICALLY_CLOSED"},{"DISPATCHED","PHYSICALLY_CLOSED"},{"UNKNOWN","PHYSICALLY_CLOSED"}};

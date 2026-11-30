@@ -135,6 +135,9 @@ bool scheduler_response(const std::string& payload, int cluster_id);
 // existing checked native Plan/OneDRSAdmission state machine.
 bool idle(int vm_id);
 bool settle_completed(const Plan&,std::string& error);
+// Bounded leader maintenance for abandoned PREPARED/AUTHORIZED requests.
+// Never dispatch, repeat a move or infer closure of a dispatched attempt.
+void reconcile_undispatched();
 // Historical physical closure is not a successful move or a no-dispatch refusal.
 bool reconcile_physical_closure(int vid, int plan_id, int action_id,
                                 const std::string& generation, const std::string& nonce,

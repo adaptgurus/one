@@ -365,6 +365,161 @@ bool settle_completed(const Plan& plan,std::string& error)
     return journal.transition(record->request.nonce,record->phase,"SETTLED",true,"",error,proof);
 }
 
+namespace
+{
+bool undispatched(const Record& r)
+{
+    return !r.exercised && (r.phase == "PREPARED" || r.phase == "AUTHORIZED");
+}
+
+bool reconcile_one_undispatched(int vid, std::string& error)
+{
+    auto& nd = Nebula::instance();
+    // The same process-local per-VM owner used by checked() prevents
+    // cancelling PREPARED while original publication is still in progress.
+    CheckedAdmission ownership(vid);
+    if (!ownership.acquired()) return false;
+    Record candidate;
+    {
+        Journal journal(vid);
+        const auto original = journal.unresolved();
+        if (!journal.ready() || !original || !undispatched(*original)) return false;
+        candidate = *original;
+    }
+    // Existing order: plan -> VM -> journal -> low material guard. Never
+    // take a mutable native object lock while holding a journal/material guard.
+    auto plan = nd.get_planpool()->get(candidate.snapshot.cluster);
+    if (!plan) { error = "Original cluster plan row is unavailable"; return false; }
+    auto vm = nd.get_vmpool()->get(vid);
+    if (!vm) { error = "Original source VM is unavailable"; return false; }
+    std::string token, closing, vm_sha, source_xml, target_xml;
+    if (!one_drs_admission::read_only_snapshot_token(token) ||
+        !vm_digest(*vm, vm_sha) || vm_sha != candidate.snapshot.vm_sha ||
+        !vm->hasHistory() || !vm->is_history_open() || vm->is_previous_history_open() ||
+        vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+        vm->get_state() != VirtualMachine::ACTIVE || vm->get_lcm_state() != VirtualMachine::RUNNING ||
+        vm->driver_request_pending() || vm->capacity_admission_pending() || vm->cleanup_pending() ||
+        vm->is_resched() || vm->history_sequence() != candidate.snapshot.sequence ||
+        vm->get_hid() != candidate.snapshot.source || vm->get_cid() != candidate.snapshot.cluster ||
+        vm->get_ds_id() != candidate.snapshot.datastore || vm->get_uid() != candidate.snapshot.uid ||
+        vm->get_gid() != candidate.snapshot.gid)
+    { error = "Original reviewed source has changed; retain move custody"; return false; }
+    Snapshot identity;
+    if (!adopted_identity(*vm, identity, error) || identity.realm != candidate.snapshot.realm ||
+        identity.resource != candidate.snapshot.resource || identity.tenant != candidate.snapshot.tenant ||
+        identity.grant != candidate.snapshot.grant) return false;
+    auto source = nd.get_hpool()->get_ro(candidate.snapshot.source);
+    auto target = nd.get_hpool()->get_ro(candidate.snapshot.target);
+    if (!source || !target || source->get_cluster_id() != candidate.snapshot.cluster ||
+        target->get_cluster_id() != candidate.snapshot.cluster ||
+        !source->get_vm_ids().count(vid) || target->get_vm_ids().count(vid))
+    { error = "Original source or destination capacity membership is unresolved"; return false; }
+    source->to_xml(source_xml); target->to_xml(target_xml);
+    if (!one_drs_admission::read_only_snapshot_token(closing) || closing != token)
+        return false;
+    Journal journal(vid);
+    const auto original = journal.find(candidate.request.nonce);
+    if (!journal.ready() || !original || !undispatched(*original) ||
+        original->to_xml() != candidate.to_xml()) return false;
+    one_drs_admission::SnapshotGuard material(token);
+    if (!material.ready()) return false;
+    auto raft = nd.get_raftm();
+    if (!raft || (!raft->is_leader() && !raft->is_solo())) return false;
+    const auto term = raft->get_term();
+    const auto now = static_cast<long long>(time(nullptr));
+    const bool same_generation = plan->generation() == candidate.generation;
+    const bool same_nonce = plan->explicit_move_nonce() == candidate.request.nonce;
+    if (same_generation != same_nonce)
+    { error = "Original plan generation and nonce disagree"; return false; }
+    one_drs_admission::Context context;
+    context.plan_id = candidate.snapshot.cluster; context.action_id = 0;
+    context.generation = candidate.generation; context.vm_id = vid;
+    context.source_host_id = candidate.snapshot.source; context.target_host_id = candidate.snapshot.target;
+    context.datastore_id = candidate.snapshot.datastore; context.operation = "migrate";
+    context.transition = one_drs_admission::Transition::CLEANUP;
+    if (same_generation)
+    {
+        if (!plan->checked_execution() || plan->actions().size() != 1)
+        { error = "Original explicit plan shape is invalid"; return false; }
+        const auto& action = plan->actions().front();
+        if (action.id() != 0 || action.vm_id() != vid ||
+            action.host_id() != candidate.snapshot.target ||
+            action.ds_id() != candidate.snapshot.datastore || action.operation() != "migrate" ||
+            plan->state() == PlanState::DONE || action.state() == PlanState::DONE)
+        { error = "Original plan contradicts its no-dispatch phase"; return false; }
+        const bool still_executable = candidate.phase == "AUTHORIZED" &&
+            candidate.instance == nd.get_planm()->request_instance() && candidate.term == term &&
+            now > 0 && now < candidate.snapshot.expires_at &&
+            (candidate.request.waive.empty() || now < candidate.request.expires_at) &&
+            plan->state() == PlanState::APPLYING && action.state() == PlanState::READY;
+        if (still_executable) return false;
+    }
+    const int checked = one_drs_admission::retire_undispatched_move(*vm, context,
+        candidate.snapshot.sequence, vm_sha, false, error);
+    if (checked != one_drs_admission::OK && checked != one_drs_admission::UNPROTECTED) return false;
+    if (same_generation)
+    {
+        const auto& action = plan->actions().front();
+        // Retire the exact plan first, after proving the canonical source,
+        // next-History absence and matching unused reserve. A crash before journal publication
+        // leaves its PREPARED/AUTHORIZED record, so this is replayable.
+        if (action.state() == PlanState::READY)
+        {
+            auto ready = plan->get_next_action();
+            if (!ready || ready->id() != 0) return false;
+            ready->state(PlanState::ERROR);
+            ready->timestamp(time(nullptr));
+        }
+        else if (action.state() != PlanState::ERROR &&
+                 !plan->action_finished(0, PlanState::ERROR))
+        { error = "Original unused plan cannot be marked failed"; return false; }
+        plan->check_completed();
+        if (plan->state() != PlanState::ERROR || nd.get_planpool()->update(plan.get()) != 0)
+        { error = "Original unused plan failure is not durable"; return false; }
+    }
+    const int retired = one_drs_admission::retire_undispatched_move(*vm, context,
+        candidate.snapshot.sequence, vm_sha, true, error);
+    if (retired != one_drs_admission::OK && retired != one_drs_admission::UNPROTECTED) return false;
+    std::string terminal_token;
+    if (!one_drs_admission::read_only_snapshot_token(terminal_token) ||
+        raft->get_term() != term || (!raft->is_leader() && !raft->is_solo())) return false;
+    std::ostringstream proof;
+    for (const auto& value : {std::string("one-drs-undispatched-original-v1"), candidate.request.nonce,
+        candidate.request_sha, candidate.snapshot.sha, candidate.generation, candidate.instance,
+        std::to_string(candidate.term), candidate.phase, vm_sha, one_util::sha256_digest(source_xml),
+        one_util::sha256_digest(target_xml), plan->sha256(), terminal_token})
+        one_drs_eligibility::field(proof, value);
+    return journal.transition(candidate.request.nonce, candidate.phase, "REJECTED", false,
+        one_util::sha256_digest(proof.str()), error);
+}
+}
+
+void reconcile_undispatched()
+{
+    static std::mutex scan_guard;
+    static int cursor = -1;
+    std::unique_lock<std::mutex> scan(scan_guard, std::try_to_lock);
+    if (!scan.owns_lock()) return;
+    std::string token;
+    if (!one_drs_admission::read_only_snapshot_token(token)) return;
+    auto& nd = Nebula::instance();
+    std::vector<int> ids;
+    if (nd.get_vmpool()->search(ids, "state <> 6 AND oid > " + std::to_string(cursor) +
+            " ORDER BY oid LIMIT 64") != 0 || ids.size() > 64) return;
+    if (ids.empty()) { cursor = -1; return; }
+    const auto deadline = Clock::now() + std::chrono::seconds(1);
+    for (int vid : ids)
+    {
+        if (Clock::now() >= deadline) break;
+        if (vid <= cursor) { cursor = -1; return; }
+        cursor = vid;
+        std::string error;
+        if (!reconcile_one_undispatched(vid, error) && !error.empty())
+            NebulaLog::info("PLM", "Original undispatched move remains held for VM " +
+                std::to_string(vid) + ": " + error);
+    }
+}
+
 bool preflight(int vid,int target,bool live,const RequestAttributes& att,
                std::string& response,std::string& error)
 {
@@ -609,7 +764,10 @@ void action_result(const Plan& plan,const PlanAction& action,bool accepted)
             journal.transition(record.request.nonce,"DISPATCHING","DISPATCHED",exercised,"",ignored);
         return;
     }
-    if(record.phase!="DISPATCHING"&&record.phase!="AUTHORIZED")return;
+    // AUTHORIZED is still before the durable dispatch boundary. Its
+    // original plan and reserve must be retired before terminal journal
+    // publication; leader maintenance handles that exact continuation.
+    if(record.phase!="DISPATCHING")return;
     const bool no_dispatch=!record.exercised&&!exercised&&vm_sha==record.snapshot.vm_sha&&
         vm->history_sequence()==record.snapshot.sequence&&vm->get_hid()==record.snapshot.source&&
         vm->get_ds_id()==record.snapshot.datastore&&vm->get_state()==VirtualMachine::ACTIVE&&

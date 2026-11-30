@@ -2010,6 +2010,97 @@ int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error)
     return finish_action(cleanup, false, error);
 }
 
+int retire_undispatched_move(const VirtualMachine& vm, const Context& ctx,
+                            int sequence, const std::string& vm_sha256, bool retire,
+                            std::string& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    const int rc = current(state, error);
+    if (rc != OK) return rc;
+    const auto refuse = [&](const std::string& reason) {
+        error = "Original no-dispatch reconciliation refused: " + reason;
+        return STALE;
+    };
+    if (state.phase != "STABLE" || ctx.transition != Transition::CLEANUP ||
+        ctx.operation != "migrate" || ctx.action_id != 0 ||
+        ctx.plan_id < 0 || ctx.vm_id != vm.get_oid() || !sha(ctx.generation) ||
+        !sha(vm_sha256) || sequence < 0 || sequence == INT_MAX ||
+        ctx.source_host_id < 0 || ctx.target_host_id < 0 ||
+        ctx.source_host_id == ctx.target_host_id || ctx.datastore_id < 0 ||
+        vm.get_lock_state() != PoolObjectSQL::ST_NONE ||
+        !vm.hasHistory() || !vm.is_history_open() || vm.is_previous_history_open() ||
+        vm.get_state() != VirtualMachine::ACTIVE || vm.get_lcm_state() != VirtualMachine::RUNNING ||
+        vm.driver_request_pending() || vm.capacity_admission_pending() || vm.cleanup_pending() ||
+        vm.is_resched() || vm.get_hid() != ctx.source_host_id ||
+        vm.get_cid() != ctx.plan_id || vm.get_ds_id() != ctx.datastore_id ||
+        vm.history_sequence() != sequence)
+        return refuse("source placement or original operation changed");
+    std::string body, material, failure;
+    if (!row(database, "vm_pool", ctx.vm_id, -1, body) || body.empty() ||
+        !one_drs_material::project("vm_pool", body, material, failure) ||
+        one_util::sha256_digest(material) != vm_sha256)
+        return refuse("canonical VM is not the reviewed source");
+    bool next_present = false;
+    if (!select_one(database, "SELECT body FROM history WHERE vid=" + std::to_string(ctx.vm_id) +
+                    " AND seq=" + std::to_string(sequence + 1), body, next_present) || next_present)
+        return refuse("next History is present or unprovable");
+    for (int hid : {ctx.source_host_id, ctx.target_host_id})
+    {
+        if (!row(database, "host_pool", hid, -1, body) || body.empty())
+        { error = "Original host accounting cannot be read"; return STORAGE_ERROR; }
+        ObjectXML host;
+        if (host.update_from_str(body) != 0) return refuse("host accounting XML is invalid");
+        std::vector<int> ids;
+        host.xpaths(ids, "/HOST/VMS/ID");
+        std::set<int> unique(ids.begin(), ids.end());
+        if (unique.size() != ids.size() ||
+            (unique.count(ctx.vm_id) != 0) != (hid == ctx.source_host_id))
+            return refuse("source or target host membership changed");
+    }
+    if (state.lease_state == "NONE" || state.plan_id != ctx.plan_id ||
+        state.generation != ctx.generation)
+    {
+        // Do not retire another plan or action. The caller can still close
+        // its own never-dispatched journal.
+        error.clear();
+        return UNPROTECTED;
+    }
+    if (state.lease_state == "COMPLETE" || state.steps != 1 || state.next_action != 0 ||
+        state.cleanup_state != "NONE")
+        return refuse("matching lease contradicts an unused single-action move");
+    if (state.action_state != "NONE")
+    {
+        if (!same_action(state, ctx) || state.source_sequence != sequence ||
+            state.target_sequence != sequence + 1 || state.cleanup_state != "NONE" ||
+            (state.action_state != "ADMITTING" && state.action_state != "RECOVERY_REQUIRED"))
+            return refuse("matching reserve action is not an unused admission");
+        HostShareCapacity capacity;
+        vm.get_capacity(capacity);
+        if (vm.is_pinned() || !capacity.pci.empty() || !capacity.nodes.empty() ||
+            capacity.cpu != state.cpu || capacity.mem != state.memory)
+            return refuse("original demand differs from retained reserve");
+        if (!row(database, "host_pool", ctx.source_host_id, -1, body) || body.empty())
+            return refuse("source capacity readback is unavailable");
+        ObjectXML source(body);
+        long long cpu = -1, memory = -1;
+        source.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
+        source.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
+        if (cpu < state.cpu || memory < state.memory)
+            return refuse("original source capacity is not accounted");
+    }
+    if (!retire || (state.lease_state == "INVALID" && state.action_state == "NONE"))
+    { error.clear(); return OK; }
+    state.lease_state = "INVALID";
+    state.action_state = "NONE";
+    state.cleanup_forbidden = true;
+    state.epoch = nonce();
+    state.cause = "NATIVE_EXPLICIT_MOVE_NEVER_DISPATCHED";
+    if (!sha(state.epoch) || !save_state(state))
+    { error = "Original unused move admission retirement is unresolved"; return STORAGE_ERROR; }
+    error.clear(); return OK;
+}
+
 int retire_physically_closed_action(const VirtualMachine& locked_vm,
                                     const std::string& identity, std::string& error)
 {
