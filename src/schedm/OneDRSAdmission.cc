@@ -1797,30 +1797,52 @@ bool cleanup_rows(const State& state, bool restored, std::string& vm_body,
 {
     const auto refuse = [&](const std::string& why)
     { error = "Native source cleanup refused: " + why; return false; };
+    using one_drs_move_completion::exact_number;
+    using one_drs_move_completion::exact_text;
     if (state.operation != "migrate" || state.source_host_id < 0 || state.target_host_id < 0 ||
         state.source_host_id == state.target_host_id || state.source_sequence < 0 ||
+        state.source_sequence == INT_MAX ||
         state.target_sequence != state.source_sequence + 1 || state.target_sequence == INT_MAX ||
+        (restored && state.cleanup_sequence != state.target_sequence + 1) ||
         state.datastore_id < 0)
         return refuse("original placement identity is incomplete");
     if (!row(database, "vm_pool", state.vm_id, -1, vm_body) || vm_body.empty())
         return refuse("VM row is unavailable");
     ObjectXML vm(vm_body);
-    std::vector<int> sequences;
-    vm.xpaths(sequences, "/VM/HISTORY_RECORDS/HISTORY/SEQ");
-    int sequence = -1;
-    for (int item : sequences) sequence = std::max(sequence, item);
+    int sequence = -1, vid = -1;
     const int expected_sequence = restored ? state.cleanup_sequence : state.target_sequence;
-    if (sequence != expected_sequence ||
+    if (!exact_number(vm, "/VM/ID", vid) || vid != state.vm_id ||
+        vm.count_nodes("/VM/HISTORY_RECORDS/HISTORY") != 1 ||
+        !exact_number(vm, "/VM/HISTORY_RECORDS/HISTORY/SEQ", sequence) ||
+        sequence != expected_sequence ||
         !row(database, "history", state.vm_id, sequence, history_body) || history_body.empty())
         return refuse("current canonical history sequence changed");
     ObjectXML history(history_body);
-    int current_hid = -1, current_ds = -1, pending = -1;
-    history.xpath(current_hid, "/HISTORY/HID", -1);
-    history.xpath(current_ds, "/HISTORY/DS_ID", -1);
-    history.xpath(pending, "/HISTORY/DRIVER_REQUEST_PENDING", -1);
-    if (current_hid != (restored ? state.source_host_id : state.target_host_id) ||
+    int current_hid = -1, current_ds = -1, pending = -1, current_vid = -1;
+    int current_seq = -1, current_cid = -1, embedded_hid = -1, embedded_ds = -1;
+    int embedded_cid = -1, embedded_vid = -1;
+    if (!exact_number(history, "/HISTORY/OID", current_vid) || current_vid != state.vm_id ||
+        !exact_number(history, "/HISTORY/SEQ", current_seq) || current_seq != sequence ||
+        !exact_number(history, "/HISTORY/HID", current_hid) ||
+        !exact_number(history, "/HISTORY/DS_ID", current_ds) ||
+        !exact_number(history, "/HISTORY/CID", current_cid) || current_cid < 0 ||
+        !exact_number(history, "/HISTORY/DRIVER_REQUEST_PENDING", pending) ||
+        !exact_number(vm, "/VM/HISTORY_RECORDS/HISTORY/OID", embedded_vid) ||
+        !exact_number(vm, "/VM/HISTORY_RECORDS/HISTORY/HID", embedded_hid) ||
+        !exact_number(vm, "/VM/HISTORY_RECORDS/HISTORY/DS_ID", embedded_ds) ||
+        !exact_number(vm, "/VM/HISTORY_RECORDS/HISTORY/CID", embedded_cid) ||
+        embedded_vid != current_vid || embedded_hid != current_hid ||
+        embedded_ds != current_ds || embedded_cid != current_cid ||
+        current_hid != (restored ? state.source_host_id : state.target_host_id) ||
         current_ds != state.datastore_id || pending != 0)
         return refuse("source/destination, datastore or outstanding driver request changed");
+    std::string count;
+    bool count_present = false;
+    if (!select_one(database, "SELECT COUNT(*) FROM history WHERE vid=" +
+                    std::to_string(state.vm_id) + " AND seq>" +
+                    std::to_string(sequence), count, count_present) ||
+        !count_present || count != "0")
+        return refuse("a later or partially published History cannot be ruled out");
 
     std::string failed_body, source_body;
     if (!row(database, "history", state.vm_id, state.target_sequence, failed_body) || failed_body.empty() ||
@@ -1828,25 +1850,37 @@ bool cleanup_rows(const State& state, bool restored, std::string& vm_body,
         return refuse("original source or failed target history is unavailable");
     ObjectXML failed(failed_body), source(source_body);
     int pid = -2, aid = -1, target_hid = -1, target_ds = -1, source_hid = -1, source_ds = -1;
-    int failed_pending = -1, closed = 0, origin = -1, origin_lcm = -1;
-    std::string generation, token, owner, result, operation;
-    failed.xpath(pid, "/HISTORY/PLAN_ID", -2); failed.xpath(aid, "/HISTORY/ACTION_ID", -1);
-    failed.xpath(generation, "/HISTORY/PLAN_ACTION_GENERATION", "");
-    failed.xpath(target_hid, "/HISTORY/HID", -1); failed.xpath(target_ds, "/HISTORY/DS_ID", -1);
-    failed.xpath(token, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
-    failed.xpath(owner, "/HISTORY/DRIVER_REQUEST_OWNER", "");
-    failed.xpath(operation, "/HISTORY/DRIVER_REQUEST_OPERATION", "");
-    failed.xpath(result, "/HISTORY/DRIVER_REQUEST_RESULT", "");
-    failed.xpath(failed_pending, "/HISTORY/DRIVER_REQUEST_PENDING", -1);
-    failed.xpath(closed, "/HISTORY/ETIME", 0);
-    failed.xpath(origin, "/HISTORY/ENFORCED_ADMISSION_STATE", -1);
-    failed.xpath(origin_lcm, "/HISTORY/ENFORCED_ADMISSION_LCM_STATE", -1);
-    source.xpath(source_hid, "/HISTORY/HID", -1); source.xpath(source_ds, "/HISTORY/DS_ID", -1);
-    if (pid != state.plan_id || aid != state.action_id || generation != state.generation ||
+    int failed_pending = -1, origin = -1, origin_lcm = -1;
+    int failed_vid = -1, failed_seq = -1, failed_cid = -1;
+    int source_vid = -1, source_seq = -1, source_cid = -1;
+    long long closed = 0;
+    std::string token;
+    if (!exact_number(failed, "/HISTORY/OID", failed_vid) || failed_vid != state.vm_id ||
+        !exact_number(failed, "/HISTORY/SEQ", failed_seq) || failed_seq != state.target_sequence ||
+        !exact_number(failed, "/HISTORY/CID", failed_cid) || failed_cid != current_cid ||
+        !exact_number(source, "/HISTORY/OID", source_vid) || source_vid != state.vm_id ||
+        !exact_number(source, "/HISTORY/SEQ", source_seq) || source_seq != state.source_sequence ||
+        !exact_number(source, "/HISTORY/CID", source_cid) || source_cid != current_cid ||
+        !exact_number(failed, "/HISTORY/PLAN_ID", pid) ||
+        !exact_number(failed, "/HISTORY/ACTION_ID", aid) ||
+        !exact_text(failed, "/HISTORY/PLAN_ACTION_GENERATION", state.generation) ||
+        !exact_number(failed, "/HISTORY/HID", target_hid) ||
+        !exact_number(failed, "/HISTORY/DS_ID", target_ds) ||
+        failed.xpath(token, "/HISTORY/DRIVER_REQUEST_TOKEN", "") != 0 ||
+        !exact_text(failed, "/HISTORY/DRIVER_REQUEST_TOKEN", token) ||
+        !exact_text(failed, "/HISTORY/DRIVER_REQUEST_OWNER", one_drs_driver::instance()) ||
+        !exact_text(failed, "/HISTORY/DRIVER_REQUEST_OPERATION", "TRANSFER") ||
+        !exact_text(failed, "/HISTORY/DRIVER_REQUEST_RESULT", "FAILURE") ||
+        !exact_number(failed, "/HISTORY/DRIVER_REQUEST_PENDING", failed_pending) ||
+        !exact_number(failed, "/HISTORY/ETIME", closed) ||
+        !exact_number(failed, "/HISTORY/ENFORCED_ADMISSION_STATE", origin) ||
+        !exact_number(failed, "/HISTORY/ENFORCED_ADMISSION_LCM_STATE", origin_lcm) ||
+        !exact_number(source, "/HISTORY/HID", source_hid) ||
+        !exact_number(source, "/HISTORY/DS_ID", source_ds) ||
+        pid != state.plan_id || aid != state.action_id ||
         target_hid != state.target_host_id || target_ds != state.datastore_id ||
         source_hid != state.source_host_id || source_ds != state.datastore_id ||
-        !sha(token) || owner != one_drs_driver::instance() || result != "FAILURE" ||
-        operation != "TRANSFER" || failed_pending != 0 || closed <= 0 ||
+        !sha(token) || failed_pending != 0 || closed <= 0 ||
         origin != VirtualMachine::ACTIVE || origin_lcm != VirtualMachine::RUNNING)
         return refuse("the exact original transfer failure was not acknowledged in this process");
 
@@ -1865,32 +1899,34 @@ bool cleanup_rows(const State& state, bool restored, std::string& vm_body,
         std::string body;
         if (!row(database, "host_pool", host_id, -1, body) || body.empty())
             return refuse("source or target host is unavailable");
-        ObjectXML host(body);
-        std::vector<int> ids;
-        host.xpaths(ids, "/HOST/VMS/ID");
-        std::set<int> distinct(ids.begin(), ids.end());
-        if (distinct.size() != ids.size()) return refuse("host membership is inconsistent");
         const bool source_host = host_id == state.source_host_id;
-        if ((distinct.count(state.vm_id) != 0) != source_host)
+        std::string canonical;
+        if (!one_drs_move_completion::host_row(body, host_id, current_cid, state.vm_id,
+                source_host, state.cpu, state.memory, canonical))
             return refuse("original source accounting is not owned or target accounting remains");
         if (source_host)
         {
+            ObjectXML host(body);
             int health = -1;
-            long long cpu = -1, memory = -1;
-            host.xpath(health, "/HOST/STATE", -1);
-            host.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
-            host.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
-            if (health != Host::MONITORED || cpu < state.cpu || memory < state.memory)
-                return refuse("original source health or reserved capacity is uncertain");
+            if (!exact_number(host, "/HOST/STATE", health) || health != Host::MONITORED)
+                return refuse("original source health is uncertain");
         }
     }
     if (restored)
     {
-        std::string nonce_value, owner_value;
-        history.xpath(nonce_value, "/HISTORY/ONE_DRS_CLEANUP_NONCE", "");
-        history.xpath(owner_value, "/HISTORY/ONE_DRS_CLEANUP_OWNER", "");
-        if (nonce_value != state.cleanup_nonce || owner_value != state.cleanup_owner)
+        int restored_pid = -2, restored_aid = -1;
+        if (!exact_number(history, "/HISTORY/PLAN_ID", restored_pid) ||
+            !exact_number(history, "/HISTORY/ACTION_ID", restored_aid) ||
+            restored_pid != state.plan_id || restored_aid != state.action_id ||
+            !exact_text(history, "/HISTORY/PLAN_ACTION_GENERATION", state.generation) ||
+            !exact_text(history, "/HISTORY/ONE_DRS_CLEANUP_NONCE", state.cleanup_nonce) ||
+            !exact_text(history, "/HISTORY/ONE_DRS_CLEANUP_OWNER", state.cleanup_owner))
             return refuse("restored source history has a different cleanup identity");
+        std::string vm_material, history_material;
+        if (!one_drs_move_completion::cleanup_marker_pair(vm_body, history_body,
+                state.vm_id, state.cleanup_sequence, state.cleanup_nonce,
+                state.cleanup_owner, false, vm_material, history_material))
+            return refuse("restored source VM and History copies disagree");
     }
     error.clear();
     return true;
@@ -1899,7 +1935,13 @@ bool cleanup_rows(const State& state, bool restored, std::string& vm_body,
 bool cleanup_plan_current(const State& state)
 {
     Plan plan;
-    return read_plan(state.plan_id, plan) && plan.generation() == state.generation &&
+    std::string index;
+    bool present = false;
+    return read_plan(state.plan_id, plan) && plan.cid() == state.plan_id &&
+        plan.generation() == state.generation &&
+        select_one(database, "SELECT state FROM plan_pool WHERE cid=" +
+                   std::to_string(state.plan_id), index, present) && present &&
+        index == std::to_string(static_cast<int>(plan.state())) &&
         state.action_id >= 0 && state.action_id < static_cast<int>(plan.actions().size()) &&
         plan.actions()[state.action_id].id() == state.action_id &&
         plan.actions()[state.action_id].vm_id() == state.vm_id &&
@@ -2030,7 +2072,8 @@ int authorize_cleanup_dispatch(const Context& ctx, const CleanupIdentity& identi
     return OK;
 }
 
-int finish_cleanup(const Context& ctx, const CleanupIdentity& identity, bool success,
+int finish_cleanup(const VirtualMachine& locked_vm, const Context& ctx,
+                   const CleanupIdentity& identity, bool success,
                    const std::function<int()>& persist_terminal, std::string& error)
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
@@ -2038,7 +2081,7 @@ int finish_cleanup(const Context& ctx, const CleanupIdentity& identity, bool suc
     int rc = current(state, error, true);
     if (rc != OK) return rc;
     if (!cleanup_identity_matches(state, ctx, identity) || state.cleanup_forbidden ||
-        state.lease_state != "INVALID" ||
+        state.lease_state != "INVALID" || !cleanup_plan_current(state) ||
         !((state.action_state == "DISPATCH_AUTHORIZED" && state.cleanup_state == "DISPATCHED") ||
           (success && state.action_state == "NONE" && state.cleanup_state == "COMPLETE")) ||
         ((state.phase != "STABLE" || poisoned) && state.uncertainty != "OWNED"))
@@ -2047,19 +2090,40 @@ int finish_cleanup(const Context& ctx, const CleanupIdentity& identity, bool suc
     if (!cleanup_rows(state, true, vm_body, history_body, error)) return STALE;
     ObjectXML vm(vm_body), history(history_body);
     int state_vm = -1, lcm = -1;
-    std::string result, owner, operation, token;
-    vm.xpath(state_vm, "/VM/STATE", -1); vm.xpath(lcm, "/VM/LCM_STATE", -1);
-    history.xpath(result, "/HISTORY/DRIVER_REQUEST_RESULT", "");
-    history.xpath(owner, "/HISTORY/DRIVER_REQUEST_OWNER", "");
-    history.xpath(operation, "/HISTORY/DRIVER_REQUEST_OPERATION", "");
-    history.xpath(token, "/HISTORY/DRIVER_REQUEST_TOKEN", "");
-    if (result != (success ? "SUCCESS" : "FAILURE") || owner != one_drs_driver::instance() ||
-        operation != state.cleanup_operation || !sha(token) || state_vm != VirtualMachine::ACTIVE ||
-        (success ? lcm != VirtualMachine::RUNNING :
+    std::string token;
+    long long stime = -1, etime = -1;
+    using one_drs_move_completion::exact_number;
+    using one_drs_move_completion::exact_text;
+    if (!exact_number(vm, "/VM/STATE", state_vm) ||
+        !exact_number(vm, "/VM/LCM_STATE", lcm) ||
+        !exact_text(history, "/HISTORY/DRIVER_REQUEST_RESULT", success ? "SUCCESS" : "FAILURE") ||
+        !exact_text(history, "/HISTORY/DRIVER_REQUEST_OWNER", one_drs_driver::instance()) ||
+        !exact_text(history, "/HISTORY/DRIVER_REQUEST_OPERATION", state.cleanup_operation) ||
+        history.xpath(token, "/HISTORY/DRIVER_REQUEST_TOKEN", "") != 0 ||
+        !exact_text(history, "/HISTORY/DRIVER_REQUEST_TOKEN", token) ||
+        !sha(token) || state_vm != VirtualMachine::ACTIVE ||
+        (success ? (lcm != VirtualMachine::RUNNING ||
+            !exact_number(history, "/HISTORY/STIME", stime) || stime <= 0 ||
+            !exact_number(history, "/HISTORY/ETIME", etime) || etime != 0) :
          (lcm != VirtualMachine::BOOT_FAILURE && lcm != VirtualMachine::BOOT_MIGRATE_FAILURE)))
     { error = "Source cleanup lacks its exact acknowledged terminal driver outcome"; return STALE; }
+    // The callback may only write the original locked VM incarnation. Compare
+    // its material before allowing writes, not just after the callback.
+    std::string before_vm, before_history, locked_body, locked_history;
+    std::string locked_vm_material, locked_history_material;
+    locked_vm.to_xml(locked_body);
+    locked_vm.native_history_xml(locked_history);
+    if (!one_drs_move_completion::cleanup_marker_pair(vm_body, history_body,
+            state.vm_id, state.cleanup_sequence, state.cleanup_nonce,
+            state.cleanup_owner, false, before_vm, before_history) ||
+        !one_drs_move_completion::cleanup_marker_pair(locked_body, locked_history,
+            state.vm_id, state.cleanup_sequence, state.cleanup_nonce,
+            state.cleanup_owner, false, locked_vm_material, locked_history_material) ||
+        before_vm != locked_vm_material || before_history != locked_history_material)
+    { error = "Original restored source VM and locked native material disagree"; return STALE; }
     if (success)
     {
+        const auto term = state.term;
         if (!persist_terminal)
         { error = "Source cleanup requires durable marker retirement"; return STORAGE_ERROR; }
         auto cleanup = ctx;
@@ -2070,12 +2134,31 @@ int finish_cleanup(const Context& ctx, const CleanupIdentity& identity, bool suc
         const int scope_rc = mutation.finish(canonical_rc);
         if (canonical_rc != 0)
         { error = "Source cleanup marker retirement remains unresolved"; return STORAGE_ERROR; }
+        // An ambiguous compound acknowledgement must be ordered before
+        // readback; neither a stale local view nor a callback return alone
+        // is sufficient to clear original uncertainty.
+        if (scope_rc != 0 && !material_barrier(term))
+        { error = "Source cleanup acknowledgement barrier is unresolved"; return STORAGE_ERROR; }
         bool present = false;
-        if (!load_state(state, present) || !present ||
+        std::string after_vm, after_history, verified_vm, verified_history;
+        if (!same_term(term) || exact_pending_local || !control_before.empty() ||
+            !load_state(state, present) || !present || state.exact.present() ||
+            state.process != instance || state.term != term ||
             !cleanup_identity_matches(state, ctx, identity) || state.cleanup_forbidden ||
-            (scope_rc != 0 && state.uncertainty != "OWNED"))
+            state.lease_state != "INVALID" || !cleanup_plan_current(state) ||
+            !((state.action_state == "DISPATCH_AUTHORIZED" && state.cleanup_state == "DISPATCHED") ||
+              (state.action_state == "NONE" && state.cleanup_state == "COMPLETE")) ||
+            ((state.phase != "STABLE" || poisoned || scope_rc != 0) &&
+             state.uncertainty != "OWNED") ||
+            !cleanup_rows(state, true, verified_vm, verified_history, error) ||
+            !one_drs_move_completion::cleanup_marker_pair(verified_vm, verified_history,
+                state.vm_id, state.cleanup_sequence, state.cleanup_nonce,
+                state.cleanup_owner, true, after_vm, after_history) ||
+            before_vm != after_vm || before_history != after_history)
         { error = "Source cleanup metadata retirement remains unresolved"; return STORAGE_ERROR; }
     }
+    const auto previous = state.to_xml();
+    const bool stable_before = state.phase == "STABLE" && !poisoned;
     state.cleanup_state = success ? "COMPLETE" : "FAILED";
     if (success) state.action_state = "NONE";
     state.lease_state = "INVALID";
@@ -2084,7 +2167,11 @@ int finish_cleanup(const Context& ctx, const CleanupIdentity& identity, bool suc
     state.epoch = nonce();
     state.cause = success ? "ORIGINAL_SOURCE_RESTORED_RESERVE_INVALID" :
                             "ORIGINAL_SOURCE_CLEANUP_FAILED_RETRY_REQUIRED";
-    if (!sha(state.epoch) || !save_state(state))
+    State observed;
+    bool present = false;
+    if (!sha(state.epoch) || !load_state(observed, present) || !present ||
+        observed.to_xml() != previous ||
+        !(stable_before ? save_state(state) : save_state(state, false, previous)))
     { error = "Source cleanup terminal acknowledgement could not be persisted"; return STORAGE_ERROR; }
     poisoned = false;
     return OK;

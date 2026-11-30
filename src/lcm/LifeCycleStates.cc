@@ -13,6 +13,7 @@
 /* See the License for the specific language governing permissions and        */
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
+#include <climits>
 #include <time.h>
 #include <stdio.h>
 #include <algorithm>
@@ -203,7 +204,7 @@ bool LifeCycleManager::revert_migrate_after_failure(VirtualMachine* vm, bool liv
             " Assuming that the VM is still RUNNING.");
     }
     std::string error;
-    if (!admission.finish(false, error))
+    if (!admission.finish(*vm, false, error))
         vm->log("LCM", Log::ERROR, "Native source restored but reserve retirement remains unresolved: " + error);
     return true;
 }
@@ -490,7 +491,7 @@ void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& 
         }
 
         std::string reserve_error;
-        const bool completed = admission.finish(true, reserve_error, [&]()
+        const bool completed = admission.finish(*vm, true, reserve_error, [&]()
         {
             vm->cleanup_pending(false);
             if (vmpool->update_history(vm.get()) != 0) return -1;
@@ -602,7 +603,7 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
         if (admission.cleanup_action())
         {
             std::string cleanup_error;
-            if (!admission.finish(false, cleanup_error))
+            if (!admission.finish(*vm, false, cleanup_error))
                 vm->log("LCM", Log::ERROR, cleanup_error);
         }
         else
@@ -1085,7 +1086,9 @@ void LifeCycleManager::trigger_prolog_failure(int vid, const NativeDriverReply& 
                     // Recovery of this exact source is separate from placement.
                     const auto original = admission.identity();
                     const auto original_action = vm->get_action();
-                    if (same_host || vm->get_lcm_state() != VirtualMachine::PROLOG_MIGRATE_FAILURE ||
+                    if (same_host || vm->history_sequence() < 0 ||
+                        vm->history_sequence() == INT_MAX ||
+                        vm->get_lcm_state() != VirtualMachine::PROLOG_MIGRATE_FAILURE ||
                         vm->enforced_admission_state() != VirtualMachine::ACTIVE ||
                         vm->enforced_admission_lcm_state() != VirtualMachine::RUNNING)
                     {

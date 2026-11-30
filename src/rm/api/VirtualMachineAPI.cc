@@ -3554,7 +3554,7 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
         {
             // Retire only an already acknowledged source restoration. This
             // cannot invent a driver outcome or recover the failed plan.
-            const int ack = one_drs_admission::finish_cleanup(cleanup, identity, true, [&]()
+            const int ack = one_drs_admission::finish_cleanup(*vm, cleanup, identity, true, [&]()
             {
                 vm->cleanup_pending(false);
                 if (vmpool->update_history(vm.get()) != 0) return -1;

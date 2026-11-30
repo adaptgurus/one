@@ -234,7 +234,8 @@ int continue_cleanup(const Context& context, const CleanupIdentity& identity,
                      std::string& error, bool unused_only = false);
 int authorize_cleanup_dispatch(const Context& context, const CleanupIdentity& identity,
                                const std::string& operation, std::string& error);
-int finish_cleanup(const Context& context, const CleanupIdentity& identity, bool success,
+int finish_cleanup(const VirtualMachine& locked_vm, const Context& context,
+                   const CleanupIdentity& identity, bool success,
                    const std::function<int()>& persist_terminal, std::string& error);
 
 // Final native capacity paths call this under their existing locks. Protected

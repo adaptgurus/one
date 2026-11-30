@@ -111,6 +111,58 @@ int main()
         const auto wrong_host = change(successor, "<HID>8", "<HID>10");
         check(!history_row(wrong_host, wrong_host, 9, 3, 8, 4, 100, false, evidence),
               "wrong successor host is refused even when copies agree");
+
+        // R31: a split terminal marker is only recoverable if all other
+        // persisted material matches the original source restoration.
+        const auto cleanup_history = change(successor, "</HISTORY>",
+            "<ONE_DRS_CLEANUP_NONCE>original</ONE_DRS_CLEANUP_NONCE>"
+            "<ONE_DRS_CLEANUP_OWNER>leader</ONE_DRS_CLEANUP_OWNER>"
+            "<ONE_DRS_CLEANUP_PENDING>1</ONE_DRS_CLEANUP_PENDING></HISTORY>");
+        const auto retired_history = change(cleanup_history,
+            "<ONE_DRS_CLEANUP_PENDING>1", "<ONE_DRS_CLEANUP_PENDING>0");
+        const auto cleanup_vm = [](const std::string& h)
+        {
+            return "<VM><ID>9</ID><STIME>1234</STIME><STATE>3</STATE>"
+                "<HISTORY_RECORDS>" + h + "</HISTORY_RECORDS></VM>";
+        };
+        using one_drs_move_completion::cleanup_marker_pair;
+        std::string before_vm, before_history, after_vm, after_history;
+        check(cleanup_marker_pair(cleanup_vm(cleanup_history), cleanup_history,
+                9, 3, "original", "leader", false, before_vm, before_history),
+              "original cleanup marker pair is coherent");
+        check(cleanup_marker_pair(cleanup_vm(cleanup_history), retired_history,
+                9, 3, "original", "leader", false, after_vm, after_history) &&
+                before_vm == after_vm && before_history == after_history,
+              "partial original marker retirement is recognizable");
+        check(!cleanup_marker_pair(cleanup_vm(cleanup_history), retired_history,
+                9, 3, "original", "leader", true, after_vm, after_history),
+              "partial retirement cannot acknowledge success");
+        check(cleanup_marker_pair(cleanup_vm(retired_history), retired_history,
+                9, 3, "original", "leader", true, after_vm, after_history) &&
+                before_vm == after_vm && before_history == after_history,
+              "both markers retired without other material changes");
+        const auto changed_host = change(retired_history, "<HID>8", "<HID>10");
+        check(!cleanup_marker_pair(cleanup_vm(cleanup_history), changed_host,
+                9, 3, "original", "leader", false, after_vm, after_history),
+              "different source host is never repairable as marker retirement");
+        const auto missing_marker = change(retired_history,
+            "<ONE_DRS_CLEANUP_PENDING>0</ONE_DRS_CLEANUP_PENDING>", "");
+        check(!cleanup_marker_pair(cleanup_vm(missing_marker), retired_history,
+                9, 3, "original", "leader", false, after_vm, after_history),
+              "missing original cleanup marker is refused");
+        const auto duplicate_marker = change(retired_history, "</HISTORY>",
+            "<ONE_DRS_CLEANUP_PENDING>0</ONE_DRS_CLEANUP_PENDING></HISTORY>");
+        check(!cleanup_marker_pair(cleanup_vm(duplicate_marker), retired_history,
+                9, 3, "original", "leader", true, after_vm, after_history),
+              "duplicate cleanup flag is refused");
+        check(!cleanup_marker_pair(cleanup_vm(retired_history), retired_history,
+                9, 3, "foreign", "leader", true, after_vm, after_history),
+              "cleanup nonce cannot be substituted");
+        check(cleanup_marker_pair(change(cleanup_vm(retired_history),
+                "<STIME>1234", "<STIME>5678"), retired_history,
+                9, 3, "original", "leader", true, after_vm, after_history) &&
+                before_vm != after_vm,
+              "terminal before/after comparison binds original VM incarnation");
         const std::string vm = "<VM><ID>9</ID><STIME>1234</STIME><UID>3</UID><GID>5</GID><STATE>3</STATE><LCM_STATE>3</LCM_STATE>"
             "<MONITORING><CPU>20</CPU></MONITORING><TEMPLATE><CPU>1</CPU><MEMORY>128</MEMORY>"
             "<VMGROUP><VMGROUP_ID>4</VMGROUP_ID><ROLE>replica</ROLE></VMGROUP></TEMPLATE>"

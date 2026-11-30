@@ -153,14 +153,14 @@ public:
                           continue_dispatch(context, error)) == OK;
     }
 
-    bool finish(bool success, std::string& error,
+    bool finish(const VirtualMachine& locked_vm, bool success, std::string& error,
                 const std::function<int()>& persist_terminal = {})
     {
         close();
         if (!required || result == UNPROTECTED) return true;
         if (!identified) { error = failure; return false; }
         if (cleanup)
-            return finish_cleanup(context, cleanup_identity, success, persist_terminal, error) == OK;
+            return finish_cleanup(locked_vm, context, cleanup_identity, success, persist_terminal, error) == OK;
         auto terminal = context;
         terminal.transition = success ? Transition::COMPLETE : Transition::CLEANUP;
         return finish_action(terminal, success, error) == OK;
