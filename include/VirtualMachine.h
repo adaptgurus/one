@@ -252,7 +252,7 @@ public:
         resched = do_sched ? 1 : 0;
     };
 
-    bool is_resched()
+    bool is_resched() const
     {
         return resched == 1;
     }

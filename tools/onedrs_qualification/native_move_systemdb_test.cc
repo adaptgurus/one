@@ -49,10 +49,10 @@ public:
             if(move&&!archive&&sql.rfind("UPDATE",0)==0)++hot_updates;
             const int rc=SqliteDB::exec_wr(cmd);
             if(rc==0&&lose_compound_open_ack&&state_update&&
-               proposed.find("<PHASE>UPDATING</PHASE>")!=std::string::npos)
+               proposed.find("<PHASE><![CDATA[UPDATING]]></PHASE>")!=std::string::npos)
             {lose_compound_open_ack=false;return -1;}
             if(rc==0&&lose_compound_close_ack&&state_update&&
-               proposed.find("<PHASE>STABLE</PHASE>")!=std::string::npos)
+               proposed.find("<PHASE><![CDATA[STABLE]]></PHASE>")!=std::string::npos)
             {lose_compound_close_ack=false;return -1;}
             if(rc==0&&archive&&lose_archive_read){read_fault=true;lose_archive_read=false;}
             if(rc==0&&move&&!archive&&lose_hot_ack){lose_hot_ack=false;return -1;}
@@ -138,21 +138,21 @@ void seed_owned_uncertainty(ObservedDB& db)
     // Canonical state bytes with a retained invalid original lease and a
     // recovery-required action. This fixture does not represent physical proof.
     auto state=state_body();
-    replace_once(state,"<PHASE>STABLE</PHASE>","<PHASE>UNKNOWN</PHASE>");
-    replace_once(state,"<UNCERTAINTY>NONE</UNCERTAINTY>","<UNCERTAINTY>OWNED</UNCERTAINTY>");
-    replace_once(state,"<LEASE><STATE>NONE</STATE>","<LEASE><STATE>INVALID</STATE>");
-    replace_once(state,"<PLAN_ID>-2</PLAN_ID>","<PLAN_ID>100</PLAN_ID>");
-    replace_once(state,"<GENERATION></GENERATION>","<GENERATION>"+std::string(64,'a')+"</GENERATION>");
-    replace_once(state,"<INPUT_SHA256></INPUT_SHA256>","<INPUT_SHA256>"+std::string(64,'b')+"</INPUT_SHA256>");
-    replace_once(state,"<OUTCOME_SHA256></OUTCOME_SHA256>","<OUTCOME_SHA256>"+std::string(64,'c')+"</OUTCOME_SHA256>");
-    replace_once(state,"<PROTECTION></PROTECTION>","<PROTECTION>PROTECTED</PROTECTION>");
-    replace_once(state,"<STEPS>0</STEPS>","<STEPS>1</STEPS>");
-    replace_once(state,"<ACTION><STATE>NONE</STATE><ID>-1</ID>","<ACTION><STATE>RECOVERY_REQUIRED</STATE><ID>0</ID>");
-    replace_once(state,"<VM_ID>-1</VM_ID>","<VM_ID>42</VM_ID>");
-    replace_once(state,"<SOURCE_HOST_ID>-1</SOURCE_HOST_ID>","<SOURCE_HOST_ID>0</SOURCE_HOST_ID>");
-    replace_once(state,"<TARGET_HOST_ID>-1</TARGET_HOST_ID>","<TARGET_HOST_ID>1</TARGET_HOST_ID>");
-    replace_once(state,"<DATASTORE_ID>-1</DATASTORE_ID>","<DATASTORE_ID>0</DATASTORE_ID>");
-    replace_once(state,"<OPERATION></OPERATION><CPU>","<OPERATION>migrate</OPERATION><CPU>");
+    replace_once(state,"<PHASE><![CDATA[STABLE]]></PHASE>","<PHASE><![CDATA[UNKNOWN]]></PHASE>");
+    replace_once(state,"<UNCERTAINTY><![CDATA[NONE]]></UNCERTAINTY>","<UNCERTAINTY><![CDATA[OWNED]]></UNCERTAINTY>");
+    replace_once(state,"<LEASE><STATE><![CDATA[NONE]]></STATE>","<LEASE><STATE><![CDATA[INVALID]]></STATE>");
+    replace_once(state,"<PLAN_ID><![CDATA[-2]]></PLAN_ID>","<PLAN_ID><![CDATA[100]]></PLAN_ID>");
+    replace_once(state,"<GENERATION><![CDATA[]]></GENERATION>","<GENERATION><![CDATA["+std::string(64,'a')+"]]></GENERATION>");
+    replace_once(state,"<INPUT_SHA256><![CDATA[]]></INPUT_SHA256>","<INPUT_SHA256><![CDATA["+std::string(64,'b')+"]]></INPUT_SHA256>");
+    replace_once(state,"<OUTCOME_SHA256><![CDATA[]]></OUTCOME_SHA256>","<OUTCOME_SHA256><![CDATA["+std::string(64,'c')+"]]></OUTCOME_SHA256>");
+    replace_once(state,"<PROTECTION><![CDATA[]]></PROTECTION>","<PROTECTION><![CDATA[PROTECTED]]></PROTECTION>");
+    replace_once(state,"<STEPS><![CDATA[0]]></STEPS>","<STEPS><![CDATA[1]]></STEPS>");
+    replace_once(state,"<ACTION><STATE><![CDATA[NONE]]></STATE><ID><![CDATA[-1]]></ID>","<ACTION><STATE><![CDATA[RECOVERY_REQUIRED]]></STATE><ID><![CDATA[0]]></ID>");
+    replace_once(state,"<VM_ID><![CDATA[-1]]></VM_ID>","<VM_ID><![CDATA[42]]></VM_ID>");
+    replace_once(state,"<SOURCE_HOST_ID><![CDATA[-1]]></SOURCE_HOST_ID>","<SOURCE_HOST_ID><![CDATA[0]]></SOURCE_HOST_ID>");
+    replace_once(state,"<TARGET_HOST_ID><![CDATA[-1]]></TARGET_HOST_ID>","<TARGET_HOST_ID><![CDATA[1]]></TARGET_HOST_ID>");
+    replace_once(state,"<DATASTORE_ID><![CDATA[-1]]></DATASTORE_ID>","<DATASTORE_ID><![CDATA[0]]></DATASTORE_ID>");
+    replace_once(state,"<OPERATION><![CDATA[]]></OPERATION><CPU>","<OPERATION><![CDATA[migrate]]></OPERATION><CPU>");
     db.fixture_sql("UPDATE system_attributes SET body='"+state+"' WHERE name='ONE_DRS_MATERIAL_ADMISSION_V1'");
 }
 int quota_write(ObservedDB& db,int id)
@@ -191,8 +191,8 @@ try
         {
             check(reopened==one_drs_admission::STALE,"restart retains the unrelated material hold");
             const auto persisted=state_body();
-            check(persisted.find("<PHASE>UNKNOWN</PHASE>")!=std::string::npos &&
-                  persisted.find("<UNCERTAINTY>UNRELATED</UNCERTAINTY>")!=std::string::npos,
+            check(persisted.find("<PHASE><![CDATA[UNKNOWN]]></PHASE>")!=std::string::npos &&
+                  persisted.find("<UNCERTAINTY><![CDATA[UNRELATED]]></UNCERTAINTY>")!=std::string::npos,
                   "durable unrelated classification survives process restart");
             Nebula::instance().unbind();
             std::cout<<"SOURCE_SQL_CHECKS "<<checks<<std::endl;
@@ -316,7 +316,15 @@ try
     {
         check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1").empty(),"operator journal starts with genuine absence");
         one_drs_operator::Journal journal;
-        check(journal.prepare(operator_sample(),error),"first operator prepare inserts an actual durable SystemDB row");
+        const auto prepared=journal.prepare(operator_sample(),error);
+        if(!prepared)std::cerr<<"operator prepare: "<<error<<std::endl;
+        check(prepared,"first operator prepare inserts an actual durable SystemDB row");
+        const auto canonical=journal.persisted_body();
+        check(!one_drs_admission::persist_operator_journal(canonical,
+            "<ONE_DRS_OPERATOR_PUBLICATIONS><VERSION>1</VERSION><!-- injected --></ONE_DRS_OPERATOR_PUBLICATIONS>"),
+            "operator persistence refuses non-CDATA XML directives");
+        check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==canonical,
+              "refused foreign XML directive leaves original journal intact");
         check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==journal.persisted_body(),"operator readback preserves the exact original journal bytes");
         check(token()==initial,"operator metadata alone does not invalidate reviewed material");
     }
@@ -370,8 +378,8 @@ try
         const bool restart=mode=="compound_open_restart";
         if(refused)
             reject_trigger(db,"UPDATE",std::string("NEW.name='ONE_DRS_MATERIAL_ADMISSION_V1' AND ")+
-                (opening ? "NEW.body LIKE '%<PHASE>UPDATING</PHASE>%'" :
-                 "OLD.body LIKE '%<PHASE>UPDATING</PHASE>%' AND NEW.body LIKE '%<PHASE>STABLE</PHASE>%'"));
+                (opening ? "NEW.body LIKE '%<PHASE><![CDATA[UPDATING]]></PHASE>%'" :
+                 "OLD.body LIKE '%<PHASE><![CDATA[UPDATING]]></PHASE>%' AND NEW.body LIKE '%<PHASE><![CDATA[STABLE]]></PHASE>%'"));
         else if(opening)db.lose_compound_open_ack=true;
         else db.lose_compound_close_ack=true;
         check(quota_write(db,7)!=0,"failed compound boundary never acknowledges original caller");
@@ -383,7 +391,7 @@ try
         if(refused)db.fixture_sql("DROP TRIGGER journal_fault");
         if(restart)
         {
-            check(state_body().find("<PHASE>UPDATING</PHASE>")!=std::string::npos,
+            check(state_body().find("<PHASE><![CDATA[UPDATING]]></PHASE>")!=std::string::npos,
                   "original interrupted intent remains durable without local reconstruction");
         }
         else
@@ -413,7 +421,7 @@ try
             check(next.finish(0)!=0,"later nested finish cannot acknowledge the failed compound scope");
         }
         check(outer.finish(0)!=0,"compound owner cannot report success");
-        check(state_body().find("<PHASE>UNKNOWN</PHASE>")!=std::string::npos,
+        check(state_body().find("<PHASE><![CDATA[UNKNOWN]]></PHASE>")!=std::string::npos,
               "first committed row remains behind durable unresolved material");
     }
     else if(mode=="unrelated_fallback"||mode=="fallback_marker_refused")
@@ -430,9 +438,9 @@ try
         {
             check(quota_write(db,7)==0,"legacy fallback may proceed only behind a durable unrelated hold");
             const auto after=state_body();
-            check(after.find("<PHASE>UNKNOWN</PHASE>")!=std::string::npos &&
-                  after.find("<UNCERTAINTY>UNRELATED</UNCERTAINTY>")!=std::string::npos &&
-                  after.find("<CLEANUP_FORBIDDEN>1</CLEANUP_FORBIDDEN>")!=std::string::npos,
+            check(after.find("<PHASE><![CDATA[UNKNOWN]]></PHASE>")!=std::string::npos &&
+                  after.find("<UNCERTAINTY><![CDATA[UNRELATED]]></UNCERTAINTY>")!=std::string::npos &&
+                  after.find("<CLEANUP_FORBIDDEN><![CDATA[1]]></CLEANUP_FORBIDDEN>")!=std::string::npos,
                   "unrelated write cannot masquerade as the original recoverable owned failure");
             check(one_drs_admission::test_poisoned(),"fallback never grants a coherent new placement epoch");
         }
@@ -442,8 +450,8 @@ try
         one_drs_admission::MutationScope outer;
         check(outer.ready()&&quota_write(db,7)==0,"compound row persists before terminal CAS fixture");
         auto intervening=state_body();
-        replace_once(intervening,"<CAUSE>MATERIAL_DRIFT:user_quotas:-1</CAUSE>",
-            "<CAUSE>FIXTURE_INTERVENING_INTENT</CAUSE>");
+        replace_once(intervening,"<CAUSE><![CDATA[MATERIAL_DRIFT:user_quotas:-1]]></CAUSE>",
+            "<CAUSE><![CDATA[FIXTURE_INTERVENING_INTENT]]></CAUSE>");
         db.fixture_sql("UPDATE system_attributes SET body='"+intervening+
                        "' WHERE name='ONE_DRS_MATERIAL_ADMISSION_V1'");
         check(outer.finish(0)!=0,"terminal scope refuses to overwrite an intervening durable intent");
