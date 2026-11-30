@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <climits>
+#include <ctime>
 #include <cctype>
 #include <functional>
 #include <map>
@@ -40,6 +41,9 @@ bool poisoned = false;
 // Set before attempting the replicated exact-intent write, so even an
 // unacknowledged marker that is not yet visible bars untracked material.
 bool exact_pending_local = false;
+// A single control-only STABLE -> STABLE state acknowledgement may be
+// ambiguous in the same process. Do not use this to clear material UNKNOWN.
+std::string control_before, control_after;
 thread_local const PoweroffWriteScope* physical_poweroff = nullptr;
 thread_local const Context* active_context = nullptr;
 thread_local unsigned int bypass = 0;
@@ -80,12 +84,16 @@ struct ExactWrite
     int oid = -1;
     long long stamp = -1;
     bool present() const { return !kind.empty(); }
+    bool metadata() const { return kind == "MOVE" || kind == "MOVE_ARCHIVE" || kind == "PLAN"; }
+    bool may_be_absent() const { return kind == "FENCE" || metadata(); }
     bool valid() const
     {
-        return oid >= 0 && sha(closure) && sha(before_sha) && sha(after_sha) &&
+        return (oid >= 0 || (kind == "PLAN" && oid == -1)) &&
+            sha(closure) && sha(before_sha) && sha(after_sha) &&
             (((kind == "CUSTODY" || kind == "VM") && stamp > 0) ||
              (kind == "HISTORY" && stamp >= 0 && stamp <= INT_MAX) ||
-             ((kind == "USER_QUOTA" || kind == "GROUP_QUOTA") && stamp == 0));
+             ((kind == "USER_QUOTA" || kind == "GROUP_QUOTA" ||
+               kind == "FENCE" || metadata()) && stamp == 0));
     }
     std::string to_xml() const
     {
@@ -208,11 +216,21 @@ bool select_one(SqlDB* db, const std::string& query, std::string& body, bool& pr
 {
     body.clear();
     std::ostringstream sql(query);
-    single_cb<std::string> cb;
+    // SQLite can report sqlite3_changes() from a previous write when a
+    // SELECT returned no rows. Count actual callbacks, not affected rows.
+    struct RowReader : single_cb<std::string>
+    {
+        unsigned int rows = 0;
+        int callback(void* arg, int num, char** values, char** names) override
+        {
+            if (++rows != 1 || num != 1 || !values || !values[0]) return -1;
+            return single_cb<std::string>::callback(arg, num, values, names);
+        }
+    } cb;
     cb.set_callback(&body);
     const int rc = db->exec_rd(sql, &cb);
-    present = cb.get_affected_rows() == 1;
-    const bool valid = rc == 0 && cb.get_affected_rows() <= 1;
+    present = cb.rows == 1;
+    const bool valid = rc == 0 && cb.rows <= 1;
     cb.unset_callback();
     return valid;
 }
@@ -225,40 +243,78 @@ bool load_state(State& state, bool& present)
     return !present || state.from_xml(body);
 }
 
+bool same_term(unsigned long long term);
+
 bool save_state(const State& state, bool insert = false,
                 const std::string& expected = "")
 {
+    if (!same_term(state.term)) { poisoned = true; return false; }
     const auto body = state.to_xml();
+    std::string prior = expected;
+    bool control_only = false;
+    if (!insert && prior.empty())
+    {
+        State previous;
+        bool present = false;
+        if (!control_before.empty() || !load_state(previous, present) || !present ||
+            previous.exact.present() || previous.process != instance || previous.term != state.term)
+        { poisoned = true; return false; }
+        prior = previous.to_xml();
+        control_only = !poisoned && !exact_pending_local &&
+            previous.phase == "STABLE" && state.phase == "STABLE" &&
+            !state.exact.present() && state.process == instance;
+    }
     char* escaped = database->escape_str(body);
     if (!escaped) { poisoned = true; return false; }
     std::ostringstream sql;
     if (insert) sql << "INSERT INTO system_attributes(name,body) VALUES ('" << RECORD << "','" << escaped << "')";
     else sql << "UPDATE system_attributes SET body='" << escaped << "' WHERE name='" << RECORD << "'";
     database->free_str(escaped);
-    if (!expected.empty())
+    if (!prior.empty())
     {
         if (insert) { poisoned = true; return false; }
-        char* previous = database->escape_str(expected);
+        char* previous = database->escape_str(prior);
         if (!previous) { poisoned = true; return false; }
         sql << " AND HEX(body)=HEX('" << previous << "')";
         database->free_str(previous);
+    }
+    if (control_only)
+    {
+        control_before = prior;
+        control_after = body;
     }
     Bypass trusted_metadata;
     const int rc = database->exec_wr(sql);
     bool present = false;
     std::string actual;
     const bool read = select_one(database, std::string("SELECT body FROM system_attributes WHERE name='") + RECORD + "'", actual, present);
-    if (rc || !read || !present || actual != body) { poisoned = true; return false; }
+    if (rc || !read || !present || actual != body || !same_term(state.term))
+    { poisoned = true; return false; }
+    if (control_only) { control_before.clear(); control_after.clear(); }
     return true;
+}
+
+std::string exact_attribute(const ExactWrite& e)
+{
+    if (e.kind == "CUSTODY")
+        return "ONE_DRS_SHARED_SECURITY_V1_" + std::to_string(e.oid) + '_' + std::to_string(e.stamp);
+    if (e.kind == "FENCE")
+        return "ONE_DRS_FENCED_RECOVERY_V1_" + e.closure + '_' + std::to_string(e.oid);
+    if (e.kind == "MOVE" || e.kind == "MOVE_ARCHIVE")
+        return "ONE_DRS_MOVE_V1_" + std::to_string(e.oid) +
+            (e.kind == "MOVE_ARCHIVE" ? "_NONCE_" + e.closure : "");
+    return "";
 }
 
 bool exact_row(const ExactWrite& e, std::string& body)
 {
     if (!e.valid()) return false;
     std::ostringstream sql;
-    if (e.kind == "CUSTODY")
-        sql << "SELECT body FROM system_attributes WHERE name='ONE_DRS_SHARED_SECURITY_V1_"
-            << e.oid << '_' << e.stamp << "'";
+    const auto attribute = exact_attribute(e);
+    if (!attribute.empty())
+        sql << "SELECT body FROM system_attributes WHERE name='" << attribute << "'";
+    else if (e.kind == "PLAN")
+        sql << "SELECT body FROM plan_pool WHERE cid=" << e.oid;
     else if (e.kind == "VM")
         sql << "SELECT body FROM vm_pool WHERE oid=" << e.oid;
     else if (e.kind == "HISTORY")
@@ -269,7 +325,21 @@ bool exact_row(const ExactWrite& e, std::string& body)
         sql << "SELECT body FROM group_quotas WHERE group_oid=" << e.oid;
     else return false;
     bool present = false;
-    return select_one(database, sql.str(), body, present) && present && !body.empty();
+    if (!select_one(database, sql.str(), body, present) ||
+        (present ? body.empty() : !e.may_be_absent())) return false;
+    if (present && e.kind == "PLAN")
+    {
+        ObjectXML plan;
+        int state = -2, cid = -2;
+        if (plan.update_from_str(body) != 0 ||
+            plan.xpath(state, "/PLAN/STATE", -2) != 0 ||
+            plan.xpath(cid, "/PLAN/ID", -2) != 0 || cid != e.oid) return false;
+        std::string indexed;
+        bool found = false;
+        if (!select_one(database, "SELECT state FROM plan_pool WHERE cid=" + std::to_string(e.oid),
+                        indexed, found) || !found || indexed != std::to_string(state)) return false;
+    }
+    return true;
 }
 
 bool same_term(unsigned long long term)
@@ -302,20 +372,58 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
     { poisoned = true; error = "Native admission metadata is unavailable or corrupt"; return STORAGE_ERROR; }
     const auto term = static_cast<unsigned long long>(raft->get_term());
     bool reload_required = present && (state.process != instance || state.term != term ||
-                                      state.exact.present() || exact_pending_local);
+                                      state.exact.present() || exact_pending_local || !control_before.empty());
     const bool needs_barrier = !present || state.process != instance ||
-        state.term != term || state.exact.present() || exact_pending_local;
+        state.term != term || state.exact.present() || exact_pending_local || !control_before.empty();
     if (needs_barrier)
     {
         if (!material_barrier(term) || !load_state(state, present) || !same_term(term) ||
-            (exact_pending_local && !present))
+            ((exact_pending_local || !control_before.empty()) && !present))
         {
             poisoned = true;
             error = "Native material reconciliation barrier is unresolved";
             return STORAGE_ERROR;
         }
     }
-    if (!present)
+    if (!control_before.empty() && present &&
+        (state.process != instance || state.term != term) &&
+        state.to_xml() != control_before && state.to_xml() != control_after)
+    {
+        // A different leader has already published a later canonical state.
+        // The successful ordering barrier and old exact-byte SQL predicates
+        // rule out a late control write. Reconcile that leader's actual state
+        // below, including any material intent or unrelated UNKNOWN.
+        control_before.clear(); control_after.clear();
+        reload_required = true;
+    }
+    if (!control_before.empty())
+    {
+        // Only a previously coherent control-only state write is eligible.
+        // Its exact prior or proposed bytes must survive the Raft barrier.
+        const auto previous = state.to_xml();
+        if (!present || state.exact.present() || state.phase != "STABLE" ||
+            (previous != control_before && previous != control_after))
+        {
+            poisoned = true;
+            error = "Unacknowledged control state differs from its original versions";
+            return STORAGE_ERROR;
+        }
+        state.process = instance; state.term = term; state.epoch = nonce();
+        state.cause = "CONTROL_ACK_RECONCILED_RELOAD_REQUIRED";
+        if (state.lease_state != "NONE") state.lease_state = "INVALID";
+        if (state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
+        state.cleanup_forbidden = true;
+        if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
+        if (!sha(state.epoch)) return STORAGE_ERROR;
+        control_before = previous;
+        control_after = state.to_xml();
+        if (!save_state(state, false, previous))
+        { error = "Native control acknowledgement remains unresolved"; return STORAGE_ERROR; }
+        control_before.clear(); control_after.clear();
+        poisoned = false;
+        reload_required = true;
+    }
+    else if (!present)
     {
         state = {};
         state.process = instance;
@@ -343,13 +451,12 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
             return STORAGE_ERROR;
         }
         const auto previous = state.to_xml();
-        const bool owner_changed = state.process != instance || state.term != term;
         state.process = instance; state.term = term; state.epoch = nonce();
         state.phase = "STABLE"; state.uncertainty = "NONE";
         state.cause = digest == state.exact.after_sha ?
-            "EXACT_PHYSICAL_WRITE_COMMITTED" : "EXACT_PHYSICAL_WRITE_NOT_APPLIED";
+            "EXACT_NATIVE_WRITE_COMMITTED" : "EXACT_NATIVE_WRITE_NOT_APPLIED";
         state.exact = {};
-        if (owner_changed && state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
+        if (state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
         if (state.lease_state != "NONE") state.lease_state = "INVALID";
         state.cleanup_forbidden = true;
         if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
@@ -381,8 +488,17 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
     if (exact_pending_local && !state.exact.present() && state.phase == "STABLE" &&
         state.process == instance && state.term == term && same_term(term))
     {
-        // The barrier proved either that the intent was never installed or
-        // that its stable acknowledgement committed. Both are safe to reload.
+        // A metadata write may have restored its original ACTIVE lease in
+        // the final acknowledgement. Never reuse that lease after uncertainty.
+        const auto previous = state.to_xml();
+        state.epoch = nonce();
+        state.cause = "EXACT_ACK_RECONCILED_RELOAD_REQUIRED";
+        if (state.lease_state != "NONE") state.lease_state = "INVALID";
+        if (state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
+        state.cleanup_forbidden = true;
+        if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
+        if (!sha(state.epoch) || !save_state(state, false, previous))
+        { poisoned = true; error = "Exact acknowledgement reconciliation remains unresolved"; return STORAGE_ERROR; }
         exact_pending_local = false;
         poisoned = false;
         reload_required = true;
@@ -654,7 +770,8 @@ bool untracked_material_allowed()
 {
     State state;
     bool present = false;
-    return !exact_pending_local && load_state(state, present) && present &&
+    return !exact_pending_local && control_before.empty() &&
+        load_state(state, present) && present &&
         !state.exact.present() && state.process == instance && same_term(state.term);
 }
 
@@ -702,7 +819,8 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
     auto tx = outer();
     if (!tx || !tx->active || !tx->usable || tx->failed || tx->material || poisoned ||
         exact_pending_local || tx->state.phase != "STABLE" || tx->state.exact.present() ||
-        !same_term(tx->state.term) || expected.empty() || body.empty())
+        !same_term(tx->state.term) || (expected.empty() && !marker.may_be_absent()) ||
+        (body.empty() && (marker.kind != "PLAN" || expected.empty())))
     {
         error = "Exact physical write requires an isolated stable native material scope";
         return false;
@@ -722,9 +840,10 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
     // No-change retry is acknowledged only after exact canonical readback.
     if (expected == body) { error.clear(); return true; }
     const auto original_state = observed.to_xml();
-    State pending = tx->state;
+    const State original = tx->state;
+    State pending = original;
     pending.epoch = nonce(); pending.phase = "UPDATING";
-    pending.uncertainty = "UNRELATED"; pending.cause = "EXACT_PHYSICAL_WRITE";
+    pending.uncertainty = "UNRELATED"; pending.cause = "EXACT_NATIVE_WRITE";
     pending.exact = marker;
     if (pending.lease_state != "NONE") pending.lease_state = "INVALID";
     pending.cleanup_forbidden = true;
@@ -748,13 +867,51 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
     if (rc != 0 || !same_term(pending.term) || !exact_row(marker, actual) || actual != body)
         return uncertain();
     const auto intent_state = pending.to_xml();
-    pending.exact = {};
-    pending.phase = "STABLE"; pending.uncertainty = "NONE";
-    pending.cause = "EXACT_PHYSICAL_WRITE_COMMITTED";
+    if (marker.metadata())
+    {
+        // Journals and plan rows are not scheduler material. Successful
+        // same-term publication must preserve the pre-existing reviewed
+        // epoch/lease. An interrupted publication instead follows current(),
+        // which invalidates the old lease and requires a fresh snapshot.
+        pending = original;
+    }
+    else
+    {
+        pending.exact = {};
+        pending.phase = "STABLE"; pending.uncertainty = "NONE";
+        pending.cause = "EXACT_NATIVE_WRITE_COMMITTED";
+    }
     if (!save_state(pending, false, intent_state) || !same_term(pending.term)) return uncertain();
     tx->state = pending;
     exact_pending_local = false;
     error.clear(); return true;
+}
+
+int apply_exact_attribute(const ExactWrite& marker, const std::string& expected,
+                          const std::string& body, const std::string& intent)
+{
+    const auto name = exact_attribute(marker);
+    if (name.empty()) return -1;
+    char* value = database->escape_str(body);
+    if (!value) return -1;
+    std::ostringstream sql;
+    if (!expected.empty())
+    {
+        sql << "UPDATE system_attributes SET body='" << value << "' WHERE name='" << name << "'";
+        database->free_str(value);
+        return apply_exact_sql(sql, expected, intent);
+    }
+    char* saved = database->escape_str(intent);
+    if (!saved) { database->free_str(value); return -1; }
+    // INSERT SELECT is conditional on the original persisted marker and the
+    // absence of this exact primary key; no REPLACE or delete is allowed.
+    sql << "INSERT INTO system_attributes(name,body) SELECT '" << name << "','" << value
+        << "' WHERE (SELECT onedrs_intent_count FROM (SELECT COUNT(*) AS onedrs_intent_count"
+        << " FROM system_attributes WHERE name='" << RECORD << "' AND HEX(body)=HEX('"
+        << saved << "')) AS onedrs_original_intent)=1"
+        << " AND NOT EXISTS(SELECT name FROM system_attributes WHERE name='" << name << "')";
+    database->free_str(value); database->free_str(saved);
+    return database->exec_wr(sql);
 }
 
 bool material_begin(const std::string& table, int oid, bool owned, bool cleanup_owned = false)
@@ -899,7 +1056,7 @@ int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
     {
         // Accounting cleanup/health edits must remain possible; an admission
         // context must stop before canonical writes when its guard is unusable.
-        if ((active_context && active_context->transition != Transition::CLEANUP) ||
+        if (tx->failed || (active_context && active_context->transition != Transition::CLEANUP) ||
             !untracked_material_allowed()) return scope.finish(-1);
         poisoned = true;
     }
@@ -1915,9 +2072,13 @@ int finish_plan(int plan_id, const std::string& generation, bool success, std::s
     std::lock_guard<std::recursive_mutex> lock(guard);
     State state;
     int rc = current(state, error);
-    if (rc) return rc;
-    if (state.plan_id != plan_id || state.generation != generation)
+    if (rc) return rc == STALE ? STORAGE_ERROR : rc;
+    if (state.lease_state == "NONE" || state.plan_id != plan_id || state.generation != generation)
     { error = "Native plan completion does not own this lease"; return STALE; }
+    if (!success && state.lease_state == "INVALID") { error.clear(); return OK; }
+    if (success && state.lease_state == "COMPLETE" && state.phase == "STABLE" &&
+        state.action_state == "NONE" && state.next_action == state.steps)
+    { error.clear(); return OK; }
     if (success && (state.phase != "STABLE" || state.lease_state != "ACTIVE" ||
         state.action_state != "NONE" || state.next_action != state.steps))
     { error = "Native plan cannot claim protected success with an invalid or incomplete lease"; return STALE; }
@@ -1994,7 +2155,8 @@ bool read_only_ready()
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
     auto raft = Nebula::instance().get_raftm();
-    if (!enabled.load() || !database || poisoned || !sha(instance) || !raft ||
+    if (!enabled.load() || !database || poisoned || exact_pending_local ||
+        !control_before.empty() || !sha(instance) || !raft ||
         (!raft->is_leader() && !raft->is_solo())) return false;
     const auto term = static_cast<unsigned long long>(raft->get_term());
     State state;
@@ -2010,7 +2172,8 @@ bool read_only_snapshot_token(std::string& token)
     token.clear();
     std::lock_guard<std::recursive_mutex> lock(guard);
     auto raft = Nebula::instance().get_raftm();
-    if (!enabled.load() || !database || poisoned || !sha(instance) || !raft ||
+    if (!enabled.load() || !database || poisoned || exact_pending_local ||
+        !control_before.empty() || !sha(instance) || !raft ||
         (!raft->is_leader() && !raft->is_solo())) return false;
     const auto term = static_cast<unsigned long long>(raft->get_term());
     State state;
@@ -2070,43 +2233,94 @@ bool persist_move_journal(int vm_id, const std::string& archive_nonce,
     if (body.compare(0, opening.size(), opening) != 0 || body.size() < closing.size() ||
         body.compare(body.size() - closing.size(), closing.size(), closing) != 0)
         return false;
-    std::lock_guard<std::recursive_mutex> lock(guard);
-    auto& nebula = Nebula::instance();
-    auto raft = nebula.get_raftm();
-    if (!enabled.load() || !database || poisoned || !raft ||
-        (!raft->is_leader() && !raft->is_solo())) return false;
-    const auto term = raft->get_term();
-    State material;
-    bool present = false;
-    if (exact_pending_local || !load_state(material, present) || !present ||
-        material.exact.present() || material.process != instance ||
-        material.term != static_cast<unsigned long long>(term)) return false;
-    const std::string name = "ONE_DRS_MOVE_V1_" + std::to_string(vm_id) +
-        (archive ? "_NONCE_" + archive_nonce : "");
+    MutationScope scope;
+    if (!scope.ready()) return false;
+    ExactWrite marker;
+    marker.kind = archive ? "MOVE_ARCHIVE" : "MOVE";
+    marker.oid = vm_id; marker.stamp = 0;
+    marker.closure = archive ? archive_nonce : one_util::sha256_digest(body);
+    marker.before_sha = one_util::sha256_digest(expected);
+    marker.after_sha = one_util::sha256_digest(body);
     std::string previous, error;
-    if (nebula.select_sys_attribute(name, previous) != 0) return false;
-    // Archives are insert-once. An exact durable copy after a crash is reusable;
-    // a different original receipt is never overwritten or treated as absent.
-    if (archive && !previous.empty()) return previous == body;
+    if (!exact_row(marker, previous)) return false;
+    if (archive && !previous.empty())
+        return scope.finish(previous == body ? 0 : -1) == 0;
     if (previous != expected) return false;
-    int rc;
+    const bool written = exact_write(marker, expected, body, [&](const std::string& intent) {
+        return apply_exact_attribute(marker, expected, body, intent);
+    }, error);
+    return scope.finish(written ? 0 : -1) == 0;
+}
+
+bool persist_fence_context(int host_id, const std::string& configuration,
+                           const std::string& expected, const std::string& body,
+                           long long expires_at, std::string& error)
+{
+    if (host_id < 0 || !sha(configuration) || body.empty() ||
+        body.size() > 2 * 1024 * 1024 || expected.size() > 2 * 1024 * 1024 ||
+        expires_at <= std::time(nullptr))
+    { error = "Invalid exact native fence record bound"; return false; }
+    // The signed proof and inventory were validated under the fence authority
+    // and outer material guard. Never create an independent admission grant.
+    MutationScope scope;
+    ExactWrite marker;
+    marker.kind = "FENCE"; marker.oid = host_id; marker.stamp = 0;
+    marker.closure = configuration;
+    const bool written = exact_write(marker, expected, body, [&](const std::string& intent) {
+        if (expires_at <= std::time(nullptr)) return -1;
+        return apply_exact_attribute(marker, expected, body, intent);
+    }, error);
+    return scope.finish(written ? 0 : -1) == 0;
+}
+
+int write_plan_row(SqlDB* db, std::ostringstream& sql, int plan_id,
+                   const std::string& expected, const std::string& body)
+{
+    const bool inserting = expected.empty(), deleting = body.empty();
+    if (plan_id < -1 || (inserting && deleting) ||
+        body.size() > 16 * 1024 * 1024 || expected.size() > 16 * 1024 * 1024 ||
+        (inserting ? sql.str().compare(0, 12, "INSERT INTO ") != 0 :
+         deleting ? sql.str().compare(0, 12, "DELETE FROM ") != 0 :
+                    sql.str().compare(0, 7, "UPDATE ") != 0)) return -1;
+    if (!enabled.load()) return db->exec_wr(sql);
+    if (db != database) return -1;
+    int plan_state = -2;
+    if (!deleting)
     {
-        // This one native-generated journal key is metadata, not pool material.
-        // No callback or generic attribute writer runs inside this private scope.
-        Bypass journal_metadata;
-        rc = previous.empty() ? nebula.insert_sys_attribute(name, body, error)
-                              : nebula.update_sys_attribute(name, body, error);
+        ObjectXML next;
+        int cid = -2;
+        if (next.update_from_str(body) != 0 ||
+            next.xpath(cid, "/PLAN/ID", -2) != 0 || cid != plan_id ||
+            next.xpath(plan_state, "/PLAN/STATE", -2) != 0 ||
+            plan_state < static_cast<int>(PlanState::NONE) ||
+            plan_state > static_cast<int>(PlanState::TIMEOUT)) return -1;
     }
-    std::string actual;
-    if (rc != 0 || nebula.select_sys_attribute(name, actual) != 0 || actual != body ||
-        raft->get_term() != term || (!raft->is_leader() && !raft->is_solo()))
-    {
-        // The caller retains its original uncertain claim and cannot authorize
-        // a driver. Close this process's admission too if persistence is unclear.
-        poisoned = true;
-        return false;
-    }
-    return true;
+    MutationScope scope(db);
+    ExactWrite marker;
+    marker.kind = "PLAN"; marker.oid = plan_id; marker.stamp = 0;
+    marker.closure = one_util::sha256_digest(body);
+    std::string error;
+    const bool written = exact_write(marker, expected, body, [&](const std::string& intent) {
+        if (!inserting) return apply_exact_sql(sql, expected, intent);
+        char* value = database->escape_str(body);
+        char* saved = database->escape_str(intent);
+        if (!value || !saved)
+        {
+            if (value) database->free_str(value);
+            if (saved) database->free_str(saved);
+            return -1;
+        }
+        std::ostringstream insert;
+        insert << "INSERT INTO plan_pool(cid,state,body) SELECT " << plan_id << ','
+            << plan_state << ",'" << value
+            << "' WHERE (SELECT onedrs_intent_count FROM (SELECT COUNT(*) AS onedrs_intent_count"
+            << " FROM system_attributes WHERE name='" << RECORD << "' AND HEX(body)=HEX('"
+            << saved << "')) AS onedrs_original_intent)=1"
+            << " AND NOT EXISTS(SELECT cid FROM plan_pool WHERE cid=" << plan_id << ')';
+        database->free_str(value); database->free_str(saved);
+        return database->exec_wr(insert);
+    }, error);
+    return scope.finish(written ? 0 : -1);
 }
 
 int write_poweroff_quota(SqlDB* db, std::ostringstream& sql, const std::string& table,
@@ -2220,6 +2434,9 @@ int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& wr
     static const std::set<std::string> nonmaterial = {
         "plan_pool", "pool_control", "host_monitoring", "vm_monitoring", "vm_showback", "logdb"
     };
+    // All native plan table mutations enter through write_plan_row. Do not
+    // allow a raw writer to race its persisted exact intent.
+    if (table == "plan_pool") return -1;
     if (nonmaterial.count(table)) return writer();
     MutationScope scope(db);
     auto tx = outer();
@@ -2227,7 +2444,7 @@ int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& wr
         return scope.finish(-1);
     if (!material_begin(table, -1, false))
     {
-        if ((active_context && active_context->transition != Transition::CLEANUP) ||
+        if (tx->failed || (active_context && active_context->transition != Transition::CLEANUP) ||
             !untracked_material_allowed()) return scope.finish(-1);
         poisoned = true;
     }

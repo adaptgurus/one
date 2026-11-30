@@ -297,15 +297,17 @@ void SchedulerManager::timer_action()
     // when there is no placement work. Reuse the normal native lifecycle before
     // taking the scheduler window lock; unresolved/owned admission stays closed.
     std::string epoch, admission_error;
-    if (one_drs_admission::capture_start(epoch, admission_error) != one_drs_admission::OK)
-    {
+    const int admission = one_drs_admission::capture_start(epoch, admission_error);
+    if (admission != one_drs_admission::OK && admission != one_drs_admission::BUSY)
         return;
-    }
 
-    // Repair only a missing RESCHED handoff from an already persisted,
-    // fresh V3 production fence. This runs outside the window mutex and
-    // native material guard, and cannot replay the original physical fence.
+    // A terminal physical closure must not wait for the busy marker that
+    // it is responsible for retiring. Each member still enters its own
+    // exact terminal or ordinary placement guard. No new placement is
+    // allowed unless the following capture_start succeeds.
     const bool repaired_recovery = one_drs_fenced_recovery::reconcile_pending();
+    if (one_drs_admission::capture_start(epoch, admission_error) != one_drs_admission::OK)
+        return;
 
     // Check the scheduler window & waiting times
     {

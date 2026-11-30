@@ -225,6 +225,14 @@ bool read_only_snapshot_token(std::string& token);
 // a plan/action lease or exclude generic SystemDB writes from material admission.
 bool persist_move_journal(int vm_id, const std::string& archive_nonce,
                           const std::string& expected, const std::string& body);
+// Exact canonical plan row insert/update/delete and signed fence contexts
+// use isolated replicated intents. Plan/journal writes preserve the stable epoch only on
+// successful same-term acknowledgement; interrupted writes invalidate leases.
+int write_plan_row(SqlDB* db, std::ostringstream& sql, int plan_id,
+                   const std::string& expected, const std::string& body);
+bool persist_fence_context(int host_id, const std::string& configuration,
+                           const std::string& expected, const std::string& body,
+                           long long expires_at, std::string& error);
 
 // The shared-state owner validates the entire record transition first. This
 // writes only this VM's generated custody key with exact previous-body CAS.

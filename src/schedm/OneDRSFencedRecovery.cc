@@ -149,9 +149,8 @@ bool load(int hid, Current& value, std::string& error)
     return wire::parse_record(body, configuration, configuration_sha, value.record, value.claim, value.revocation, error) &&
         (value.record.host_id == hid || (error = "Native fence record host identity mismatch", false));
 }
-std::string receipt(const Current& value, int hid)
+std::string receipt(const Current& value, int hid, bool material_ready)
 {
-    const bool material_ready = one_drs_admission::read_only_ready();
     const auto& p = value.revocation.envelope.empty() ? value.claim : value.revocation;
     const std::string state = !value.present ? "ABSENT" : value.revocation.envelope.empty() ? "ACTIVE" : "REVOKED";
     return "<ONE_DRS_FENCE_STATUS><VERSION>1</VERSION><HOST_ID>" + std::to_string(hid) + "</HOST_ID><STATE>" + state +
@@ -409,22 +408,30 @@ int publish_context(int host_id, const std::string& envelope, const std::string&
                         !refresh_lineage(value.claim, incoming, error)))
         { if (error.empty()) error = "Refresh requires an active native hold with proven cancellation lineage"; return -1; }
     }
+    const auto previous = value.present ? value.record.to_xml() : std::string();
     if (!wire::append_record(value.record, incoming, value.present ? &value.claim : nullptr,
                              value.revocation.envelope.empty() ? nullptr : &value.revocation, error)) return -1;
     if (static_cast<std::int64_t>(std::time(nullptr)) >= incoming.expires_at)
     { error = "Fence proof expired during native inventory; retain the source power hold"; return -1; }
     // An uncertain acknowledgement is never retried. The caller reconciles the
     // exact event/sequence with the read-only native info method.
-    auto& nd = Nebula::instance();
     const auto body = value.record.to_xml();
-    const int rc = value.present ? nd.update_sys_attribute(key(host_id), body, error) : nd.insert_sys_attribute(key(host_id), body, error);
-    if (rc != 0) { error = "Native fence persistence is unacknowledged; use read-only info and retain the source power hold"; return -1; }
+    if (!one_drs_admission::persist_fence_context(host_id, configuration_sha, previous, body,
+                                                    incoming.expires_at, error))
+    { error = "Native fence persistence is unacknowledged; use read-only info and retain the source power hold: " + error; return -1; }
+    std::string opening, closing;
+    const bool coherent = one_drs_admission::read_only_snapshot_token(opening);
     Current after;
     if (!load(host_id, after, error) || !after.present || after.record.to_xml() != body)
     { error = "Native fence readback is uncertain; retain the source power hold and do not replay"; return -1; }
     if (mutation.finish(0) != 0)
     { error = "Native fence material publication is uncertain; retain the source power hold and do not replay"; return -1; }
-    out = receipt(after, host_id); error.clear(); return 0;
+    // Do not label a fence receipt ready after its material epoch changed.
+    // The already validated post-write record is durable; later placement
+    // still revalidates all original signed evidence.
+    const bool ready = coherent && one_drs_admission::read_only_snapshot_token(closing) &&
+        opening == closing;
+    out = receipt(after, host_id, ready); error.clear(); return 0;
 }
 
 enum class QueueResult { SKIPPED, ALREADY_QUEUED, QUEUED, HELD };
@@ -969,9 +976,12 @@ int info(int hid, std::string& out, std::string& error)
     if (configured(error) != KNOWN || !configuration.hosts.count(hid))
     { if (error.empty()) error = "Host is outside the configured fence authority"; return -1; }
     std::lock_guard<std::mutex> lock(authority_guard);
+    std::string opening, closing;
+    const bool coherent = one_drs_admission::read_only_snapshot_token(opening);
     Current value;
     if (!load(hid, value, error)) return -1;
-    out = receipt(value, hid); error.clear(); return 0;
+    const bool ready = coherent && one_drs_admission::read_only_snapshot_token(closing) && opening == closing;
+    out = receipt(value, hid, ready); error.clear(); return 0;
 }
 }
 

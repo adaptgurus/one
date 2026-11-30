@@ -84,7 +84,7 @@ public:
      */
     int drop(Plan* plan)
     {
-        return plan->drop(db);
+        return plan ? plan->drop(db) : -1;
     }
 
     /**

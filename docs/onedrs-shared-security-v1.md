@@ -515,3 +515,54 @@ The current source-only delivery has not been compiled, fault-injected,
 database-backend tested, packaged or deployed. Validate exact SQL predicates
 and log ordering on supported SQLite and MariaDB/MySQL versions, both solo
 and HA, before promotion; repeat all physical custody and owner-lock checks.
+
+## R23 fence and native plan/journal write recovery
+
+R23 extends the existing exact intent to signed fence contexts, explicit move
+journal rows, immutable nonce archives and native plan rows. All of these use
+the same canonical material guard, intent comparison at SQL application time,
+exact readback and Raft ordering barrier. A first insert or plan deletion
+distinguishes a missing row from an empty or malformed row; the absent version
+is represented by the digest of the empty string, not a fabricated database
+row. Actual SELECT callbacks determine absence, independently of SQLite's
+affected-row count. Plan rows also check the duplicated SQL state column
+against their canonical XML.
+
+Fence CLAIM, REFRESH and REVOKE continue to require the original signed
+configuration, complete validated inventory, event/sequence lineage and
+freshness. The leader checks the expiry again before submitting the conditional
+write. No recovery path generates or repeats a physical command. A read-only
+fence receipt reports MATERIAL_READY only when the material token brackets
+the original record read. The platform's existing exact proof/readiness checks
+remain required, especially before releasing a physical hold.
+
+Plan and move-journal rows are metadata rather than placement material. On
+successful same-term exact publication they restore the already reviewed
+stable admission state; this does not acquire a lease. If any acknowledgement
+is lost, the original before/after row digest and ordering barrier govern
+reconciliation, and the old lease is invalidated. Even when the final
+acknowledgement had restored a prior ACTIVE lease, the ambiguous caller cannot
+reuse that lease. The next attempt must reload its source objects. Every
+runtime plan INSERT, UPDATE and DELETE uses this explicit boundary, including
+the original loaded SQL body on updates/deletes. Direct raw plan-table writes
+are refused after admission initialization. Ordinary admission-state updates
+also compare the previous exact XML. A same-process unacknowledged
+STABLE-to-STABLE control update can reconcile only its exact before/after bytes
+after the barrier, with a new invalidated epoch; arbitrary material UNKNOWN
+remains quarantined.
+
+The scheduler's bounded recovery scan may run when placement admission is
+BUSY, so an original terminal physical closure does not wait for its own
+busy marker. Ordinary recovery still checks its own placement gate and the
+scheduler rechecks admission before new placement. Plan completion does not
+treat a reload-required result as proof the old lease vanished, and placement
+is not woken on failed terminal plan persistence.
+
+This increment requires a uniform R23 native writer upgrade. The persisted
+exact-intent extension is not consumable by R22 writers. General unrelated
+multi-row canonical mutation ambiguity and a pre-existing unproven old
+closure remain fail-closed; the R23 exact protocol does not retrospectively
+invent evidence. Native SQL backend behavior, lock ordering, term transitions,
+marker replay, capacity accounting and lifecycle compatibility still require
+compilation and targeted crash-injection qualification. No build, runtime
+test, RPM or deployment is claimed by this source delivery.

@@ -541,12 +541,14 @@ int Plan::bootstrap(SqlDB * db)
 
 int Plan::select_cb(void *nil, int num, char **values, char **names)
 {
-    if ( (!values[0]) || (num != 1) )
+    if (num != 1 || !values || !values[0])
     {
         return -1;
     }
 
-    return from_xml(values[0]);
+    if (from_xml(values[0]) != 0) return -1;
+    _persisted_body = values[0];
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -561,6 +563,7 @@ int Plan::select(SqlDB * db)
         << " WHERE cid = " << _cid;
 
     // Store id to check if the object is in the DB
+    _persisted_body.clear();
     int tmp_id = _cid;
     _cid = -2;
 
@@ -583,7 +586,9 @@ int Plan::insert_replace(SqlDB *db, bool replace)
 {
     ostringstream   oss;
 
-    char * sql_body = db->escape_str(to_xml());
+    const auto body = to_xml();
+    if (replace && _persisted_body.empty()) return -1;
+    char * sql_body = db->escape_str(body);
 
     if (!sql_body)
     {
@@ -607,10 +612,10 @@ int Plan::insert_replace(SqlDB *db, bool replace)
             << "'" << sql_body << "')";
     }
 
-    int rc = db->exec_wr(oss);
-
+    const int rc = one_drs_admission::write_plan_row(db, oss, _cid,
+        replace ? _persisted_body : std::string(), body);
     db->free_str(sql_body);
-
+    if (rc == 0) _persisted_body = body;
     return rc;
 }
 
@@ -619,8 +624,11 @@ int Plan::insert_replace(SqlDB *db, bool replace)
 
 int Plan::drop(SqlDB * db)
 {
+    if (_persisted_body.empty()) return -1;
     ostringstream   oss;
     oss << "DELETE FROM " << one_db::plan_table << " WHERE cid=" << _cid;
-    return db->exec_wr(oss);
+    const int rc = one_drs_admission::write_plan_row(db, oss, _cid, _persisted_body, "");
+    if (rc == 0) _persisted_body.clear();
+    return rc;
 }
 

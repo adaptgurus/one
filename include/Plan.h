@@ -265,6 +265,9 @@ private:
      */
     PlanState _state = PlanState::NONE;
 
+    // Raw last acknowledged SQL body, not the reconstructed/edited plan.
+    // It survives from_xml of an incoming scheduler response.
+    std::string _persisted_body;
     std::string _generation;
     std::string _template_sha256;
     bool _checked_execution = false;

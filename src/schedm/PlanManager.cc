@@ -883,13 +883,13 @@ void PlanManager::action_finished(int plan_id, int action_id, PlanState state,
         plan->check_completed();
         finish_native_plan(*plan);
 
-        if (plan_id == -1 && plan->state() != PlanState::APPLYING)
+        if (plan_pool->update(plan.get()) == 0)
         {
-            trigger_placement = true;
+            trigger_placement = plan_id == -1 && plan->state() != PlanState::APPLYING;
+            one_drs_move::action_finished(*plan, plan->state() == PlanState::DONE);
         }
-
-        if(plan_pool->update(plan.get())==0)
-            one_drs_move::action_finished(*plan,plan->state()==PlanState::DONE);
+        else
+            NebulaLog::error("PLM", "Native terminal plan persistence is unresolved");
     }
 
     if (trigger_placement)
@@ -1050,11 +1050,19 @@ void PlanManager::execute_plans()
     for (auto plan_id : plans)
     {
         auto plan = plan_pool->get(plan_id);
+        if (!plan)
+        {
+            NebulaLog::error("PLM", "Active native plan disappeared before locked execution");
+            continue;
+        }
 
         execute_plan(*plan);
 
         if (plan_pool->update(plan.get()) != 0)
+        {
             NebulaLog::error("PLM", "Native plan execution persistence is unresolved");
+            continue;
+        }
         if (plan_id == -1 && plan->state() != PlanState::APPLYING)
             nd.get_sm()->place_finished();
     }
