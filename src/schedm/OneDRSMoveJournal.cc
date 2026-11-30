@@ -256,12 +256,12 @@ bool Record::from_xml(const std::string& body)
        !hex(generation,64)||!hex(instance,64)||
        (!group_sha.empty()&&!hex(group_sha,64))||(!request.waive.empty()&&!hex(group_sha,64))||
        !hex(compatibility_proof_sha,64)||
-       !std::set<std::string>{"PREPARED","AUTHORIZED","DISPATCHING","DISPATCHED","UNKNOWN","SETTLED","REJECTED"}.count(phase))return false;
+       !std::set<std::string>{"PREPARED","AUTHORIZED","DISPATCHING","DISPATCHED","UNKNOWN","SETTLED","REJECTED","PHYSICALLY_CLOSED"}.count(phase))return false;
     term=static_cast<unsigned long long>(parsed_term);exercised=active==1;
     if((phase=="REJECTED")!=!no_dispatch_proof.empty()||
        (!no_dispatch_proof.empty()&&!hex(no_dispatch_proof,64))||
-       (phase=="REJECTED"&&exercised)||(phase=="SETTLED"&&(!exercised||!hex(terminal_proof,64)))||
-       (phase!="SETTLED"&&!terminal_proof.empty()))return false;
+       (phase=="REJECTED"&&exercised)||((phase=="SETTLED"||phase=="PHYSICALLY_CLOSED")&&(!exercised||!hex(terminal_proof,64)))||
+       (phase!="SETTLED"&&phase!="PHYSICALLY_CLOSED"&&!terminal_proof.empty()))return false;
     return one_drs_move_xml::equivalent(body,to_xml());
 }
 
@@ -329,7 +329,7 @@ Journal::Journal(int vid,JournalBackend b):lock(mutex),backend(std::move(b)),vm_
         ObjectXML child(node);std::ostringstream out;out<<child;Record record;
         if(!record.from_xml(out.str())||record.snapshot.vm_id!=vm_id||!nonces.insert(record.request.nonce).second)
         {ok=false;break;}
-        if(record.phase!="SETTLED"&&record.phase!="REJECTED")++unresolved_count;
+        if(record.phase!="SETTLED"&&record.phase!="REJECTED"&&record.phase!="PHYSICALLY_CLOSED")++unresolved_count;
         records.push_back(std::move(record));
     }
     ObjectXML::free_nodes(nodes);
@@ -354,7 +354,7 @@ bool Journal::load_archive(const std::string& nonce)
     {
         Record record;Refusal refusal;
         if(record.from_xml(body)&&record.snapshot.vm_id==vm_id&&record.request.nonce==nonce&&
-           (record.phase=="SETTLED"||record.phase=="REJECTED"))archived_records.emplace(nonce,std::move(record));
+           (record.phase=="SETTLED"||record.phase=="REJECTED"||record.phase=="PHYSICALLY_CLOSED"))archived_records.emplace(nonce,std::move(record));
         else if(refusal.from_xml(body)&&refusal.vm_id==vm_id&&refusal.request.nonce==nonce)
             archived_refusals.emplace(nonce,std::move(refusal));
         else {valid=false;return false;}
@@ -376,7 +376,7 @@ const Refusal* Journal::refusal(const std::string& nonce)
     const auto found=archived_refusals.find(nonce);return found==archived_refusals.end()?nullptr:&found->second;
 }
 const Record* Journal::unresolved() const
-{for(const auto& record:records)if(record.phase!="SETTLED"&&record.phase!="REJECTED")return &record;return nullptr;}
+{for(const auto& record:records)if(record.phase!="SETTLED"&&record.phase!="REJECTED"&&record.phase!="PHYSICALLY_CLOSED")return &record;return nullptr;}
 bool Journal::idle() const{return valid&&!unresolved();}
 bool Journal::save(std::string& error)
 {
@@ -391,7 +391,7 @@ bool Journal::make_room(size_t incoming,std::string& error)
     while(records.size()+refusals.size()>=256||serialize(records,refusals).size()+incoming>16*1024*1024)
     {
         const auto completed=std::find_if(records.begin(),records.end(),[](const auto& r)
-            {return r.phase=="SETTLED"||r.phase=="REJECTED";});
+            {return r.phase=="SETTLED"||r.phase=="REJECTED"||r.phase=="PHYSICALLY_CLOSED";});
         std::string nonce,body;
         if(completed!=records.end()){nonce=completed->request.nonce;body=completed->to_xml();}
         else if(!refusals.empty()){nonce=refusals.front().request.nonce;body=refusals.front().to_xml();}
@@ -436,7 +436,8 @@ bool Journal::transition(const std::string& nonce,const std::string& expected,
     const std::set<std::pair<std::string,std::string>> edges={
         {"PREPARED","AUTHORIZED"},{"AUTHORIZED","DISPATCHING"},{"AUTHORIZED","REJECTED"},
         {"DISPATCHING","DISPATCHED"},{"DISPATCHING","REJECTED"},{"DISPATCHING","UNKNOWN"},{"DISPATCHING","SETTLED"},
-        {"DISPATCHED","SETTLED"},{"DISPATCHED","UNKNOWN"},{"UNKNOWN","SETTLED"}};
+        {"DISPATCHED","SETTLED"},{"DISPATCHED","UNKNOWN"},{"UNKNOWN","SETTLED"},
+        {"DISPATCHING","PHYSICALLY_CLOSED"},{"DISPATCHED","PHYSICALLY_CLOSED"},{"UNKNOWN","PHYSICALLY_CLOSED"}};
     if(!valid||found==records.end()||found->phase!=expected||!edges.count({expected,next})||
        (found->exercised&&!exercised))
     {error="Native move transition does not own the original one-shot claim";return false;}

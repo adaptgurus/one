@@ -18,8 +18,29 @@
 #include "Nebula.h"
 
 #include "ObjectXML.h"
+#include <algorithm>
 
 using namespace std;
+
+namespace
+{
+constexpr size_t MAX_RUNNING_RELEASES = 4096;
+bool release_id(const string& id)
+{
+    return id.size() == 64 && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+}
+
+bool QuotasSQL::stage_running_release(const string& id, Template* tmpl)
+{
+    if (!release_id(id) || previous_body.empty()) return false;
+    if (has_running_release(id)) return true;
+    if (running_releases.size() >= MAX_RUNNING_RELEASES || !release_running(tmpl)) return false;
+    running_releases.insert(id);
+    return true;
+}
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
@@ -30,8 +51,14 @@ string& QuotasSQL::to_xml_db(string& xml) const
 
     oss << "<QUOTAS>"
         << "<ID>" << oid << "</ID>"
-        << Quotas::to_xml(xml)
-        << "</QUOTAS>";
+        << Quotas::to_xml(xml);
+    if (!running_releases.empty())
+    {
+        oss << "<ONEDRS_RUNNING_RELEASES>";
+        for (const auto& id : running_releases) oss << "<ID>" << id << "</ID>";
+        oss << "</ONEDRS_RUNNING_RELEASES>";
+    }
+    oss << "</QUOTAS>";
 
     xml = oss.str();
 
@@ -48,7 +75,16 @@ int QuotasSQL::from_xml(const string& xml)
     int rc = Quotas::from_xml(&obj_xml);
 
     obj_xml.xpath(oid, "/QUOTAS/ID", -1);
-
+    vector<string> ids;
+    obj_xml.xpaths(ids, "/QUOTAS/ONEDRS_RUNNING_RELEASES/ID");
+    running_releases.clear();
+    const auto receipt_nodes = obj_xml.count_nodes("/QUOTAS/ONEDRS_RUNNING_RELEASES");
+    if (ids.size() > MAX_RUNNING_RELEASES || receipt_nodes > 1 ||
+        (receipt_nodes == 1 && ids.empty()) ||
+        obj_xml.count_nodes("/QUOTAS/ONEDRS_RUNNING_RELEASES/*") != static_cast<int>(ids.size()) ||
+        obj_xml.count_nodes("/QUOTAS/ONEDRS_RUNNING_RELEASES/ID/*") != 0) return -1;
+    for (const auto& id : ids)
+        if (!release_id(id) || !running_releases.insert(id).second) return -1;
     return rc;
 }
 
@@ -61,6 +97,8 @@ int QuotasSQL::select(SqlDB * db)
     ostringstream   oss;
     int             rc;
 
+    previous_body.clear();
+    running_releases.clear();
     set_callback(static_cast<Callbackable::Callback>(&QuotasSQL::select_cb));
 
     oss << "SELECT body FROM " << table()
@@ -89,12 +127,15 @@ error_id:
 
 int QuotasSQL::select_cb(void *nil, int num, char **values, char **names)
 {
-    if ( (!values[0]) || (num != 1) )
+    if (num != 1 || !values || !values[0])
     {
         return -1;
     }
 
-    return from_xml(values[0]);
+    const int expected_oid = oid;
+    if (from_xml(values[0]) != 0 || oid != expected_oid) return -1;
+    previous_body = values[0];
+    return 0;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -102,59 +143,50 @@ int QuotasSQL::select_cb(void *nil, int num, char **values, char **names)
 
 int QuotasSQL::insert_replace(SqlDB *db, bool replace, string& error_str)
 {
-    ostringstream   oss;
-
-    int    rc;
+    ostringstream oss;
     string xml_quota;
-    char * sql_quota_xml;
-
-    // Quota fields
-
-    sql_quota_xml = db->escape_str(to_xml_db(xml_quota));
-
-    if ( sql_quota_xml == 0 )
+    to_xml_db(xml_quota);
+    if (ObjectXML::validate_xml(xml_quota.c_str()) != 0)
     {
-        goto error_quota_body;
+        error_str = "Error transforming the Quotas to XML.";
+        return -1;
     }
-
-    if ( ObjectXML::validate_xml(sql_quota_xml) != 0 )
+    char* escaped = db->escape_str(xml_quota);
+    if (!escaped) return -1;
+    if (replace && !previous_body.empty())
     {
-        goto error_quota_xml;
-    }
-
-    // Construct the SQL statement to Insert or Replace
-    if(replace)
-    {
-        oss << "REPLACE";
+        char* prior = db->escape_str(previous_body);
+        if (!prior) { db->free_str(escaped); return -1; }
+        // Compare exact bytes, not the database's text collation. An old
+        // Raft entry can never overwrite a newer owner row or its receipt.
+        oss << "UPDATE " << table() << " SET body = '" << escaped
+            << "' WHERE " << table_oid_column() << " = " << oid
+            << " AND HEX(body) = HEX('" << prior << "')";
+        db->free_str(prior);
     }
     else
     {
-        oss << "INSERT";
+        oss << "INSERT INTO " << table() << " (" << table_names() << ") VALUES ("
+            << oid << ",'" << escaped << "')";
     }
-
-    oss << " INTO " << table() << " ("<< table_names() <<") VALUES ("
-        <<          oid             << ","
-        << "'" <<   sql_quota_xml   << "')";
-
-    rc = db->exec_wr(oss);
-
-    db->free_str(sql_quota_xml);
-
-    return rc;
-
-error_quota_xml:
-    db->free_str(sql_quota_xml);
-
-    goto error_common;
-
-error_quota_body:
-    error_str = "Error transforming the Quotas to XML.";
-
-    goto error_common;
-
-error_common:
-    error_str = "Error transforming the Quotas to XML.";
-    return -1;
+    db->free_str(escaped);
+    if (db->exec_wr(oss) != 0) return -1;
+    // UPDATE can match no rows and still report SQL success. Verify the
+    // committed complete XML before acknowledging this owner's mutation.
+    ostringstream read;
+    string actual;
+    single_cb<string> cb;
+    cb.set_callback(&actual);
+    read << "SELECT body FROM " << table() << " WHERE " << table_oid_column() << " = " << oid;
+    const int rc = db->exec_rd(read, &cb);
+    cb.unset_callback();
+    if (rc != 0 || actual != xml_quota)
+    {
+        error_str = "Quota row persistence is unresolved; reload the original owner";
+        return -1;
+    }
+    previous_body = actual;
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */

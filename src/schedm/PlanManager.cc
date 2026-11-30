@@ -32,6 +32,8 @@
 #include "VMGroupPool.h"
 #include "OneDRSAdmission.h"
 #include "OneDRSMove.h"
+#include "OneDRSSharedSecurity.h"
+#include <algorithm>
 
 using namespace std;
 
@@ -897,6 +899,68 @@ void PlanManager::action_finished(int plan_id, int action_id, PlanState state,
 }
 
 /* -------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------- */
+
+bool PlanManager::reconcile_fenced_poweroff(int vid, int plan_id, int action_id,
+                                          const std::string& generation, const std::string& identity,
+                                          std::string& error)
+{
+    if (plan_id < -1 && action_id == -1 && generation.empty()) return true;
+    if (plan_id < -1 || action_id < 0 || !one_drs_eligibility::valid_sha256(generation))
+    { error = "Original physical closure has no exact native plan generation"; return false; }
+    auto plan = plan_pool->get(plan_id);
+    if (!plan) { error = "Original native plan cannot be read"; return false; }
+    auto vm = Nebula::instance().get_vmpool()->get_ro(vid);
+    if (!vm || !one_drs_shared_security::fenced_poweroff_plan_ready(*vm, identity, error) ||
+        vm->plan_id()!=plan_id || vm->action_id()!=action_id || vm->plan_action_generation()!=generation)
+    { error = "Original physical accounting no longer owns this native plan"; return false; }
+    vm.reset();
+    const bool same = plan->generation() == generation;
+    std::string nonce;
+    bool failure = !same;
+    bool trigger_placement = false;
+    if (same)
+    {
+        nonce = plan->explicit_move_nonce();
+        const auto& actions = plan->actions();
+        const auto found = std::find_if(actions.begin(), actions.end(), [&](const PlanAction& a) {
+            return a.id() == action_id && a.vm_id() == vid;
+        });
+        if (found == actions.end())
+        { error = "Native plan action does not identify the physically closed VM"; return false; }
+        // A real historical DONE must remain immutable. Physical closure does
+        // not synthesize successful execution or revoke a proven past result.
+        if (found->state() != PlanState::DONE)
+        {
+            failure = true;
+            if (found->state() != PlanState::ERROR)
+            {
+                if (!plan->action_finished(action_id, PlanState::ERROR))
+                { error = "Native action is not a durably started or failed action"; return false; }
+                plan->check_completed();
+                if (plan_pool->update(plan.get()) != 0)
+                { error = "Physical native plan failure publication is unresolved"; return false; }
+            }
+            auto persisted = plan_pool->get_ro(plan_id);
+            if (!persisted || persisted->generation()!=generation || persisted->sha256()!=plan->sha256())
+            { error = "Native plan failure readback differs from its durable action"; return false; }
+        }
+        trigger_placement = plan_id == -1 && plan->state() != PlanState::APPLYING;
+    }
+    if (failure)
+    {
+        // STALE means the exact old lease no longer exists; never invalidate
+        // a replacement generation. Other failures must be retried.
+        const int rc = one_drs_admission::finish_plan(plan_id, generation, false, error);
+        if (rc != one_drs_admission::OK && rc != one_drs_admission::STALE) return false;
+    }
+    if (!one_drs_move::reconcile_physical_closure(vid,plan_id,action_id,generation,nonce,identity,error))
+        return false;
+    plan.reset();
+    if (trigger_placement) Nebula::instance().get_sm()->place_finished();
+    error.clear(); return true;
+}
+
 /* -------------------------------------------------------------------------- */
 
 void PlanManager::execute_plan(Plan& plan)

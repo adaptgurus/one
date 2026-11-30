@@ -80,6 +80,10 @@ public:
         action_finished(plan_id, action_id, PlanState::ERROR, generation);
     }
 
+    bool reconcile_fenced_poweroff(int vid, int plan_id, int action_id,
+                                  const std::string& generation, const std::string& identity,
+                                  std::string& error);
+
     void checked_action_failure(int plan_id, int action_id, const std::string& generation)
     {
         action_finished(plan_id, action_id, PlanState::ERROR, generation);

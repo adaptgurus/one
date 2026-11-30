@@ -39,6 +39,16 @@ Result reconcile_fenced_attempt(VirtualMachine& vm, const one_drs_fence_proof::P
 // guard. Resumption requires both. This never synthesizes a MAD result.
 Result fenced_poweroff_identity(const VirtualMachine& vm, std::string& identity, std::string& error);
 Result resume_fenced_poweroff(VirtualMachine& vm, std::string& identity, std::string& error);
+// VM lock held; owner-row locks are acquired without the low material guard.
+struct PoweroffCompletion
+{
+    int plan_id = -2;
+    int action_id = -1;
+    std::string generation;
+};
+bool complete_fenced_poweroff(VirtualMachine&, const std::string&, PoweroffCompletion&, std::string&);
+bool acknowledge_fenced_poweroff(VirtualMachine&, const std::string&, std::string&);
+bool fenced_poweroff_plan_ready(const VirtualMachine&, const std::string&, std::string&);
 // Close retained ancestors of an already powered-off placement using exact
 // registered physical evidence. Same lock order as reconcile_fenced_attempt.
 Result reconcile_closed_writers(const VirtualMachine& vm, const one_drs_fence_proof::Proof& claim,

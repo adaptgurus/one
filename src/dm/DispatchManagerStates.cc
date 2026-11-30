@@ -271,20 +271,26 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
                 return;
             }
         }
-        std::unique_ptr<one_drs_admission::MutationScope> mutation;
         if (!closure_identity.empty())
         {
-            // VM precedes the low material guard. Delayed or duplicate queue
-            // entries cannot close a replacement history, request or guest.
-            mutation.reset(new one_drs_admission::MutationScope());
-            if (!mutation->ready()) return;
-            std::string actual, error;
-            if (one_drs_shared_security::fenced_poweroff_identity(*vm, actual, error) != one_drs_shared_security::PRESENT ||
-                actual != closure_identity)
+            one_drs_shared_security::PoweroffCompletion completion;
+            std::string error;
+            if (!one_drs_shared_security::complete_fenced_poweroff(*vm, closure_identity, completion, error))
             {
-                mutation->finish(0);
+                NebulaLog::log("DiM", Log::WARNING, "Physical power-off accounting: " + error);
                 return;
             }
+            vm.reset(); // Plan locks are never acquired while the VM is locked.
+            if (!Nebula::instance().get_planm()->reconcile_fenced_poweroff(
+                    vid, completion.plan_id, completion.action_id, completion.generation, closure_identity, error))
+            {
+                NebulaLog::log("DiM", Log::WARNING, "Physical power-off plan reconciliation: " + error);
+                return;
+            }
+            vm = vmpool->get(vid);
+            if (vm && !one_drs_shared_security::acknowledge_fenced_poweroff(*vm, closure_identity, error))
+                NebulaLog::log("DiM", Log::WARNING, "Physical power-off acknowledgement: " + error);
+            return;
         }
 
         if ((vm->get_state() == VirtualMachine::ACTIVE) &&
@@ -311,7 +317,7 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
 
             vm->set_running_etime(the_time);
 
-            const bool durable = mutation || vm->capacity_enforced() || !vm->plan_action_generation().empty();
+            const bool durable = vm->capacity_enforced() || !vm->plan_action_generation().empty();
             if (vmpool->update_history(vm.get()) != 0 && durable) return;
             if (vmpool->update(vm.get()) != 0 && durable) return;
 
@@ -320,8 +326,6 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
             int plan_id   = vm->plan_id();
             int action_id = vm->action_id();
             const auto generation = vm->plan_action_generation();
-
-            if (mutation && mutation->finish(0) != 0) return;
 
             vm.reset();
 
@@ -333,8 +337,7 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
             if (plan_id >= -1)
             {
                 auto planm = Nebula::instance().get_planm();
-                if (closure_identity.empty()) planm->action_success(plan_id, action_id, generation);
-                else planm->action_failure(plan_id, action_id, generation);
+                planm->action_success(plan_id, action_id, generation);
             }
         }
         else

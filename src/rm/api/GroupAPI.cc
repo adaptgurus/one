@@ -74,7 +74,7 @@ Request::ErrorCode GroupAPI::quota(int oid,
         return Request::ACTION;
     }
 
-    gpool->update_quotas(group.get());
+    if (gpool->update_quotas(group.get()) != 0) return Request::INTERNAL;
 
     return Request::SUCCESS;
 }

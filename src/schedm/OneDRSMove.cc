@@ -5,6 +5,7 @@
 #include "OneDRSAdmission.h"
 #include "OneDRSEligibility.h"
 #include "OneDRSFencedRecovery.h"
+#include "OneDRSSharedSecurity.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSOperatorJournal.h"
 #include "Plan.h"
@@ -133,7 +134,7 @@ bool completed_plan(const Record& r,const Plan* plan)
 }
 bool observed_terminal(const Record& r,const VirtualMachine& vm,const Plan* plan)
 {
-    return r.phase=="SETTLED"||r.phase=="REJECTED"||
+    return r.phase=="SETTLED"||r.phase=="REJECTED"||r.phase=="PHYSICALLY_CLOSED"||
         ((r.phase=="DISPATCHING"||r.phase=="DISPATCHED"||r.phase=="UNKNOWN")&&settled(r,vm)&&completed_plan(r,plan));
 }
 std::string completion_proof(const Record& r,const VirtualMachine& vm,const Plan& plan,const std::string& token)
@@ -355,7 +356,7 @@ bool settle_completed(const Plan& plan,std::string& error)
     Journal journal(plan.actions().front().vm_id());const auto record=journal.find(plan.explicit_move_nonce());
     if(!journal.ready()||!record||record->generation!=plan.generation()||record->snapshot.cluster!=plan.cid())
     {error="Original native completion lineage is unavailable";return false;}
-    if(record->phase=="SETTLED"||record->phase=="REJECTED")return true;
+    if(record->phase=="SETTLED"||record->phase=="REJECTED"||record->phase=="PHYSICALLY_CLOSED")return true;
     const auto proof=vm?completion_proof(*record,*vm,plan,token):"";
     if(!sha(proof)||(record->phase!="DISPATCHING"&&record->phase!="DISPATCHED"&&record->phase!="UNKNOWN"))
     {error="Original native move is not proven terminal; its plan must be retained";return false;}
@@ -627,6 +628,50 @@ void action_result(const Plan& plan,const PlanAction& action,bool accepted)
         journal.transition(record.request.nonce,record.phase,"UNKNOWN",exercised,"",ignored);
 }
 
+bool reconcile_physical_closure(int vid, int plan_id, int action_id,
+                                const std::string& generation, const std::string& nonce,
+                                const std::string& identity, std::string& error)
+{
+    std::string token, closing;
+    if (!one_drs_admission::read_only_snapshot_token(token))
+    { error="Native physical closure snapshot is unavailable"; return false; }
+    auto vm=Nebula::instance().get_vmpool()->get_ro(vid);
+    if (!vm || !one_drs_shared_security::fenced_poweroff_plan_ready(*vm, identity, error) ||
+        !vm->hasHistory() || vm->plan_id()!=plan_id || vm->action_id()!=action_id ||
+        vm->plan_action_generation()!=generation ||
+        !one_drs_admission::read_only_snapshot_token(closing) || closing!=token)
+    { error="Original physical closure or material snapshot changed"; return false; }
+    Journal journal(vid);
+    const auto record=nonce.empty()?journal.unresolved():journal.find(nonce);
+    if (!journal.ready()) { error="Native explicit move journal is unavailable"; return false; }
+    if (!record)
+    {
+        if (!nonce.empty()) { error="Original explicit move nonce is missing"; return false; }
+        return true;
+    }
+    if (record->generation!=generation || record->snapshot.cluster!=plan_id)
+    {
+        if (nonce.empty()) return true; // A different generation retains its own journal.
+        error="Native explicit move generation differs from the physical closure"; return false;
+    }
+    if (action_id!=0 || !target_lineage(*record,*vm))
+    { error="Physical closure does not cover the original move target History"; return false; }
+    if (record->phase=="SETTLED" || record->phase=="REJECTED" || record->phase=="PHYSICALLY_CLOSED")
+        return true;
+    if (record->phase!="DISPATCHING" && record->phase!="DISPATCHED" && record->phase!="UNKNOWN")
+    { error="Original move was not durably dispatched"; return false; }
+    std::ostringstream proof;
+    for (const auto& value:{std::string("one-drs-physical-move-closure-v1"),record->request.nonce,
+                           record->request_sha,record->snapshot.sha,record->generation,identity})
+        one_drs_eligibility::field(proof,value);
+    one_drs_admission::SnapshotGuard material(token);
+    if (!material.ready()) { error="Native physical move closure evidence changed"; return false; }
+    // It may have run before being fenced. Do not claim historical success or
+    // non-dispatch: prove only terminal physical closure of the exact attempt.
+    return journal.transition(record->request.nonce,record->phase,"PHYSICALLY_CLOSED",true,"",
+                              error,one_util::sha256_digest(proof.str()));
+}
+
 void action_finished(const Plan& plan,bool success)
 {
     if(plan.explicit_move_nonce().empty()||plan.actions().size()!=1)return;
@@ -788,8 +833,8 @@ bool readback(int vid,const std::string& nonce,const RequestAttributes& att,
     auto native_plan=nd.get_planpool()->get_ro(record.snapshot.cluster);
     if(record.phase=="REJECTED"&&!record.exercised&&sha(record.no_dispatch_proof))
     {status="REJECTED";no_dispatch=record.no_dispatch_proof;}
-    else if(record.phase=="SETTLED"&&record.exercised&&sha(record.terminal_proof))
-    {status="SETTLED";terminal_proof=record.terminal_proof;}
+    else if((record.phase=="SETTLED"||record.phase=="PHYSICALLY_CLOSED")&&record.exercised&&sha(record.terminal_proof))
+    {status=record.phase;terminal_proof=record.terminal_proof;}
     else if(native_plan&&(record.phase=="DISPATCHING"||record.phase=="DISPATCHED"||record.phase=="UNKNOWN")&&
             sha(terminal_proof=completion_proof(record,*vm,*native_plan,token)))status="SETTLED";
     else if(lineage&&(record.phase=="DISPATCHING"||record.phase=="DISPATCHED")&&
@@ -804,7 +849,7 @@ bool readback(int vid,const std::string& nonce,const RequestAttributes& att,
     {
         drift=time(nullptr)>=record.request.expires_at?"EXPIRED":"ACTIVE";
         auto member=vm->get_template_attribute("VMGROUP");int gid=-1;
-        if(member&&member->vector_value("VMGROUP_ID",gid)==0&&vm->hasHistory()&&
+        if(record.phase!="PHYSICALLY_CLOSED"&&member&&member->vector_value("VMGROUP_ID",gid)==0&&vm->hasHistory()&&
            vm->get_state()==VirtualMachine::ACTIVE&&vm->get_lcm_state()==VirtualMachine::RUNNING&&
            !vm->driver_request_pending()&&!vm->capacity_admission_pending()&&!vm->cleanup_pending())
         {

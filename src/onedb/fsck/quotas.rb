@@ -15,6 +15,9 @@ module OneDBFsck
         @db.fetch(query) do |row|
             @error = false
             doc = nokogiri_doc(row[:body], table)
+            unless doc.xpath('/QUOTAS/ONEDRS_RUNNING_RELEASES/ID').empty?
+                raise "Pending OneDRS running-quota release for #{table}; resume original native closure before quota repair"
+            end
 
             # resource[0] = u if user, g if group
             id_field = "#{resource[0]}id"

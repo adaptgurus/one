@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "SharedAPI.h"
+#include "OneDRSSharedSecurity.h"
 #include "ClusterPool.h"
 #include "AclManager.h"
 #include "RequestLogger.h"
@@ -1103,7 +1104,11 @@ bool SharedAPI::user_quota_authorization(Template * tmpl,
 
     if ( rc )
     {
-        upool->update_quotas(user.get());
+        if (upool->update_quotas(user.get()) != 0)
+        {
+            error_str = "User quota persistence is unresolved";
+            return false;
+        }
     }
     else
     {
@@ -1153,7 +1158,11 @@ bool SharedAPI::group_quota_authorization(Template * tmpl,
 
     if ( rc )
     {
-        gpool->update_quotas(group.get());
+        if (gpool->update_quotas(group.get()) != 0)
+        {
+            error_str = "Group quota persistence is unresolved";
+            return false;
+        }
     }
     else
     {
@@ -1714,6 +1723,9 @@ SharedAPI::QuotaResult SharedAPI::get_and_quota(int                       oid,
 
         vector<unique_ptr<Template>> ds_quotas;
 
+        if (!one_drs_shared_security::action_allowed(*vm, "change-owner", att.resp_msg))
+            return {nullptr, Request::ACTION};
+
         if ( vm->get_state() == VirtualMachine::DONE )
         {
             att.resp_msg = "Could not change VM ownership, wrong state";
@@ -1821,6 +1833,14 @@ SharedAPI::QuotaResult SharedAPI::get_and_quota(int                       oid,
     }
 
     object = pool->get<PoolObjectSQL>(oid);
+
+    if (object && auth_object == PoolObjectSQL::VM &&
+        !one_drs_shared_security::action_allowed(*static_cast<VirtualMachine*>(object.get()), "change-owner", att.resp_msg))
+    {
+        object.reset();
+        for (auto& it : quota_to_rback) quota_rollback(it.second.get(), it.first, att_new);
+        return {nullptr, Request::ACTION};
+    }
 
     // -------------------------------------------------------------------------
     // Error or object deleted. Rollback chown quota operation. Add again usage

@@ -8,6 +8,7 @@
 #include "RaftManager.h"
 #include "NativeDriverRequest.h"
 #include "OneDRSNativeContext.h"
+#include "OneDRSSharedSecurity.h"
 #include "VirtualMachine.h"
 #include "Host.h"
 #include "SqlDB.h"
@@ -1424,6 +1425,63 @@ int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error)
             host.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
             if (cpu < state.cpu || memory < state.memory)
                 return refuse("source accounting does not contain the original demand");
+        }
+    }
+    Context cleanup;
+    cleanup.plan_id = state.plan_id; cleanup.action_id = state.action_id;
+    cleanup.generation = state.generation; cleanup.vm_id = state.vm_id;
+    cleanup.source_host_id = state.source_host_id; cleanup.target_host_id = state.target_host_id;
+    cleanup.datastore_id = state.datastore_id; cleanup.operation = state.operation;
+    cleanup.transition = Transition::CLEANUP;
+    return finish_action(cleanup, false, error);
+}
+
+int retire_physically_closed_action(const VirtualMachine& locked_vm,
+                                    const std::string& identity, std::string& error)
+{
+    if (!one_drs_shared_security::fenced_poweroff_plan_ready(locked_vm, identity, error))
+        return STALE;
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    const int rc = current(state, error, true);
+    if (rc != OK) return rc;
+    if (state.action_state == "NONE" || state.lease_state == "NONE" ||
+        state.plan_id != locked_vm.plan_id() ||
+        state.generation != locked_vm.plan_action_generation() ||
+        state.action_id != locked_vm.action_id() ||
+        state.vm_id != locked_vm.get_oid()) return UNPROTECTED;
+    // The powered-off VM still owns native capacity on the original target.
+    // Do not erase another action, cleanup ticket, or unresolved host demand.
+    if (state.cleanup_state != "NONE" || state.target_sequence != locked_vm.history_sequence() ||
+        state.target_host_id != locked_vm.get_hid() ||
+        state.datastore_id != locked_vm.get_ds_id() ||
+        (state.operation != "deploy" && state.operation != "migrate"))
+    { error = "Original physical action has unresolved native placement or cleanup"; return STALE; }
+    HostShareCapacity capacity;
+    locked_vm.get_capacity(capacity);
+    if (locked_vm.is_pinned() || !capacity.pci.empty() || !capacity.nodes.empty() ||
+        capacity.cpu != state.cpu || capacity.mem != state.memory)
+    { error = "Original physical action capacity differs from retained demand"; return STALE; }
+    for (int host_id : {state.source_host_id, state.target_host_id})
+    {
+        if (host_id < 0) continue;
+        std::string body;
+        if (!row(database, "host_pool", host_id, -1, body) || body.empty())
+        { error = "Original physical action host accounting is unavailable"; return STORAGE_ERROR; }
+        ObjectXML host(body);
+        std::vector<int> ids;
+        host.xpaths(ids, "/HOST/VMS/ID");
+        std::set<int> unique(ids.begin(), ids.end());
+        const bool target = host_id == state.target_host_id;
+        if (unique.size() != ids.size() || (unique.count(state.vm_id) != 0) != target)
+        { error = "Original physical action host membership is unresolved"; return STALE; }
+        if (target)
+        {
+            long long cpu = -1, memory = -1;
+            host.xpath(cpu, "/HOST/HOST_SHARE/CPU_USAGE", -1LL);
+            host.xpath(memory, "/HOST/HOST_SHARE/MEM_USAGE", -1LL);
+            if (cpu < state.cpu || memory < state.memory)
+            { error = "Powered-off target no longer accounts for original demand"; return STALE; }
         }
     }
     Context cleanup;

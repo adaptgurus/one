@@ -20,10 +20,30 @@
 #include "Quotas.h"
 #include "ObjectSQL.h"
 #include "OneDB.h"
+#include <set>
 
 class QuotasSQL : public Quotas, ObjectSQL
 {
 public:
+    // A pending OneDRS release receipt and its usage delta are serialized
+    // into the same replicated quota row. Caller holds the owner pool lock.
+    bool has_running_release(const std::string& id) const
+    { return running_releases.count(id) != 0; }
+    bool pending_running_releases() const { return !running_releases.empty(); }
+    bool durable_row() const { return !previous_body.empty(); }
+    bool stage_running_release(const std::string& id, Template* tmpl);
+    bool forget_running_release(const std::string& id)
+    { return running_releases.erase(id) != 0; }
+    int set(Template* tmpl, std::string& error)
+    {
+        if (pending_running_releases())
+        {
+            error = "Original OneDRS running-quota release is awaiting VM publication";
+            return -1;
+        }
+        return Quotas::set(tmpl, error);
+    }
+
     /**
      *  Reads the ObjectSQL (identified with its OID) from the database.
      *    @param oid the Group/User oid
@@ -90,6 +110,8 @@ private:
      * User/Group oid. Must be set before a DB write operation
      */
     int oid;
+    std::string previous_body;
+    std::set<std::string> running_releases;
 
     /**
      *  Reads the ObjectSQL (identified with its OID) from the database.

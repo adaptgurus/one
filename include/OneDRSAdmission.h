@@ -142,6 +142,10 @@ int finish_action(const Context& context, bool success, std::string& error);
 // Read canonical no-driver cancellation evidence; retire only its busy marker.
 // UNPROTECTED here means no matching retained action, not a dispatch grant.
 int retire_canceled_action(const VirtualMachine& locked_vm, std::string& error);
+// Physically closed original VM, with durable running-quota accounting.
+// Retires only the matching busy marker after canonical host accounting checks.
+int retire_physically_closed_action(const VirtualMachine& locked_vm,
+                                    const std::string& identity, std::string& error);
 int finish_plan(int plan_id, const std::string& generation, bool success, std::string& error);
 void invalidate(const std::string& reason, bool unrelated = true);
 

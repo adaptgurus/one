@@ -363,16 +363,46 @@ does not manufacture a host observation or a MAD SUCCESS. Root STOPPED and
 generic recovery cannot overwrite or reclassify this physical evidence.
 
 Native retires the original pending request without changing its token,
-operation, owner or actual result. After the VM/authority/material locks are
-released, DispatchManager receives the closure identity. Under the VM and
-material locks it rechecks the exact intent, request and plan identity before
-performing ordinary native POWEROFF/LCM_INIT, running-time and quota accounting.
-It reports protected-plan failure, not action success. A queued ordinary MAD
-completion that races with physical closure must consume the same closure
-path. Duplicate or delayed completion cannot mutate a later History or start.
+operation, owner or actual result. After releasing the original authority
+locks, DispatchManager receives the closure identity. The R20 native
+\`poweroff_accounting\` continuation binds the same identity, original UID/GID,
+and exact running-quota template digest. Its phases are:
+
+1. INTENT: the original active shutdown and quota delta are durable.
+2. QUOTAS_APPLIED: each non-administrative owner quota row contains the
+   operation receipt and the decrement in one Raft-replicated SQL write.
+3. VM_PUBLISHED: original POWEROFF/LCM_INIT and fixed closure-time History
+   are durable; owner receipts may be retired without replaying the delta.
+4. COMPLETE: exact-generation native plan outcome and any original move
+   journal are reconciled.
+
+Owner-row mutations are serialized by existing pool locks, compare exact
+prior row bytes, and verify the resulting row. User and group are independent
+writes; receipt identity makes partial completion replayable. Running CPU,
+memory, VM, PCI and configured generic metrics are released, without releasing
+basic VM, disk or network quota. No owner lock is acquired while holding the
+low material guard. Owner quota-limit recomputation/deletion and offline
+quota fsck cannot discard an outstanding receipt. Existing administrative
+owner exemptions are retained.
+
+Plan reconciliation preserves genuine historical DONE, fails an incomplete
+original action, invalidates only the exact original reserve generation and
+never publishes a synthetic MAD success. An exact dispatched explicit move
+whose target History is physically closed is terminal PHYSICALLY_CLOSED,
+distinct from SETTLED (successful move) and REJECTED (no dispatch). The
+native move journal archives that immutable closure evidence. A newer plan
+generation is not overwritten. No subsequent guest operation or physical
+hold release is authorized while the continuation remains pending.
+
+A R19 closure already published as POWEROFF without a running-quota receipt
+cannot prove whether its old non-idempotent decrement happened. It is
+retained fail-closed for independent accounting reconciliation, not replayed.
+Source-only implementation is not a runtime, database or crash-injection
+qualification result.
 
 The bounded leader scan resumes a durable closure after restart, including a
-crash before native ticket retirement or callback queueing. It needs the
+crash before native ticket retirement, between quota owner writes, after
+History/VM publication, or before native plan or journal acknowledgement. It needs the
 already-recorded physical fact, not a renewed proof or a second physical
 command. A later DEPLOY reservation removes only the completed power-off
 continuation; original writer and closure tombstones remain. The qualified

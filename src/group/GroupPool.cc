@@ -186,6 +186,12 @@ int GroupPool::drop(PoolObjectSQL * objsql, string& error_msg)
         return -1;
     }
 
+    if (group->quota.pending_running_releases())
+    {
+        error_msg = "OneDRS running-quota release is still pending";
+        return -1;
+    }
+
     // Return error if the group is a default one.
     if( group->get_oid() < 100 )
     {

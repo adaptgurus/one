@@ -11,6 +11,7 @@
 #include "HostPool.h"
 #include "VirtualMachinePool.h"
 #include "VirtualMachine.h"
+#include "Quotas.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -318,6 +319,7 @@ JSON load(const VirtualMachine& vm)
     auto j = exact_json(raw, MAX_RECORD);
     auto record_shape = j;
     record_shape.erase("poweroff_closure");
+    record_shape.erase("poweroff_accounting");
     require(keys(record_shape, {"schema", "vm_id", "vm_stime", "profile_sha256", "enrollment_id", "state_generation",
                     "enrollment_evidence_sha256", "enrollment_boot_id", "attempts"}) &&
             text(j, "schema") == "onedrs.shared-security-record/v1" && identifier(j, "vm_id") == vm.get_oid() &&
@@ -400,6 +402,19 @@ JSON load(const VirtualMachine& vm)
                     closed.count(text(e, "writer_id")) && closed.at(text(e, "writer_id")) == text(e, "claim_sha256") &&
                     evidence.insert(text(e, "writer_id")).second, "Physical closure evidence differs from original writer custody");
         require(evidence.count(text(c, "writer_id")), "Physical power-off closure omits its current writer");
+    }
+    if (j.contains("poweroff_accounting"))
+    {
+        const auto& a = j.at("poweroff_accounting");
+        require(j.contains("poweroff_closure") &&
+                keys(a, {"schema", "identity", "uid", "gid", "quota_sha256", "phase"}) &&
+                text(a, "schema") == "onedrs.poweroff-accounting/v1" &&
+                text(a, "identity") == text(j.at("poweroff_closure"), "identity_sha256") &&
+                identifier(a, "uid") == vm.get_uid() && identifier(a, "gid") == vm.get_gid() &&
+                wire::hex64(text(a, "quota_sha256")) &&
+                (text(a, "phase") == "INTENT" || text(a, "phase") == "QUOTAS_APPLIED" ||
+                 text(a, "phase") == "VM_PUBLISHED" || text(a, "phase") == "COMPLETE"),
+                "Invalid native physical power-off accounting record");
     }
     return j;
 }
@@ -621,9 +636,21 @@ bool poweroff_intent(const VirtualMachine& vm)
          vm.get_action() == VMActions::MONITOR_ACTION);
 }
 
-void original_poweroff(const VirtualMachine& vm, const JSON& record)
+bool pending_poweroff(const VirtualMachine& vm, const JSON& record)
 {
-    require(poweroff_intent(vm) && vm.is_history_open() && !vm.is_previous_history_open() &&
+    if (record.is_null() || !record.contains("poweroff_closure")) return false;
+    if (record.contains("poweroff_accounting"))
+        return text(record.at("poweroff_accounting"), "phase") != "COMPLETE";
+    // R19 did not record quota receipts. A matching POWEROFF cannot prove
+    // whether its non-idempotent decrement ran.
+    const auto& c = record.at("poweroff_closure");
+    return vm.hasHistory() && identifier(c, "history_sequence") == vm.history_sequence() &&
+        number(c, "history_stime", 1) == vm.get_history_stime();
+}
+
+void poweroff_binding(const VirtualMachine& vm, const JSON& record)
+{
+    require(vm.hasHistory() && vm.is_history_open() && !vm.is_previous_history_open() &&
             !vm.cleanup_pending() && !vm.capacity_admission_pending() && !vm.is_resched() &&
             record.contains("poweroff_closure") && required_writers(record).empty(),
             "No fully closed original native power-off intent");
@@ -634,6 +661,22 @@ void original_poweroff(const VirtualMachine& vm, const JSON& record)
             number(c.at("plan"), "id", -2) == vm.plan_id() && number(c.at("plan"), "action_id", -1) == vm.action_id() &&
             text(c.at("plan"), "generation") == vm.plan_action_generation(),
             "Physical power-off closure cannot replace another native intent or request");
+}
+
+void original_poweroff(const VirtualMachine& vm, const JSON& record)
+{
+    require(poweroff_intent(vm), "Physical accounting requires the original active power-off intent");
+    poweroff_binding(vm, record);
+}
+
+void published_poweroff(const VirtualMachine& vm, const JSON& record)
+{
+    poweroff_binding(vm, record);
+    require(vm.get_state() == VirtualMachine::POWEROFF && vm.get_lcm_state() == VirtualMachine::LCM_INIT &&
+            !vm.driver_request_pending() && record.contains("poweroff_accounting") &&
+            text(record.at("poweroff_accounting"), "phase") != "INTENT" &&
+            vm.get_running_etime() == number(record.at("poweroff_closure"), "closed_at", 1),
+            "Original powered-off quota publication is unproven; retain physical holds");
 }
 
 void retire_poweroff_request(VirtualMachine& vm)
@@ -792,6 +835,7 @@ Result writer_released(const VirtualMachine& vm, const wire::VMHistory& source, 
         JSON record;
         const auto p = profile(vm, record);
         if (!p || record.is_null()) return ABSENT;
+        require(!pending_poweroff(vm, record), "Physical power-off accounting and plan closure remain pending");
         require(source.id == vm.get_oid() && source.vm_stime == vm.get_stime() &&
                 source.datastore_id == identifier(*p, "datastore_id") && source.deploy_id == text(*p, "uuid"),
                 "Released writer identity differs from the original custody");
@@ -859,7 +903,9 @@ Result fenced_poweroff_identity(const VirtualMachine& vm, std::string& identity,
         JSON record;
         const auto p = profile(vm, record);
         if (!p || record.is_null() || !record.contains("poweroff_closure")) return ABSENT;
-        original_poweroff(vm, record);
+        if (!pending_poweroff(vm, record)) return ABSENT;
+        if (poweroff_intent(vm)) original_poweroff(vm, record);
+        else published_poweroff(vm, record);
         require(!vm.driver_request_pending(), "Physically closed original request still needs native retirement");
         identity = text(record["poweroff_closure"], "identity_sha256");
         error.clear(); return PRESENT;
@@ -875,12 +921,142 @@ Result resume_fenced_poweroff(VirtualMachine& vm, std::string& identity, std::st
         JSON record;
         const auto p = profile(vm, record);
         if (!p || record.is_null() || !record.contains("poweroff_closure")) return ABSENT;
-        original_poweroff(vm, record);
-        retire_poweroff_request(vm);
+        if (!pending_poweroff(vm, record)) return ABSENT;
+        if (poweroff_intent(vm))
+        {
+            original_poweroff(vm, record);
+            retire_poweroff_request(vm);
+        }
+        else published_poweroff(vm, record);
         identity = text(record["poweroff_closure"], "identity_sha256");
         error.clear(); return PRESENT;
     }
     catch (const std::exception& e) { error = e.what(); return INVALID; }
+}
+
+bool complete_fenced_poweroff(VirtualMachine& vm, const std::string& identity,
+                              PoweroffCompletion& completion, std::string& error)
+{
+    try
+    {
+        JSON record;
+        require(profile(vm, record) && pending_poweroff(vm, record) &&
+                text(record.at("poweroff_closure"), "identity_sha256") == identity,
+                "Physical accounting no longer owns this original closure");
+        const bool active = poweroff_intent(vm);
+        if (active) original_poweroff(vm, record);
+        else published_poweroff(vm, record);
+        require(!vm.driver_request_pending(), "Original driver request retirement is not durable");
+        const auto& closure = record.at("poweroff_closure");
+        const auto closed_at = number(closure, "closed_at", 1);
+        const auto& plan = closure.at("plan");
+        completion.plan_id = static_cast<int>(number(plan, "id", -2));
+        completion.action_id = static_cast<int>(number(plan, "action_id", -1));
+        completion.generation = text(plan, "generation");
+        const int uid = vm.get_uid(), gid = vm.get_gid();
+        VirtualMachineTemplate quota;
+        std::string xml;
+        if (active)
+        {
+            require(vm.is_running_quota(), "Original power-off has no provable running quota charge");
+            vm.get_quota_template(quota, false, true);
+            quota.to_xml(xml);
+        }
+        if (!record.contains("poweroff_accounting"))
+        {
+            require(active, "R19 powered-off accounting is ambiguous; reconcile from independent evidence");
+            const auto before = record;
+            record["poweroff_accounting"] = {{"schema", "onedrs.poweroff-accounting/v1"},
+                {"identity", identity}, {"uid", uid}, {"gid", gid}, {"quota_sha256", wire::sha256(xml)},
+                {"phase", "INTENT"}};
+            save(vm, before, record, false);
+        }
+        auto phase = text(record.at("poweroff_accounting"), "phase");
+        if (active)
+            require(wire::sha256(xml) == text(record.at("poweroff_accounting"), "quota_sha256"),
+                    "Original running quota template changed");
+        if (phase == "INTENT")
+        {
+            require(active, "Quota intent cannot follow powered-off publication");
+            // Each quota row contains its own receipt in the same SQL write
+            // as the decrement. No low material guard is held across owner locks.
+            require(Quotas::release_running_once(uid, gid, &quota, identity),
+                    "Original user/group running quota release remains unresolved");
+            const auto before = record;
+            record["poweroff_accounting"]["phase"] = "QUOTAS_APPLIED";
+            save(vm, before, record, false);
+            phase = "QUOTAS_APPLIED";
+        }
+        if (phase == "QUOTAS_APPLIED")
+        {
+            if (active)
+            {
+                one_drs_admission::MutationScope mutation;
+                require(mutation.ready(), "Native power-off publication authority is unresolved");
+                original_poweroff(vm, record);
+                vm.set_state(VirtualMachine::POWEROFF);
+                vm.set_state(VirtualMachine::LCM_INIT);
+                vm.set_running_etime(static_cast<time_t>(closed_at));
+                auto pool = Nebula::instance().get_vmpool();
+                require(pool->update_history(&vm) == 0 && pool->update(&vm) == 0 &&
+                        mutation.finish(0) == 0, "Original powered-off state publication is unresolved");
+            }
+            published_poweroff(vm, record);
+            const auto persisted = Nebula::instance().get_vmpool()->get_ro(vm.get_oid());
+            require(persisted && persisted->get_stime() == vm.get_stime(),
+                    "Original powered-off VM readback is unavailable");
+            published_poweroff(*persisted, record);
+            const auto before = record;
+            record["poweroff_accounting"]["phase"] = "VM_PUBLISHED";
+            save(vm, before, record, false);
+            phase = "VM_PUBLISHED";
+        }
+        require(phase == "VM_PUBLISHED", "Physical accounting is not ready for native plan reconciliation");
+        published_poweroff(vm, record);
+        // VM_PUBLISHED prevents replay even if receipt retirement was interrupted.
+        require(Quotas::retire_running_release(uid, gid, identity),
+                "Original quota receipt retirement remains unresolved");
+        const int retired = one_drs_admission::retire_physically_closed_action(vm, identity, error);
+        require(retired == one_drs_admission::OK || retired == one_drs_admission::UNPROTECTED,
+                "Original reserve action retirement remains unresolved: " + error);
+        error.clear(); return true;
+    }
+    catch (const std::exception& e) { error = e.what(); return false; }
+}
+
+bool fenced_poweroff_plan_ready(const VirtualMachine& vm, const std::string& identity, std::string& error)
+{
+    try
+    {
+        JSON record;
+        require(profile(vm, record) && record.contains("poweroff_accounting") &&
+                text(record.at("poweroff_accounting"), "identity") == identity &&
+                text(record.at("poweroff_accounting"), "phase") == "VM_PUBLISHED",
+                "Native plan reconciliation lacks the original published physical accounting");
+        published_poweroff(vm, record);
+        error.clear(); return true;
+    }
+    catch (const std::exception& e) { error = e.what(); return false; }
+}
+
+bool acknowledge_fenced_poweroff(VirtualMachine& vm, const std::string& identity, std::string& error)
+{
+    try
+    {
+        JSON record;
+        require(profile(vm, record) && record.contains("poweroff_accounting") &&
+                text(record.at("poweroff_accounting"), "identity") == identity,
+                "Native plan acknowledgement does not own the physical closure");
+        published_poweroff(vm, record);
+        const auto phase = text(record.at("poweroff_accounting"), "phase");
+        if (phase == "COMPLETE") return true;
+        require(phase == "VM_PUBLISHED", "Plan acknowledgement preceded durable VM publication");
+        const auto before = record;
+        record["poweroff_accounting"]["phase"] = "COMPLETE";
+        save(vm, before, record, false);
+        error.clear(); return true;
+    }
+    catch (const std::exception& e) { error = e.what(); return false; }
 }
 
 Result reconcile_closed_writers(const VirtualMachine& vm, const wire::Proof& claim,
@@ -961,7 +1137,8 @@ void reconcile_unstarted_handoffs()
             {
                 auto observed = nd.get_vmpool()->get_ro(vid);
                 if (!observed || observed->get_lock_state() != PoolObjectSQL::ST_NONE) continue;
-                if (!poweroff_intent(*observed))
+                if (!poweroff_intent(*observed) &&
+                    !(observed->get_state() == VirtualMachine::POWEROFF && pending_poweroff(*observed, load(*observed))))
                 {
                     if (cancelable_handoff(*observed, error) != PRESENT) continue;
                     auto target = nd.get_hpool()->get_ro(observed->get_hid());
@@ -970,7 +1147,8 @@ void reconcile_unstarted_handoffs()
             }
             auto vm = nd.get_vmpool()->get(vid);
             if (!vm || vm->get_lock_state() != PoolObjectSQL::ST_NONE) continue;
-            if (poweroff_intent(*vm))
+            if (poweroff_intent(*vm) ||
+                (vm->get_state() == VirtualMachine::POWEROFF && pending_poweroff(*vm, load(*vm))))
             {
                 std::string identity;
                 one_drs_admission::MutationScope mutation;
@@ -1012,6 +1190,7 @@ Result reserve_driver(const VirtualMachine& vm, std::string& error)
         JSON record;
         const auto p = profile(vm, record);
         if (!p) { require(mutation.finish(0) == 0, "Native reservation read is unresolved"); return ABSENT; }
+        require(!pending_poweroff(vm, record), "Original physical power-off accounting is unresolved");
         fresh_profile(); native_host(vm.get_hid(), *p, true);
         require(!record.is_null() && record["attempts"].size() < MAX_ATTEMPTS,
                 "Shared-state reservation lacks enrollment or exceeds its bound");
@@ -1028,6 +1207,7 @@ Result reserve_driver(const VirtualMachine& vm, std::string& error)
         else require(vm.history_sequence() >= identifier(record["attempts"].back(), "current_sequence"),
                      "Writer reservation cannot move native history backwards");
         const auto before = record;
+        record.erase("poweroff_accounting");
         record.erase("poweroff_closure");
         auto guards = JSON::array();
         for (const auto& a : record["attempts"])
@@ -1077,6 +1257,7 @@ Result reconcile_fenced_attempt(VirtualMachine& vm, const wire::Proof& claim,
             default: throw std::runtime_error("Original guest intent needs separate native lifecycle reconciliation");
         }
         const bool stopping = poweroff_intent(vm);
+        require(stopping || !pending_poweroff(vm, record), "Original physical power-off accounting is unresolved");
         require(vm.get_lcm_state() != VirtualMachine::SHUTDOWN_POWEROFF || stopping,
                 "Physical closure requires the original native power-off action");
         if (stopping && record.contains("poweroff_closure"))
@@ -1107,6 +1288,7 @@ Result reconcile_fenced_attempt(VirtualMachine& vm, const wire::Proof& claim,
                 {"closure_sha256", wire::sha256(claim.payload)}};
             if (request.token.empty())
                 attempt["placement_id"] = wire::sha256("onedrs.fenced-native-placement/v1:" + history.to_xml() + claim.host.incarnation);
+            record.erase("poweroff_accounting");
             record.erase("poweroff_closure");
             record["attempts"].push_back(std::move(attempt));
         }
@@ -1181,6 +1363,7 @@ Result security_supported(const VirtualMachine& vm, int hid, std::string& error)
         JSON record;
         const auto p = profile(vm, record);
         if (!p) return ABSENT;
+        require(!pending_poweroff(vm, record), "Original physical power-off accounting is unresolved");
         fresh_profile();
         require(!record.is_null() && !record["attempts"].empty(), "VM has no pre-failure continuous shared-state writer custody");
         native_host(hid, *p, false);
@@ -1209,6 +1392,7 @@ Result deployment(const VirtualMachine& vm, std::string& domain, std::string& er
         JSON record;
         const auto p = profile(vm, record);
         if (!p) return ABSENT;
+        require(!pending_poweroff(vm, record), "Original physical power-off accounting is unresolved");
         fresh_profile(); native_host(vm.get_hid(), *p, true);
         require(!record.is_null() && vm.get_ds_id() == identifier(*p, "datastore_id"), "Deployment lacks exact pre-failure enrollment");
         require(wire::unbase64(text(*p, "domain_base64"), domain), "Enrolled domain cannot be decoded");
@@ -1228,6 +1412,7 @@ bool action_allowed(const VirtualMachine& vm, const std::string& action, std::st
         configured();
         const auto record = load(vm);
         if (!vm_profile(vm.get_oid()) && record.is_null()) return true;
+        require(!pending_poweroff(vm, record), "Original physical power-off accounting is unresolved");
         if (action == "cold-migrate")
             require(!record.is_null() && !record["attempts"].empty() && vm.get_state() == VirtualMachine::POWEROFF &&
                     text(record["attempts"].back(), "phase") == "STOPPED", "Cold movement requires acknowledged original writer closure");
@@ -1307,6 +1492,7 @@ bool recovery_allowed(const VirtualMachine& vm, int operation, std::string& erro
         configured();
         const auto record = load(vm);
         if (!vm_profile(vm.get_oid()) && record.is_null()) return true;
+        require(!pending_poweroff(vm, record), "Original physical power-off accounting is unresolved");
         if (operation == 0 && cancelable_handoff(vm, error) == PRESENT) return true;
         // The existing canonical no-driver cancellation remains available.
         if (operation == 0 && vm.capacity_admission_pending() && !vm.driver_request_pending()) return true;
@@ -1405,6 +1591,7 @@ int host_request(int hid, int vid, int uid, const std::string& action, const std
             response = status(*vm, p, record).dump(); error.clear(); return 0;
         }
         require(p, "VM is not in the protected shared-state catalog");
+        require(!pending_poweroff(*vm, record), "Original physical power-off accounting is unresolved");
         if (action != "STOPPED") profile(*vm, record);
         else require(!record.is_null() && text(record, "profile_sha256") == wire::sha256(p->dump()),
                      "Stopped reconciliation requires the original protected profile");
@@ -1546,6 +1733,7 @@ int host_request(int hid, int vid, int uid, const std::string& action, const std
                             vm->get_hid() == hid && vm->history_sequence() == identifier(in, "history_sequence") &&
                             unrecorded_target(*vm, *p, record, pending) && record["attempts"].size() < MAX_ATTEMPTS,
                             "Unreserved closure does not name the original native start ticket");
+                    record.erase("poweroff_accounting");
                     record.erase("poweroff_closure");
                     auto guards = JSON::array();
                     for (const auto& prior : record["attempts"])

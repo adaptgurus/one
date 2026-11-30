@@ -176,7 +176,7 @@ Request::ErrorCode UserAPI::quota(int oid,
 
     if ( rc == 0 )
     {
-        upool->update_quotas(user.get());
+        if (upool->update_quotas(user.get()) != 0) return Request::INTERNAL;
     }
     else
     {

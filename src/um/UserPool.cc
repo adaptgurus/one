@@ -433,6 +433,11 @@ int UserPool::drop(PoolObjectSQL * objsql, string& error_msg)
         return -1;
     }
 
+    if (static_cast<User*>(objsql)->quota.pending_running_releases())
+    {
+        error_msg = "OneDRS running-quota release is still pending";
+        return -1;
+    }
     int oid = (static_cast<User *>(objsql))->oid;
     int rc  = PoolSQL::drop(objsql, error_msg);
 

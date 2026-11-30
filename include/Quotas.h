@@ -176,6 +176,13 @@ public:
      */
     static void vm_add(int uid, int gid, Template * tmpl);
 
+    // OneDRS physical closure: independent, replay-safe owner-row writes.
+    // Do not call while holding the low native material guard.
+    static bool release_running_once(int uid, int gid, Template* tmpl,
+                                     const std::string& identity);
+    static bool retire_running_release(int uid, int gid, const std::string& identity);
+    bool release_running(Template* tmpl);
+
     /**
      *  Delete VM related usage (network, image and compute) from quota counters.
      *  for the given user and group

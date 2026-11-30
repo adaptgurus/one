@@ -283,6 +283,58 @@ bool Quotas::quota_update(QuotaType  type,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+bool Quotas::release_running(Template* tmpl)
+{
+    return vm_quota.release_running(tmpl);
+}
+
+bool Quotas::release_running_once(int uid, int gid, Template* tmpl,
+                                  const std::string& identity)
+{
+    auto& nd = Nebula::instance();
+    if (uid < 0 || gid < 0) return false;
+    if (uid != UserPool::ONEADMIN_ID)
+    {
+        auto pool = nd.get_upool();
+        auto user = pool->get(uid);
+        if (!user || !user->quota.durable_row()) return false;
+        if (!user->quota.has_running_release(identity) &&
+            (!user->quota.stage_running_release(identity, tmpl) ||
+             pool->update_quotas(user.get()) != 0)) return false;
+    }
+    if (gid != GroupPool::ONEADMIN_ID)
+    {
+        auto pool = nd.get_gpool();
+        auto group = pool->get(gid);
+        if (!group || !group->quota.durable_row()) return false;
+        if (!group->quota.has_running_release(identity) &&
+            (!group->quota.stage_running_release(identity, tmpl) ||
+             pool->update_quotas(group.get()) != 0)) return false;
+    }
+    return true;
+}
+
+bool Quotas::retire_running_release(int uid, int gid, const std::string& identity)
+{
+    auto& nd = Nebula::instance();
+    if (uid < 0 || gid < 0) return false;
+    if (uid != UserPool::ONEADMIN_ID)
+    {
+        auto pool = nd.get_upool();
+        auto user = pool->get(uid);
+        if (!user || !user->quota.durable_row() || (user->quota.forget_running_release(identity) &&
+                     pool->update_quotas(user.get()) != 0)) return false;
+    }
+    if (gid != GroupPool::ONEADMIN_ID)
+    {
+        auto pool = nd.get_gpool();
+        auto group = pool->get(gid);
+        if (!group || !group->quota.durable_row() || (group->quota.forget_running_release(identity) &&
+                      pool->update_quotas(group.get()) != 0)) return false;
+    }
+    return true;
+}
+
 void Quotas::quota_del(QuotaType type, int uid, int gid, Template * tmpl)
 {
     Nebula&     nd    = Nebula::instance();
@@ -327,7 +379,11 @@ bool Quotas::quota_check(QuotaType type, int uid, int gid, Template * tmpl,
 
             if ( user->quota.quota_check(type, tmpl, defaultq, error) )
             {
-                upool->update_quotas(user.get());
+                if (upool->update_quotas(user.get()) != 0)
+                {
+                    error = "User quota persistence is unresolved";
+                    return false;
+                }
                 user_quota_updated = true;
             }
             else
@@ -353,7 +409,13 @@ bool Quotas::quota_check(QuotaType type, int uid, int gid, Template * tmpl,
 
             if ( group->quota.quota_check(type, tmpl, defaultq, error) )
             {
-                gpool->update_quotas(group.get());
+                if (gpool->update_quotas(group.get()) != 0)
+                {
+                    // An uncertain write can still be committed by Raft.
+                    // Do not authorize work or blindly reverse that write.
+                    error = "Group quota persistence is unresolved";
+                    return false;
+                }
             }
             else
             {

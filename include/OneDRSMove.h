@@ -135,6 +135,10 @@ bool scheduler_response(const std::string& payload, int cluster_id);
 // existing checked native Plan/OneDRSAdmission state machine.
 bool idle(int vm_id);
 bool settle_completed(const Plan&,std::string& error);
+// Historical physical closure is not a successful move or a no-dispatch refusal.
+bool reconcile_physical_closure(int vid, int plan_id, int action_id,
+                                const std::string& generation, const std::string& nonce,
+                                const std::string& identity, std::string& error);
 bool action_authority(const Plan&, const PlanAction&, bool& live, std::string& error);
 bool action_dispatch(const Plan&, const PlanAction&, std::string& error);
 void action_result(const Plan&, const PlanAction&, bool api_accepted);

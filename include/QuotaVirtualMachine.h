@@ -105,6 +105,9 @@ public:
      */
     void add(Template* tmpl);
 
+    // Validate and apply only the original running quota delta.
+    bool release_running(Template* tmpl);
+
     /**
      *  Decrement usage counters when deallocating image
      *    @param tmpl template for the resource

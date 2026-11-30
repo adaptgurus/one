@@ -21,6 +21,7 @@
 #include "VirtualMachinePool.h"
 #include "Nebula.h"
 #include "ClusterPool.h"
+#include <cmath>
 
 using namespace std;
 
@@ -168,6 +169,45 @@ void QuotaVirtualMachine::add(Template * tmpl)
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
+
+bool QuotaVirtualMachine::release_running(Template* tmpl)
+{
+    map<string, float> delta;
+    const auto collect = [&](const string& metric)
+    {
+        string raw;
+        if (!tmpl->get(metric, raw)) return true;
+        float amount;
+        if (!tmpl->get(metric, amount) || !std::isfinite(amount) || amount < 0) return false;
+        if (amount > 0) delta.emplace(metric, amount);
+        return true;
+    };
+    for (const auto& metric : VM_METRICS)
+        if (metric.compare(0, 8, "RUNNING_") == 0 && !collect(metric)) return false;
+    for (const auto& metric : VM_GENERIC)
+        if (!collect("RUNNING_" + metric)) return false;
+    if (!delta.count("RUNNING_VMS") || delta.at("RUNNING_VMS") != 1 ||
+        !delta.count("RUNNING_MEMORY") || !delta.count("RUNNING_CPU")) return false;
+
+    const auto sufficient = [&](const string& id)
+    {
+        VectorAttribute* quota = nullptr;
+        if (get_quota(id, &quota) != 0 || !quota) return false;
+        for (const auto& entry : delta)
+        {
+            float used;
+            if (quota->vector_value(entry.first + "_USED", used) != 0 ||
+                !std::isfinite(used) || used < entry.second) return false;
+        }
+        return true;
+    };
+    string cluster_ids;
+    const bool clustered = get_quota_id(*tmpl, cluster_ids) == 0;
+    if (!sufficient("") || (clustered && !sufficient(cluster_ids))) return false;
+    if (clustered) del_quota(cluster_ids, delta);
+    del_quota("", delta);
+    return true;
+}
 
 void QuotaVirtualMachine::del(Template * tmpl)
 {
