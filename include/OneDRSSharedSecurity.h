@@ -45,6 +45,7 @@ struct PoweroffCompletion
     int plan_id = -2;
     int action_id = -1;
     std::string generation;
+    bool plan_reconciled = false;
 };
 bool complete_fenced_poweroff(VirtualMachine&, const std::string&, PoweroffCompletion&, std::string&);
 bool acknowledge_fenced_poweroff(VirtualMachine&, const std::string&, std::string&);

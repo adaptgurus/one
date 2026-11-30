@@ -38,7 +38,7 @@ public:
     {
         if (pending_running_releases())
         {
-            error = "Original OneDRS running-quota release is awaiting VM publication";
+            error = "Original OneDRS running-quota release is awaiting terminal reconciliation";
             return -1;
         }
         return Quotas::set(tmpl, error);

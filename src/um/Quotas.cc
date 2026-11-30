@@ -18,6 +18,8 @@
 #include "Nebula.h"
 #include "ImagePool.h"
 #include "ObjectXML.h"
+#include "LogDB.h"
+#include "OneDB.h"
 
 using namespace std;
 
@@ -314,6 +316,32 @@ bool Quotas::release_running_once(int uid, int gid, Template* tmpl,
     return true;
 }
 
+namespace
+{
+// An owner may have been deleted after an earlier successful receipt removal.
+// A null Pool::get alone cannot distinguish deletion from corrupt quota XML
+// or a database error. Both canonical rows must be positively absent. Only
+// the already reconciled original closure may use this terminal exception.
+bool retired_owner_absent(bool user, int id)
+{
+    auto db = Nebula::instance().get_logdb();
+    if (!db || id < 0) return false;
+    const char* owners = user ? one_db::user_table : one_db::group_table;
+    const char* quotas = user ? one_db::user_quotas_db_table : one_db::group_quotas_db_table;
+    const char* column = user ? one_db::user_quotas_db_oid_column : one_db::group_quotas_db_oid_column;
+    std::ostringstream sql;
+    sql << "SELECT (SELECT COUNT(*) FROM " << owners << " WHERE oid=" << id
+        << ") + (SELECT COUNT(*) FROM " << quotas << " WHERE " << column << '=' << id << ')';
+    int count = -1;
+    single_cb<int> cb;
+    cb.set_callback(&count);
+    const int rc = db->get_local_db()->exec_rd(sql, &cb);
+    const bool observed = cb.get_affected_rows() == 1;
+    cb.unset_callback();
+    return rc == 0 && observed && count == 0;
+}
+}
+
 bool Quotas::retire_running_release(int uid, int gid, const std::string& identity)
 {
     auto& nd = Nebula::instance();
@@ -322,15 +350,23 @@ bool Quotas::retire_running_release(int uid, int gid, const std::string& identit
     {
         auto pool = nd.get_upool();
         auto user = pool->get(uid);
-        if (!user || !user->quota.durable_row() || (user->quota.forget_running_release(identity) &&
-                     pool->update_quotas(user.get()) != 0)) return false;
+        if (!user)
+        {
+            if (!retired_owner_absent(true, uid)) return false;
+        }
+        else if (!user->quota.durable_row() || (user->quota.forget_running_release(identity) &&
+                 pool->update_quotas(user.get()) != 0)) return false;
     }
     if (gid != GroupPool::ONEADMIN_ID)
     {
         auto pool = nd.get_gpool();
         auto group = pool->get(gid);
-        if (!group || !group->quota.durable_row() || (group->quota.forget_running_release(identity) &&
-                      pool->update_quotas(group.get()) != 0)) return false;
+        if (!group)
+        {
+            if (!retired_owner_absent(false, gid)) return false;
+        }
+        else if (!group->quota.durable_row() || (group->quota.forget_running_release(identity) &&
+                 pool->update_quotas(group.get()) != 0)) return false;
     }
     return true;
 }

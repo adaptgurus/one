@@ -179,8 +179,9 @@ int QuotasSQL::insert_replace(SqlDB *db, bool replace, string& error_str)
     cb.set_callback(&actual);
     read << "SELECT body FROM " << table() << " WHERE " << table_oid_column() << " = " << oid;
     const int rc = db->exec_rd(read, &cb);
+    const bool one_row = cb.get_affected_rows() == 1;
     cb.unset_callback();
-    if (rc != 0 || actual != xml_quota)
+    if (rc != 0 || !one_row || actual != xml_quota)
     {
         error_str = "Quota row persistence is unresolved; reload the original owner";
         return -1;

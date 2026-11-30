@@ -413,7 +413,8 @@ JSON load(const VirtualMachine& vm)
                 identifier(a, "uid") == vm.get_uid() && identifier(a, "gid") == vm.get_gid() &&
                 wire::hex64(text(a, "quota_sha256")) &&
                 (text(a, "phase") == "INTENT" || text(a, "phase") == "QUOTAS_APPLIED" ||
-                 text(a, "phase") == "VM_PUBLISHED" || text(a, "phase") == "COMPLETE"),
+                 text(a, "phase") == "VM_PUBLISHED" || text(a, "phase") == "PLAN_RECONCILED" ||
+                 text(a, "phase") == "COMPLETE"),
                 "Invalid native physical power-off accounting record");
     }
     return j;
@@ -1011,14 +1012,18 @@ bool complete_fenced_poweroff(VirtualMachine& vm, const std::string& identity,
             save(vm, before, record, false);
             phase = "VM_PUBLISHED";
         }
-        require(phase == "VM_PUBLISHED", "Physical accounting is not ready for native plan reconciliation");
+        require(phase == "VM_PUBLISHED" || phase == "PLAN_RECONCILED",
+                "Physical accounting is not ready for native plan reconciliation");
         published_poweroff(vm, record);
-        // VM_PUBLISHED prevents replay even if receipt retirement was interrupted.
-        require(Quotas::retire_running_release(uid, gid, identity),
-                "Original quota receipt retirement remains unresolved");
-        const int retired = one_drs_admission::retire_physically_closed_action(vm, identity, error);
-        require(retired == one_drs_admission::OK || retired == one_drs_admission::UNPROTECTED,
-                "Original reserve action retirement remains unresolved: " + error);
+        completion.plan_reconciled = phase == "PLAN_RECONCILED";
+        if (!completion.plan_reconciled)
+        {
+            // Keep both original owner receipts until the exact plan and
+            // explicit move journal have been durably reconciled.
+            const int retired = one_drs_admission::retire_physically_closed_action(vm, identity, error);
+            require(retired == one_drs_admission::OK || retired == one_drs_admission::UNPROTECTED,
+                    "Original reserve action retirement remains unresolved: " + error);
+        }
         error.clear(); return true;
     }
     catch (const std::exception& e) { error = e.what(); return false; }
@@ -1048,9 +1053,22 @@ bool acknowledge_fenced_poweroff(VirtualMachine& vm, const std::string& identity
                 text(record.at("poweroff_accounting"), "identity") == identity,
                 "Native plan acknowledgement does not own the physical closure");
         published_poweroff(vm, record);
-        const auto phase = text(record.at("poweroff_accounting"), "phase");
-        if (phase == "COMPLETE") return true;
-        require(phase == "VM_PUBLISHED", "Plan acknowledgement preceded durable VM publication");
+        auto phase = text(record.at("poweroff_accounting"), "phase");
+        if (phase == "COMPLETE") { error.clear(); return true; }
+        require(phase == "VM_PUBLISHED" || phase == "PLAN_RECONCILED",
+                "Plan acknowledgement preceded durable VM publication");
+        if (phase == "VM_PUBLISHED")
+        {
+            const auto before = record;
+            record["poweroff_accounting"]["phase"] = "PLAN_RECONCILED";
+            save(vm, before, record, false);
+        }
+        // PLAN_RECONCILED proves that the original decrement, VM publication,
+        // plan outcome and move journal are durable. A crash after either
+        // receipt removal must not revisit the plan or decrement quota again.
+        // Owner locks are acquired here without the low material guard.
+        require(Quotas::retire_running_release(vm.get_uid(), vm.get_gid(), identity),
+                "Original quota receipt retirement remains unresolved");
         const auto before = record;
         record["poweroff_accounting"]["phase"] = "COMPLETE";
         save(vm, before, record, false);

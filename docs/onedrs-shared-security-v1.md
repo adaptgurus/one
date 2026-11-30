@@ -372,9 +372,20 @@ and exact running-quota template digest. Its phases are:
 2. QUOTAS_APPLIED: each non-administrative owner quota row contains the
    operation receipt and the decrement in one Raft-replicated SQL write.
 3. VM_PUBLISHED: original POWEROFF/LCM_INIT and fixed closure-time History
-   are durable; owner receipts may be retired without replaying the delta.
-4. COMPLETE: exact-generation native plan outcome and any original move
-   journal are reconciled.
+   are durable. Both owner receipts remain held through plan reconciliation.
+4. PLAN_RECONCILED (R21): exact-generation native plan outcome and any
+   original move journal have been reconciled. The original owner receipts
+   can now be retired without replaying the delta or revisiting the plan.
+5. COMPLETE: both receipt retirements are acknowledged. Pending custody
+   prevents subsequent guest operations until this final phase.
+
+A retry at PLAN_RECONCILED does not acquire a plan lock or re-run the original
+plan action. If an owner was legitimately deleted after its receipt was
+removed, retirement requires a successful canonical database read proving
+both the owner and quota row absent. A missing or unreadable pool object
+alone is never proof of retirement. R20 VM_PUBLISHED records remain
+compatible: the prior version might already have retired their receipts,
+but still requires original plan reconciliation before COMPLETE.
 
 Owner-row mutations are serialized by existing pool locks, compare exact
 prior row bytes, and verify the resulting row. User and group are independent
@@ -390,8 +401,12 @@ original action, invalidates only the exact original reserve generation and
 never publishes a synthetic MAD success. An exact dispatched explicit move
 whose target History is physically closed is terminal PHYSICALLY_CLOSED,
 distinct from SETTLED (successful move) and REJECTED (no dispatch). The
-native move journal archives that immutable closure evidence. A newer plan
-generation is not overwritten. No subsequent guest operation or physical
+native move journal archives that immutable closure evidence. R21 verifies
+the exact physical-closure proof on repeated terminal reconciliation and
+refuses conflicting no-dispatch evidence. Current placement compliance is
+separate from the original outcome: a later settled running History may
+prove a recorded placement exception healed without rewriting the physical
+closure as move success. A newer plan generation is not overwritten. No subsequent guest operation or physical
 hold release is authorized while the continuation remains pending.
 
 A R19 closure already published as POWEROFF without a running-quota receipt

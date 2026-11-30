@@ -280,14 +280,17 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
                 NebulaLog::log("DiM", Log::WARNING, "Physical power-off accounting: " + error);
                 return;
             }
-            vm.reset(); // Plan locks are never acquired while the VM is locked.
-            if (!Nebula::instance().get_planm()->reconcile_fenced_poweroff(
-                    vid, completion.plan_id, completion.action_id, completion.generation, closure_identity, error))
+            if (!completion.plan_reconciled)
             {
-                NebulaLog::log("DiM", Log::WARNING, "Physical power-off plan reconciliation: " + error);
-                return;
+                vm.reset(); // Plan locks are never acquired while the VM is locked.
+                if (!Nebula::instance().get_planm()->reconcile_fenced_poweroff(
+                        vid, completion.plan_id, completion.action_id, completion.generation, closure_identity, error))
+                {
+                    NebulaLog::log("DiM", Log::WARNING, "Physical power-off plan reconciliation: " + error);
+                    return;
+                }
+                vm = vmpool->get(vid);
             }
-            vm = vmpool->get(vid);
             if (vm && !one_drs_shared_security::acknowledge_fenced_poweroff(*vm, closure_identity, error))
                 NebulaLog::log("DiM", Log::WARNING, "Physical power-off acknowledgement: " + error);
             return;

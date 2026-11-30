@@ -180,6 +180,7 @@ public:
     // Do not call while holding the low native material guard.
     static bool release_running_once(int uid, int gid, Template* tmpl,
                                      const std::string& identity);
+    // Only after the original VM and plan closure are durably reconciled.
     static bool retire_running_release(int uid, int gid, const std::string& identity);
     bool release_running(Template* tmpl);
 

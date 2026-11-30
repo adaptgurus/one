@@ -656,20 +656,28 @@ bool reconcile_physical_closure(int vid, int plan_id, int action_id,
     }
     if (action_id!=0 || !target_lineage(*record,*vm))
     { error="Physical closure does not cover the original move target History"; return false; }
-    if (record->phase=="SETTLED" || record->phase=="REJECTED" || record->phase=="PHYSICALLY_CLOSED")
-        return true;
-    if (record->phase!="DISPATCHING" && record->phase!="DISPATCHED" && record->phase!="UNKNOWN")
-    { error="Original move was not durably dispatched"; return false; }
+    if (record->phase=="SETTLED") return true; // Immutable prior success.
+    if (record->phase=="REJECTED")
+    { error="No-dispatch receipt contradicts the exact physically closed target lineage"; return false; }
     std::ostringstream proof;
     for (const auto& value:{std::string("one-drs-physical-move-closure-v1"),record->request.nonce,
                            record->request_sha,record->snapshot.sha,record->generation,identity})
         one_drs_eligibility::field(proof,value);
+    const auto closure_proof=one_util::sha256_digest(proof.str());
+    if (record->phase=="PHYSICALLY_CLOSED")
+    {
+        if (record->terminal_proof!=closure_proof)
+        { error="Original terminal move proof belongs to a different physical closure"; return false; }
+        return true;
+    }
+    if (record->phase!="DISPATCHING" && record->phase!="DISPATCHED" && record->phase!="UNKNOWN")
+    { error="Original move was not durably dispatched"; return false; }
     one_drs_admission::SnapshotGuard material(token);
     if (!material.ready()) { error="Native physical move closure evidence changed"; return false; }
     // It may have run before being fenced. Do not claim historical success or
     // non-dispatch: prove only terminal physical closure of the exact attempt.
     return journal.transition(record->request.nonce,record->phase,"PHYSICALLY_CLOSED",true,"",
-                              error,one_util::sha256_digest(proof.str()));
+                              error,closure_proof);
 }
 
 void action_finished(const Plan& plan,bool success)
@@ -849,8 +857,15 @@ bool readback(int vid,const std::string& nonce,const RequestAttributes& att,
     {
         drift=time(nullptr)>=record.request.expires_at?"EXPIRED":"ACTIVE";
         auto member=vm->get_template_attribute("VMGROUP");int gid=-1;
-        if(record.phase!="PHYSICALLY_CLOSED"&&member&&member->vector_value("VMGROUP_ID",gid)==0&&vm->hasHistory()&&
+        // Physical closure is never proof of healing. A subsequent,
+        // independently settled RUNNING History may prove current compliance
+        // without rewriting the immutable original physical outcome.
+        const bool terminal_running_candidate=status=="SETTLED"||
+            (status=="PHYSICALLY_CLOSED"&&
+             static_cast<long long>(vm->history_sequence())>static_cast<long long>(record.snapshot.sequence)+1);
+        if(terminal_running_candidate&&member&&member->vector_value("VMGROUP_ID",gid)==0&&vm->hasHistory()&&
            vm->get_state()==VirtualMachine::ACTIVE&&vm->get_lcm_state()==VirtualMachine::RUNNING&&
+           vm->is_history_open()&&!vm->is_previous_history_open()&&
            !vm->driver_request_pending()&&!vm->capacity_admission_pending()&&!vm->cleanup_pending())
         {
             auto group=nd.get_vmgrouppool()->get_ro(gid);std::string detail;
