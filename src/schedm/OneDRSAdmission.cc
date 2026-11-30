@@ -696,6 +696,12 @@ struct MutationScope::Impl
     bool active = false, usable = true, material = false, failed = false, finished = false;
     State state;
     std::string error;
+    bool chain_failed() const
+    {
+        for (auto scope = this; scope; scope = scope->parent)
+            if (scope->failed || scope->finished) return true;
+        return false;
+    }
     explicit Impl(SqlDB* value, bool nested): db(value), lock(guard)
     {
         active = enabled.load() && db == database;
@@ -742,12 +748,15 @@ MutationScope::MutationScope(SqlDB* db): impl(new Impl(db, transaction != nullpt
     transaction = impl.get();
 }
 MutationScope::~MutationScope() { if (!impl->finished) finish(-1); }
-bool MutationScope::ready() const { return impl->usable; }
+bool MutationScope::ready() const
+{
+    return impl->usable && !impl->chain_failed();
+}
 
 int MutationScope::finish(int rc)
 {
     if (impl->finished) return rc == 0 && !impl->failed ? 0 : -1;
-    impl->failed = impl->failed || rc != 0;
+    impl->failed = impl->chain_failed() || rc != 0;
     transaction = impl->parent;
     if (impl->parent)
     {
@@ -755,6 +764,11 @@ int MutationScope::finish(int rc)
     }
     else if (impl->active && impl->material)
     {
+        // A failed acknowledgement detected anywhere inside the compound
+        // scope cannot become a successful terminal epoch.
+        if (poisoned || exact_pending_local || !control_before.empty())
+            impl->failed = true;
+        const auto intent = impl->state.to_xml();
         impl->state.phase = impl->failed ? "UNKNOWN" : "STABLE";
         if (!impl->failed) impl->state.uncertainty = "NONE";
         if (impl->failed)
@@ -762,7 +776,14 @@ int MutationScope::finish(int rc)
             if (impl->state.lease_state != "NONE") impl->state.lease_state = "INVALID";
             impl->state.cause = "CANONICAL_WRITE_FAILED_OR_AMBIGUOUS";
         }
-        if (!save_state(impl->state)) impl->failed = true;
+        // Never replace an intervening intent or publish a successful outcome
+        // after an unacknowledged nested control/material change.
+        if (!impl->usable || exact_pending_local || !control_before.empty() ||
+            !save_state(impl->state, false, intent))
+        {
+            poisoned = true;
+            impl->failed = true;
+        }
     }
     impl->finished = true;
     impl->lock.unlock();
@@ -786,6 +807,43 @@ bool untracked_material_allowed()
     return !exact_pending_local && control_before.empty() &&
         load_state(state, present) && present &&
         !state.exact.present() && state.process == instance && same_term(state.term);
+}
+
+// The legacy health/accounting fallback cannot erase the distinction between
+// an original owned failure and unrelated material drift. Record a durable
+// UNKNOWN before allowing a fallback mutation, without granting any lease.
+// Only an exact canonical cleanup resource can retain prior OWNED uncertainty.
+bool retain_untracked_uncertainty(const std::string& table, int oid, bool typed)
+{
+    auto tx = outer();
+    State state;
+    bool present = false;
+    if (!tx || tx->failed || tx->usable || !untracked_material_allowed() ||
+        !load_state(state, present) || !present || state.exact.present() ||
+        state.process != instance || !same_term(state.term)) return false;
+    const auto previous = state.to_xml();
+    const bool original_cleanup = typed && state.phase != "STABLE" &&
+        state.uncertainty == "OWNED" && cleanup_resource(state, table, oid);
+    state.phase = "UNKNOWN";
+    if (state.lease_state != "NONE") state.lease_state = "INVALID";
+    if (!original_cleanup)
+    {
+        state.uncertainty = "UNRELATED";
+        state.cleanup_forbidden = true;
+        if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
+    }
+    state.epoch = nonce();
+    state.cause = original_cleanup ? "ORIGINAL_CLEANUP_WITH_UNRESOLVED_MATERIAL" :
+        "UNTRACKED_MUTATION_REQUIRES_RECONCILIATION";
+    if (!sha(state.epoch) || !save_state(state, false, previous))
+    {
+        tx->failed = true;
+        poisoned = true;
+        return false;
+    }
+    tx->state = state;
+    poisoned = true;
+    return true;
 }
 
 bool poweroff_custody_current()
@@ -844,8 +902,8 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
                  bool preserve_owned_lease = false)
 {
     auto tx = outer();
-    if (!tx || !tx->active || !tx->usable || tx->failed || tx->material || poisoned ||
-        exact_pending_local || tx->state.phase != "STABLE" || tx->state.exact.present() ||
+    if (!tx || !tx->active || !tx->usable || tx->failed || transaction->chain_failed() ||
+        tx->material || poisoned || exact_pending_local || tx->state.phase != "STABLE" || tx->state.exact.present() ||
         !same_term(tx->state.term) || (expected.empty() && !marker.may_be_absent()) ||
         (body.empty() && (marker.kind != "PLAN" || expected.empty())))
     {
@@ -956,7 +1014,18 @@ bool material_begin(const std::string& table, int oid, bool owned, bool cleanup_
 {
     auto tx = outer();
     if (!tx || !tx->active) return true;
-    if (!tx->usable) return false;
+    if (!tx->usable || tx->failed || transaction->chain_failed()) return false;
+    const auto prior = tx->state.to_xml();
+    State observed;
+    bool present = false;
+    if (poisoned || exact_pending_local || !control_before.empty() ||
+        !load_state(observed, present) || !present || observed.to_xml() != prior ||
+        !same_term(tx->state.term))
+    {
+        tx->usable = false;
+        tx->failed = true;
+        return false;
+    }
     if (!owned && tx->state.lease_state != "NONE") tx->state.lease_state = "INVALID";
     if (!owned && !cleanup_owned && tx->state.lease_state != "NONE")
     {
@@ -970,14 +1039,16 @@ bool material_begin(const std::string& table, int oid, bool owned, bool cleanup_
         tx->state.epoch = nonce();
         tx->state.phase = "UPDATING";
         tx->state.cause = (owned ? "OWNED_TRANSITION:" : "MATERIAL_DRIFT:") + table + ':' + std::to_string(oid);
-        if (!sha(tx->state.epoch) || !save_state(tx->state))
+        if (!sha(tx->state.epoch) || !save_state(tx->state, false, prior))
         { tx->usable = false; tx->failed = true; return false; }
         tx->material = true;
     }
-    else if (!owned && tx->state.lease_state == "INVALID")
+    else if (tx->state.to_xml() != prior)
     {
-        // Persist invalidation before a nested unrelated resource write too.
-        if (!save_state(tx->state)) { tx->failed = true; return false; }
+        // Persist every change to the original compound intent before the
+        // next row, including an escalation to unrelated uncertainty.
+        if (!save_state(tx->state, false, prior))
+        { tx->usable = false; tx->failed = true; return false; }
     }
     return true;
 }
@@ -1146,21 +1217,28 @@ int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
             [&](const std::string& intent) { return apply_exact_sql(sql, before, intent); }, error);
         return scope.finish(written ? 0 : -1);
     }
-    if (!tx->usable && (tx->failed || !untracked_material_allowed())) return scope.finish(-1);
+    if (transaction->chain_failed() ||
+        (!tx->usable && !untracked_material_allowed())) return scope.finish(-1);
     bool valid = row(db, table, oid, seq, before) &&
         one_drs_material::project(table, before, old_projection, error) &&
         one_drs_material::project(table, native_xml, new_projection, error);
-    if (!valid) { tx->failed = true; poisoned = true; }
-    const bool changed = !valid || old_projection != new_projection;
-    const bool owned = valid && owned_resource(tx->state, table, oid) &&
+    if (!valid)
+    {
+        // An unavailable before-image is not a nonmaterial write. Do not
+        // publish it or manufacture an acknowledgement from bad projection.
+        tx->failed = true;
+        return scope.finish(-1);
+    }
+    const bool changed = old_projection != new_projection;
+    const bool owned = owned_resource(tx->state, table, oid) &&
                        owner_change(tx->state, table, before, native_xml);
     if (changed && !material_begin(table, oid, owned, cleanup_resource(tx->state, table, oid)))
     {
         // Accounting cleanup/health edits must remain possible; an admission
         // context must stop before canonical writes when its guard is unusable.
-        if (tx->failed || (active_context && active_context->transition != Transition::CLEANUP) ||
-            !untracked_material_allowed()) return scope.finish(-1);
-        poisoned = true;
+        if (transaction->chain_failed() ||
+            (active_context && active_context->transition != Transition::CLEANUP) ||
+            !retain_untracked_uncertainty(table, oid, true)) return scope.finish(-1);
     }
     int rc;
     {
@@ -2314,15 +2392,30 @@ void invalidate(const std::string& reason, bool unrelated)
     int rc = current(state, error);
     if (rc == STALE) rc = current(state, error);
     if (rc != OK) { poisoned = true; return; }
+    auto tx = outer();
+    const auto prior = state.to_xml();
+    if (tx && tx->active && (transaction->chain_failed() ||
+        tx->state.to_xml() != prior))
+    {
+        tx->failed = true;
+        tx->usable = false;
+        return;
+    }
     state.epoch = nonce();
     if (state.lease_state != "NONE") state.lease_state = "INVALID";
     if (unrelated)
     {
         state.cleanup_forbidden = true;
+        if (state.phase != "STABLE") state.uncertainty = "UNRELATED";
         if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
     }
     state.cause = reason.substr(0, 256);
-    if (!sha(state.epoch) || !save_state(state)) poisoned = true;
+    if (!sha(state.epoch) || !save_state(state))
+    {
+        poisoned = true;
+        if (tx && tx->active) { tx->failed = true; tx->usable = false; }
+    }
+    else if (tx && tx->active) tx->state = state;
 }
 
 int require_source_restore(int vm_id, int target_host_id, bool enforced, std::string& error)
@@ -2354,6 +2447,8 @@ int require_demand_proof(int cluster_id, int vm_id, int target_host_id,
     if (!enforced)
     {
         invalidate("EXPLICIT_NATIVE_FORCE_INVALIDATED_RESERVE");
+        if (poisoned || (transaction && transaction->chain_failed()))
+        { error = "Native forced demand invalidation is unresolved"; return STORAGE_ERROR; }
         return OK;
     }
     State state;
@@ -2841,7 +2936,13 @@ int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& wr
     std::smatch match;
     const std::string command = sql.str();
     std::string table = "UNCLASSIFIED_NATIVE_WRITE";
-    if (std::regex_search(command, match, table_pattern)) table = match[1].str();
+    if (std::regex_search(command, match, table_pattern))
+    {
+        table = match[1].str();
+        std::transform(table.begin(), table.end(), table.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+    }
     static const std::set<std::string> nonmaterial = {
         "plan_pool", "pool_control", "host_monitoring", "vm_monitoring", "vm_showback", "logdb"
     };
@@ -2851,14 +2952,14 @@ int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& wr
     if (nonmaterial.count(table)) return writer();
     MutationScope scope(db);
     auto tx = outer();
-    if (physical_poweroff || operator_publication ||
-        (!tx->usable && (tx->failed || !untracked_material_allowed())))
+    if (physical_poweroff || operator_publication || transaction->chain_failed() ||
+        (!tx->usable && !untracked_material_allowed()))
         return scope.finish(-1);
     if (!material_begin(table, -1, false))
     {
-        if (tx->failed || (active_context && active_context->transition != Transition::CLEANUP) ||
-            !untracked_material_allowed()) return scope.finish(-1);
-        poisoned = true;
+        if (transaction->chain_failed() ||
+            (active_context && active_context->transition != Transition::CLEANUP) ||
+            !retain_untracked_uncertainty(table, -1, false)) return scope.finish(-1);
     }
     int rc;
     {

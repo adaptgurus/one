@@ -112,6 +112,44 @@ void seed_full()
 }
 void reject_trigger(ObservedDB& db,const std::string& operation,const std::string& condition)
 {db.fixture_sql("CREATE TRIGGER journal_fault BEFORE "+operation+" ON system_attributes WHEN "+condition+" BEGIN SELECT RAISE(ABORT,'injected journal storage refusal'); END");}
+
+std::string state_body()
+{return read("ONE_DRS_MATERIAL_ADMISSION_V1");}
+void replace_once(std::string& body,const std::string& before,const std::string& after)
+{
+    const auto at=body.find(before);
+    if(at==std::string::npos || body.find(before,at+before.size())!=std::string::npos)
+        throw std::runtime_error("fixture state field absent or ambiguous");
+    body.replace(at,before.size(),after);
+}
+void seed_owned_uncertainty(ObservedDB& db)
+{
+    // Canonical state bytes with a retained invalid original lease and a
+    // recovery-required action. This fixture does not represent physical proof.
+    auto state=state_body();
+    replace_once(state,"<PHASE>STABLE</PHASE>","<PHASE>UNKNOWN</PHASE>");
+    replace_once(state,"<UNCERTAINTY>NONE</UNCERTAINTY>","<UNCERTAINTY>OWNED</UNCERTAINTY>");
+    replace_once(state,"<LEASE><STATE>NONE</STATE>","<LEASE><STATE>INVALID</STATE>");
+    replace_once(state,"<PLAN_ID>-2</PLAN_ID>","<PLAN_ID>100</PLAN_ID>");
+    replace_once(state,"<GENERATION></GENERATION>","<GENERATION>"+std::string(64,'a')+"</GENERATION>");
+    replace_once(state,"<INPUT_SHA256></INPUT_SHA256>","<INPUT_SHA256>"+std::string(64,'b')+"</INPUT_SHA256>");
+    replace_once(state,"<OUTCOME_SHA256></OUTCOME_SHA256>","<OUTCOME_SHA256>"+std::string(64,'c')+"</OUTCOME_SHA256>");
+    replace_once(state,"<PROTECTION></PROTECTION>","<PROTECTION>PROTECTED</PROTECTION>");
+    replace_once(state,"<STEPS>0</STEPS>","<STEPS>1</STEPS>");
+    replace_once(state,"<ACTION><STATE>NONE</STATE><ID>-1</ID>","<ACTION><STATE>RECOVERY_REQUIRED</STATE><ID>0</ID>");
+    replace_once(state,"<VM_ID>-1</VM_ID>","<VM_ID>42</VM_ID>");
+    replace_once(state,"<SOURCE_HOST_ID>-1</SOURCE_HOST_ID>","<SOURCE_HOST_ID>0</SOURCE_HOST_ID>");
+    replace_once(state,"<TARGET_HOST_ID>-1</TARGET_HOST_ID>","<TARGET_HOST_ID>1</TARGET_HOST_ID>");
+    replace_once(state,"<DATASTORE_ID>-1</DATASTORE_ID>","<DATASTORE_ID>0</DATASTORE_ID>");
+    replace_once(state,"<OPERATION></OPERATION><CPU>","<OPERATION>migrate</OPERATION><CPU>");
+    db.fixture_sql("UPDATE system_attributes SET body='"+state+"' WHERE name='ONE_DRS_MATERIAL_ADMISSION_V1'");
+}
+int quota_write(ObservedDB& db,int id)
+{
+    std::ostringstream sql;
+    sql<<"INSERT INTO user_quotas(user_oid,body) VALUES("<<id<<",'<QUOTAS/>')";
+    return db.exec_wr(sql);
+}
 }
 
 int main(int argc,char** argv)
@@ -137,7 +175,19 @@ try
     else
     {
         check(opening==one_drs_admission::STALE,"a new process must reload after native reconciliation");
-        check(one_drs_admission::capture_start(epoch,error)==one_drs_admission::OK,"reloaded source admission becomes coherent");
+        const int reopened=one_drs_admission::capture_start(epoch,error);
+        if(mode=="unrelated_fallback_restart")
+        {
+            check(reopened==one_drs_admission::STALE,"restart retains the unrelated material hold");
+            const auto persisted=state_body();
+            check(persisted.find("<PHASE>UNKNOWN</PHASE>")!=std::string::npos &&
+                  persisted.find("<UNCERTAINTY>UNRELATED</UNCERTAINTY>")!=std::string::npos,
+                  "durable unrelated classification survives process restart");
+            Nebula::instance().unbind();
+            std::cout<<"SOURCE_SQL_CHECKS "<<checks<<std::endl;
+            return 0;
+        }
+        check(reopened==one_drs_admission::OK,"reloaded source admission becomes coherent");
     }
     const auto initial=token();auto original=sample();
     if(mode=="first")
@@ -299,6 +349,76 @@ try
         check(!journal.erase(operator_sample().nonce,error),"stale operator writer is refused before it can erase newer canonical bytes");
         check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==changed,"newer original journal bytes survive stale CAS refusal");
         check(!one_drs_admission::persist_operator_journal(original,"<QUOTAS/>"),"typed operator persistence refuses a foreign record root");
+    }
+    else if(mode=="compound_failure")
+    {
+        one_drs_admission::MutationScope outer;
+        check(outer.ready()&&quota_write(db,7)==0,"first compound row persists under its material intent");
+        {
+            one_drs_admission::MutationScope failed;
+            check(failed.ready()&&failed.finish(-1)!=0,"nested failure is retained by the compound owner");
+        }
+        {
+            one_drs_admission::MutationScope next;
+            check(!next.ready(),"later nested scope cannot conceal an earlier compound failure");
+            const auto before=db.writes;
+            check(quota_write(db,8)!=0&&db.writes==before,"later raw write never reaches the database");
+            check(next.finish(0)!=0,"later nested finish cannot acknowledge the failed compound scope");
+        }
+        check(outer.finish(0)!=0,"compound owner cannot report success");
+        check(state_body().find("<PHASE>UNKNOWN</PHASE>")!=std::string::npos,
+              "first committed row remains behind durable unresolved material");
+    }
+    else if(mode=="unrelated_fallback"||mode=="fallback_marker_refused")
+    {
+        seed_owned_uncertainty(db);
+        const auto before=state_body();
+        if(mode=="fallback_marker_refused")
+        {
+            reject_trigger(db,"UPDATE","NEW.name='ONE_DRS_MATERIAL_ADMISSION_V1'");
+            check(quota_write(db,7)!=0,"unacknowledged uncertainty marker forbids the fallback write");
+            check(state_body()==before,"failed marker cannot clear or rewrite the original owned uncertainty");
+        }
+        else
+        {
+            check(quota_write(db,7)==0,"legacy fallback may proceed only behind a durable unrelated hold");
+            const auto after=state_body();
+            check(after.find("<PHASE>UNKNOWN</PHASE>")!=std::string::npos &&
+                  after.find("<UNCERTAINTY>UNRELATED</UNCERTAINTY>")!=std::string::npos &&
+                  after.find("<CLEANUP_FORBIDDEN>1</CLEANUP_FORBIDDEN>")!=std::string::npos,
+                  "unrelated write cannot masquerade as the original recoverable owned failure");
+            check(one_drs_admission::test_poisoned(),"fallback never grants a coherent new placement epoch");
+        }
+    }
+    else if(mode=="compound_finish_cas")
+    {
+        one_drs_admission::MutationScope outer;
+        check(outer.ready()&&quota_write(db,7)==0,"compound row persists before terminal CAS fixture");
+        auto intervening=state_body();
+        replace_once(intervening,"<CAUSE>MATERIAL_DRIFT:user_quotas:-1</CAUSE>",
+            "<CAUSE>FIXTURE_INTERVENING_INTENT</CAUSE>");
+        db.fixture_sql("UPDATE system_attributes SET body='"+intervening+
+                       "' WHERE name='ONE_DRS_MATERIAL_ADMISSION_V1'");
+        check(outer.finish(0)!=0,"terminal scope refuses to overwrite an intervening durable intent");
+        check(state_body()==intervening,"intervening original bytes remain intact");
+    }
+    else if(mode=="raw_plan_guard")
+    {
+        std::ostringstream command("UPDATE PLAN_POOL SET state=2 WHERE cid=0");
+        bool invoked=false;
+        check(one_drs_admission::raw_write(&db,command,[&](){invoked=true;return 0;})!=0 &&
+              !invoked,"uppercase raw plan table cannot bypass the typed plan writer");
+        check(token()==initial,"refused plan-table command does not change the original epoch");
+    }
+    else if(mode=="compound_invalidation")
+    {
+        one_drs_admission::MutationScope outer;
+        check(outer.ready(),"initial compound owner ready");
+        one_drs_admission::invalidate("FIXTURE_FORCE_INVALIDATION",true);
+        check(outer.ready()&&quota_write(db,7)==0,
+              "same-scope explicit invalidation is synchronized before canonical row write");
+        check(outer.finish(0)==0,"exact compound intent closes after acknowledged write");
+        check(token()!=initial,"prior reviewed epoch cannot be restored");
     }
     else if(mode=="legacy_guard")
     {

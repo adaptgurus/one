@@ -115,9 +115,12 @@ def selected(text):
     mutation = text[text.index('struct MutationScope::Impl'):text.index('\nnamespace\n{\nMutationScope::Impl* outer')]
     helpers = text[text.index('\nnamespace\n{\nMutationScope::Impl* outer'):
                    text.index('\nint write(SqlDB* db,')]
-    bodies = [PREAMBLE, globals_, '\n}\n', function(text, 'void enable(SqlDB* db)'),
+    bodies = [PREAMBLE, globals_, function(text, 'bool same_action('),
+              function(text, 'bool cleanup_resource('),
+              '\n}\n', function(text, 'void enable(SqlDB* db)'),
               mutation, helpers,
               function(text, 'int capture_start('),
+              function(text, 'void invalidate('),
               function(text, 'bool legacy_admin_sql_allowed('),
               function(text, 'bool read_only_ready()'),
               function(text, 'bool read_only_snapshot_token('),
@@ -217,7 +220,14 @@ def main():
             ('operator_lost_ack', 'operator-lost'), ('operator_lost_ack_restart', 'operator-lost'),
             ('operator_cas', 'operator-cas'), ('custody_first', 'custody'),
             ('custody_restart', 'custody'), ('custody_lost_ack', 'custody-lost'),
-            ('custody_lost_ack_restart', 'custody-lost')]
+            ('custody_lost_ack_restart', 'custody-lost'),
+            ('compound_failure', 'compound-failure'),
+            ('unrelated_fallback', 'unrelated-fallback'),
+            ('unrelated_fallback_restart', 'unrelated-fallback'),
+            ('fallback_marker_refused', 'fallback-marker-refused'),
+            ('compound_invalidation', 'compound-invalidation'),
+            ('compound_finish_cas', 'compound-finish-cas'),
+            ('raw_plan_guard', 'raw-plan-guard')]
         for index, (mode, database) in enumerate(cases):
             path = out / (database + '.sqlite')
             run(str(index).zfill(2) + '-' + mode, [str(binary), mode, str(path)], 45)
