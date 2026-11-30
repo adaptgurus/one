@@ -533,8 +533,12 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
     }
     std::lock_guard<std::mutex> lock(authority_guard);
     one_drs_admission::MutationScope mutation;
+    const bool stopping = vm->get_state() == VirtualMachine::ACTIVE &&
+        vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF;
     std::string epoch;
-    if (!mutation.ready() || one_drs_admission::capture_start(epoch, error) != one_drs_admission::OK)
+    if (!mutation.ready() ||
+        (stopping ? one_drs_admission::capture_terminal_poweroff(*vm, error)
+                  : one_drs_admission::capture_start(epoch, error)) != one_drs_admission::OK)
     { if (error.empty()) error = "Native material authority cannot queue recovery; retain the source hold"; return QueueResult::HELD; }
     Current registered;
     if (!load(history.host_id, registered, error) || !registered.present ||
@@ -552,8 +556,16 @@ QueueResult queue_member(const wire::Proof& incoming, const wire::VMHistory& his
     const bool unsettled = vm->driver_request_pending() || vm->get_lcm_state() != VirtualMachine::UNKNOWN;
     const auto normalized = one_drs_shared_security::reconcile_fenced_attempt(*vm, current, history, error);
     if (normalized == one_drs_shared_security::INVALID) return QueueResult::HELD;
-    if (normalized == one_drs_shared_security::PRESENT && vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF)
+    if (stopping)
     {
+        // A power-off request is never a recovery-placement request, including
+        // when no qualified shared-state profile exists.
+        if (normalized != one_drs_shared_security::PRESENT ||
+            vm->get_lcm_state() != VirtualMachine::SHUTDOWN_POWEROFF)
+        {
+            error = "No qualified original physical power-off closure; retain the source hold";
+            return QueueResult::HELD;
+        }
         std::string identity;
         if (one_drs_shared_security::fenced_poweroff_identity(*vm, identity, error) != one_drs_shared_security::PRESENT ||
             mutation.finish(0) != 0) return QueueResult::HELD;

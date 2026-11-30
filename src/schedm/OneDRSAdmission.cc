@@ -37,6 +37,10 @@ std::recursive_mutex guard;
 SqlDB* database = nullptr;
 std::atomic<bool> enabled{false};
 bool poisoned = false;
+// Set before attempting the replicated exact-intent write, so even an
+// unacknowledged marker that is not yet visible bars untracked material.
+bool exact_pending_local = false;
+thread_local const PoweroffWriteScope* physical_poweroff = nullptr;
 thread_local const Context* active_context = nullptr;
 thread_local unsigned int bypass = 0;
 
@@ -70,8 +74,31 @@ std::string tag(const std::string& key, const std::string& value)
 template<typename T> std::string tag(const std::string& key, T value)
 { return tag(key, std::to_string(value)); }
 
+struct ExactWrite
+{
+    std::string kind, closure, before_sha, after_sha;
+    int oid = -1;
+    long long stamp = -1;
+    bool present() const { return !kind.empty(); }
+    bool valid() const
+    {
+        return oid >= 0 && sha(closure) && sha(before_sha) && sha(after_sha) &&
+            (((kind == "CUSTODY" || kind == "VM") && stamp > 0) ||
+             (kind == "HISTORY" && stamp >= 0 && stamp <= INT_MAX) ||
+             ((kind == "USER_QUOTA" || kind == "GROUP_QUOTA") && stamp == 0));
+    }
+    std::string to_xml() const
+    {
+        if (!present()) return "";
+        return "<EXACT_WRITE>" + tag("KIND", kind) + tag("OID", oid) +
+            tag("STAMP", stamp) + tag("CLOSURE", closure) +
+            tag("BEFORE_SHA256", before_sha) + tag("AFTER_SHA256", after_sha) + "</EXACT_WRITE>";
+    }
+};
+
 struct State
 {
+    ExactWrite exact;
     std::string process, epoch, phase = "UNKNOWN", cause, uncertainty = "NONE";
     unsigned long long term = 0;
     std::string lease_state = "NONE", generation, input_sha, outcome_sha, protection;
@@ -100,7 +127,7 @@ struct State
             "<CLEANUP>" + tag("STATE", cleanup_state) + tag("NONCE", cleanup_nonce) +
             tag("OWNER", cleanup_owner) + tag("SEQUENCE", cleanup_sequence) +
             tag("OPERATION", cleanup_operation) + "</CLEANUP>" +
-            "</ACTION></LEASE></ONE_DRS_ADMISSION_STATE>";
+            "</ACTION></LEASE>" + exact.to_xml() + "</ONE_DRS_ADMISSION_STATE>";
     }
     bool from_xml(const std::string& body)
     {
@@ -141,6 +168,21 @@ struct State
         rc += xml.xpath(cleanup_owner, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/OWNER", "");
         rc += xml.xpath(cleanup_sequence, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/SEQUENCE", -1);
         rc += xml.xpath(cleanup_operation, "/ONE_DRS_ADMISSION_STATE/LEASE/ACTION/CLEANUP/OPERATION", "");
+        exact = {};
+        const int exact_count = xml.count_nodes("/ONE_DRS_ADMISSION_STATE/EXACT_WRITE");
+        if (exact_count != 0)
+        {
+            if (exact_count != 1) return false;
+            rc += xml.xpath(exact.kind, "/ONE_DRS_ADMISSION_STATE/EXACT_WRITE/KIND", "");
+            rc += xml.xpath(exact.oid, "/ONE_DRS_ADMISSION_STATE/EXACT_WRITE/OID", -1);
+            rc += xml.xpath(exact.stamp, "/ONE_DRS_ADMISSION_STATE/EXACT_WRITE/STAMP", -1LL);
+            rc += xml.xpath(exact.closure, "/ONE_DRS_ADMISSION_STATE/EXACT_WRITE/CLOSURE", "");
+            rc += xml.xpath(exact.before_sha, "/ONE_DRS_ADMISSION_STATE/EXACT_WRITE/BEFORE_SHA256", "");
+            rc += xml.xpath(exact.after_sha, "/ONE_DRS_ADMISSION_STATE/EXACT_WRITE/AFTER_SHA256", "");
+            if (!exact.valid() || exact.before_sha == exact.after_sha ||
+                phase == "STABLE" || uncertainty != "UNRELATED" ||
+                lease_state == "ACTIVE") return false;
+        }
         const std::set<std::string> phases = {"STABLE", "UPDATING", "UNKNOWN"};
         const std::set<std::string> leases = {"NONE", "ACTIVE", "INVALID", "COMPLETE"};
         const std::set<std::string> uncertainty_states = {"NONE", "OWNED", "UNRELATED"};
@@ -183,7 +225,8 @@ bool load_state(State& state, bool& present)
     return !present || state.from_xml(body);
 }
 
-bool save_state(const State& state, bool insert = false)
+bool save_state(const State& state, bool insert = false,
+                const std::string& expected = "")
 {
     const auto body = state.to_xml();
     char* escaped = database->escape_str(body);
@@ -192,6 +235,14 @@ bool save_state(const State& state, bool insert = false)
     if (insert) sql << "INSERT INTO system_attributes(name,body) VALUES ('" << RECORD << "','" << escaped << "')";
     else sql << "UPDATE system_attributes SET body='" << escaped << "' WHERE name='" << RECORD << "'";
     database->free_str(escaped);
+    if (!expected.empty())
+    {
+        if (insert) { poisoned = true; return false; }
+        char* previous = database->escape_str(expected);
+        if (!previous) { poisoned = true; return false; }
+        sql << " AND HEX(body)=HEX('" << previous << "')";
+        database->free_str(previous);
+    }
     Bypass trusted_metadata;
     const int rc = database->exec_wr(sql);
     bool present = false;
@@ -199,6 +250,45 @@ bool save_state(const State& state, bool insert = false)
     const bool read = select_one(database, std::string("SELECT body FROM system_attributes WHERE name='") + RECORD + "'", actual, present);
     if (rc || !read || !present || actual != body) { poisoned = true; return false; }
     return true;
+}
+
+bool exact_row(const ExactWrite& e, std::string& body)
+{
+    if (!e.valid()) return false;
+    std::ostringstream sql;
+    if (e.kind == "CUSTODY")
+        sql << "SELECT body FROM system_attributes WHERE name='ONE_DRS_SHARED_SECURITY_V1_"
+            << e.oid << '_' << e.stamp << "'";
+    else if (e.kind == "VM")
+        sql << "SELECT body FROM vm_pool WHERE oid=" << e.oid;
+    else if (e.kind == "HISTORY")
+        sql << "SELECT body FROM history WHERE vid=" << e.oid << " AND seq=" << e.stamp;
+    else if (e.kind == "USER_QUOTA")
+        sql << "SELECT body FROM user_quotas WHERE user_oid=" << e.oid;
+    else if (e.kind == "GROUP_QUOTA")
+        sql << "SELECT body FROM group_quotas WHERE group_oid=" << e.oid;
+    else return false;
+    bool present = false;
+    return select_one(database, sql.str(), body, present) && present && !body.empty();
+}
+
+bool same_term(unsigned long long term)
+{
+    const auto raft = Nebula::instance().get_raftm();
+    return raft && (raft->is_leader() || raft->is_solo()) &&
+        static_cast<unsigned long long>(raft->get_term()) == term;
+}
+
+// A successful replicated no-op orders all preceding Raft entries before
+// inspecting an uncertain original write. A read of an old local row alone
+// cannot distinguish a lost acknowledgement from an unapplied log entry.
+bool material_barrier(unsigned long long term)
+{
+    if (!same_term(term)) return false;
+    std::ostringstream sql;
+    sql << "UPDATE system_attributes SET body=body WHERE name='" << RECORD << "'";
+    Bypass barrier;
+    return database->exec_wr(sql) == 0 && same_term(term);
 }
 
 int current(State& state, std::string& error, bool terminal_cleanup = false)
@@ -211,6 +301,20 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
     if (!load_state(state, present))
     { poisoned = true; error = "Native admission metadata is unavailable or corrupt"; return STORAGE_ERROR; }
     const auto term = static_cast<unsigned long long>(raft->get_term());
+    bool reload_required = present && (state.process != instance || state.term != term ||
+                                      state.exact.present() || exact_pending_local);
+    const bool needs_barrier = !present || state.process != instance ||
+        state.term != term || state.exact.present() || exact_pending_local;
+    if (needs_barrier)
+    {
+        if (!material_barrier(term) || !load_state(state, present) || !same_term(term) ||
+            (exact_pending_local && !present))
+        {
+            poisoned = true;
+            error = "Native material reconciliation barrier is unresolved";
+            return STORAGE_ERROR;
+        }
+    }
     if (!present)
     {
         state = {};
@@ -222,8 +326,45 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
         if (!sha(state.epoch) || !save_state(state, true))
         { error = "Unable to initialize native admission epoch"; return STORAGE_ERROR; }
     }
+    else if (state.exact.present())
+    {
+        reload_required = true;
+        // Only a marker installed while the entire material state was STABLE
+        // can enter this path. No unrelated UNKNOWN is cleared by a receipt.
+        std::string actual;
+        if (!exact_row(state.exact, actual) || !same_term(term))
+        {
+            poisoned = true; error = "Exact original material row is unavailable"; return STORAGE_ERROR;
+        }
+        const auto digest = one_util::sha256_digest(actual);
+        if (digest != state.exact.before_sha && digest != state.exact.after_sha)
+        {
+            poisoned = true; error = "Exact material row differs from both recorded versions";
+            return STORAGE_ERROR;
+        }
+        const auto previous = state.to_xml();
+        const bool owner_changed = state.process != instance || state.term != term;
+        state.process = instance; state.term = term; state.epoch = nonce();
+        state.phase = "STABLE"; state.uncertainty = "NONE";
+        state.cause = digest == state.exact.after_sha ?
+            "EXACT_PHYSICAL_WRITE_COMMITTED" : "EXACT_PHYSICAL_WRITE_NOT_APPLIED";
+        state.exact = {};
+        if (owner_changed && state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
+        if (state.lease_state != "NONE") state.lease_state = "INVALID";
+        state.cleanup_forbidden = true;
+        if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
+        exact_pending_local = true;
+        if (!sha(state.epoch) || !same_term(term) || !save_state(state, false, previous) || !same_term(term))
+        {
+            poisoned = true; error = "Exact original material reconciliation is unacknowledged";
+            return STORAGE_ERROR;
+        }
+        exact_pending_local = false; poisoned = false;
+    }
     else if (state.process != instance || state.term != term)
     {
+        reload_required = true;
+        const auto previous = state.to_xml();
         state.process = instance;
         state.term = term;
         state.epoch = nonce();
@@ -233,12 +374,31 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
         if (state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
         state.cleanup_forbidden = true;
         if (state.cleanup_state != "NONE") state.cleanup_state = "INVALID";
-        if (!sha(state.epoch) || !save_state(state))
+        if (!sha(state.epoch) || !same_term(term) || !save_state(state, false, previous) || !same_term(term))
         { error = "Unable to invalidate prior native admission authority"; return STORAGE_ERROR; }
         poisoned = false;
     }
+    if (exact_pending_local && !state.exact.present() && state.phase == "STABLE" &&
+        state.process == instance && state.term == term && same_term(term))
+    {
+        // The barrier proved either that the intent was never installed or
+        // that its stable acknowledgement committed. Both are safe to reload.
+        exact_pending_local = false;
+        poisoned = false;
+        reload_required = true;
+    }
+    if (exact_pending_local)
+    {
+        poisoned = true;
+        error = "Original exact material write still requires reconciliation";
+        return STORAGE_ERROR;
+    }
     if (poisoned && !terminal_cleanup)
     { error = "Native admission persistence is ambiguous; reconciliation is required"; return STORAGE_ERROR; }
+    // The caller may have loaded its native object before this commit barrier.
+    // Do not let the same attempt use a pre-reconciliation snapshot.
+    if (reload_required)
+    { error = "Native material recovery completed; reload the original object and retry"; return STALE; }
     return OK;
 }
 
@@ -381,6 +541,17 @@ ContextScope::ContextScope(const Context& value): previous(active_context), cont
 { one_drs_admission::active_context = &context; }
 ContextScope::~ContextScope() { one_drs_admission::active_context = previous; }
 
+PoweroffWriteScope::PoweroffWriteScope(const VirtualMachine& vm, const std::string& value,
+                                       const std::string& record, Mode mode, long long closed_at):
+    previous(physical_poweroff), id(previous ? -1 : vm.get_oid()),
+    sequence(vm.history_sequence()), stamp(vm.get_stime()), identity(value), custody(record),
+    operation(mode), closure_time(closed_at)
+{
+    physical_poweroff = this;
+}
+PoweroffWriteScope::~PoweroffWriteScope() { physical_poweroff = previous; }
+
+
 void enable(SqlDB* db)
 {
     std::lock_guard<std::recursive_mutex> lock(guard);
@@ -396,15 +567,20 @@ struct MutationScope::Impl
     bool active = false, usable = true, material = false, failed = false, finished = false;
     State state;
     std::string error;
-    explicit Impl(SqlDB* value): db(value), lock(guard)
+    explicit Impl(SqlDB* value, bool nested): db(value), lock(guard)
     {
         active = enabled.load() && db == database;
-        if (active) usable = current(state, error) == OK && state.phase == "STABLE";
+        if (active && !nested)
+        {
+            const int rc = current(state, error);
+            usable = rc == OK && state.phase == "STABLE";
+            failed = rc == STALE;
+        }
     }
 };
 namespace { thread_local MutationScope::Impl* transaction = nullptr; }
 
-MutationScope::MutationScope(): impl(new Impl(nullptr))
+MutationScope::MutationScope(): impl(new Impl(nullptr, transaction != nullptr))
 {
     // Impl already holds the low guard, so the enabled database is read under
     // its startup/publication lock and never exposed as a public accessor.
@@ -419,12 +595,14 @@ MutationScope::MutationScope(): impl(new Impl(nullptr))
     {
         impl->db = database;
         impl->active = enabled.load() && database != nullptr;
-        impl->usable = impl->active && current(impl->state, impl->error) == OK && impl->state.phase == "STABLE";
+        const int rc = impl->active ? current(impl->state, impl->error) : STORAGE_ERROR;
+        impl->usable = rc == OK && impl->state.phase == "STABLE";
+        impl->failed = rc == STALE;
     }
     transaction = impl.get();
 }
 
-MutationScope::MutationScope(SqlDB* db): impl(new Impl(db))
+MutationScope::MutationScope(SqlDB* db): impl(new Impl(db, transaction != nullptr))
 {
     impl->parent = transaction;
     if (impl->parent)
@@ -470,6 +648,115 @@ MutationScope::Impl* outer()
     while (value && value->parent) value = value->parent;
     return value;
 }
+// Refuse the old health/accounting fallback while an exact marker may
+// exist, or if its absence cannot be established on the current leader.
+bool untracked_material_allowed()
+{
+    State state;
+    bool present = false;
+    return !exact_pending_local && load_state(state, present) && present &&
+        !state.exact.present() && state.process == instance && same_term(state.term);
+}
+
+bool poweroff_custody_current()
+{
+    if (!physical_poweroff) return true;
+    const auto& p = *physical_poweroff;
+    if (p.vm_id() < 0 || p.vm_stime() <= 0 || !sha(p.closure()) ||
+        p.expected_custody().empty()) return false;
+    std::string actual;
+    bool present = false;
+    std::ostringstream sql;
+    sql << "SELECT body FROM system_attributes WHERE name='ONE_DRS_SHARED_SECURITY_V1_"
+        << p.vm_id() << '_' << p.vm_stime() << "'";
+    return select_one(database, sql.str(), actual, present) && present &&
+        actual == p.expected_custody();
+}
+
+// The original material intent must still exist at SQL application time,
+// not merely when the old leader enqueues the log entry. The aggregate
+// derived table is deliberately non-mergeable, including when updating
+// system_attributes itself (MySQL target-table restriction).
+int apply_exact_sql(std::ostringstream& sql, const std::string& before,
+                    const std::string& intent)
+{
+    char* prior = database->escape_str(before);
+    char* marker = database->escape_str(intent);
+    if (!prior || !marker)
+    {
+        if (prior) database->free_str(prior);
+        if (marker) database->free_str(marker);
+        return -1;
+    }
+    sql << " AND HEX(body)=HEX('" << prior << "')"
+        << " AND (SELECT onedrs_intent_count FROM (SELECT COUNT(*) AS onedrs_intent_count"
+        << " FROM system_attributes WHERE name='" << RECORD
+        << "' AND HEX(body)=HEX('" << marker << "')) AS onedrs_original_intent)=1";
+    database->free_str(prior); database->free_str(marker);
+    return database->exec_wr(sql);
+}
+
+bool exact_write(ExactWrite marker, const std::string& expected, const std::string& body,
+                 const std::function<int(const std::string&)>& writer, std::string& error)
+{
+    auto tx = outer();
+    if (!tx || !tx->active || !tx->usable || tx->failed || tx->material || poisoned ||
+        exact_pending_local || tx->state.phase != "STABLE" || tx->state.exact.present() ||
+        !same_term(tx->state.term) || expected.empty() || body.empty())
+    {
+        error = "Exact physical write requires an isolated stable native material scope";
+        return false;
+    }
+    marker.before_sha = one_util::sha256_digest(expected);
+    marker.after_sha = one_util::sha256_digest(body);
+    std::string actual;
+    State observed;
+    bool present = false;
+    if (!marker.valid() || !load_state(observed, present) || !present ||
+        observed.to_xml() != tx->state.to_xml() || !poweroff_custody_current() ||
+        !exact_row(marker, actual) || actual != expected)
+    {
+        error = "Exact physical write's original row or material snapshot changed";
+        return false;
+    }
+    // No-change retry is acknowledged only after exact canonical readback.
+    if (expected == body) { error.clear(); return true; }
+    const auto original_state = observed.to_xml();
+    State pending = tx->state;
+    pending.epoch = nonce(); pending.phase = "UPDATING";
+    pending.uncertainty = "UNRELATED"; pending.cause = "EXACT_PHYSICAL_WRITE";
+    pending.exact = marker;
+    if (pending.lease_state != "NONE") pending.lease_state = "INVALID";
+    pending.cleanup_forbidden = true;
+    if (pending.cleanup_state != "NONE") pending.cleanup_state = "INVALID";
+    if (!sha(pending.epoch))
+    { error = "Cannot generate exact physical material epoch"; return false; }
+    const auto uncertain = [&]() {
+        poisoned = true; tx->failed = true; tx->usable = false;
+        error = "Exact physical material write is unacknowledged; reload and reconcile the original row";
+        return false;
+    };
+    exact_pending_local = true;
+    if (!save_state(pending, false, original_state) || !same_term(pending.term) ||
+        !poweroff_custody_current() || !exact_row(marker, actual) || actual != expected)
+        return uncertain();
+    int rc;
+    {
+        Bypass canonical_write;
+        rc = writer(pending.to_xml());
+    }
+    if (rc != 0 || !same_term(pending.term) || !exact_row(marker, actual) || actual != body)
+        return uncertain();
+    const auto intent_state = pending.to_xml();
+    pending.exact = {};
+    pending.phase = "STABLE"; pending.uncertainty = "NONE";
+    pending.cause = "EXACT_PHYSICAL_WRITE_COMMITTED";
+    if (!save_state(pending, false, intent_state) || !same_term(pending.term)) return uncertain();
+    tx->state = pending;
+    exact_pending_local = false;
+    error.clear(); return true;
+}
+
 bool material_begin(const std::string& table, int oid, bool owned, bool cleanup_owned = false)
 {
     auto tx = outer();
@@ -505,10 +792,102 @@ int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
           const std::string& native_xml, int seq)
 {
     if (!enabled.load() || db != database || bypass || !one_drs_material::supported_table(table))
-        return db->exec_wr(sql);
+        return physical_poweroff ? -1 : db->exec_wr(sql);
     MutationScope scope(db);
     auto tx = outer();
     std::string before, old_projection, new_projection, error;
+    if (physical_poweroff)
+    {
+        const auto& original = *physical_poweroff;
+        if (sql.str().compare(0, 7, "UPDATE ") != 0 ||
+            oid != original.vm_id() || !sha(original.closure()) ||
+            (table != "vm_pool" && table != "history") ||
+            (table == "history" && seq != original.history_sequence()) ||
+            !row(db, table, oid, seq, before) || before.empty() || native_xml.empty())
+            return scope.finish(-1);
+        const auto matches = [&](const std::string& body) {
+            ObjectXML xml;
+            if (xml.update_from_str(body) != 0) return false;
+            int actual_id = -1;
+            long long stamp = -1;
+            const bool vm = table == "vm_pool";
+            return xml.xpath(actual_id, vm ? "/VM/ID" : "/HISTORY/OID", -1) == 0 &&
+                xml.xpath(stamp, vm ? "/VM/STIME" : "/HISTORY/SEQ", -1LL) == 0 &&
+                actual_id == oid && stamp == (vm ? original.vm_stime() : seq);
+        };
+        if (!matches(before) || !matches(native_xml)) return scope.finish(-1);
+        const bool retirement = original.mode() == PoweroffWriteScope::Mode::REQUEST_RETIREMENT;
+        const bool publication = original.mode() == PoweroffWriteScope::Mode::VM_PUBLICATION;
+        if (!retirement && !publication) return scope.finish(-1);
+        // The owner object can have been loaded before another thread completed
+        // a Raft reconciliation barrier. Never overwrite a newer lifecycle,
+        // History, driver tombstone or unrelated native VM material.
+        std::string vm_body;
+        if (!row(db, "vm_pool", oid, -1, vm_body) || vm_body.empty())
+            return scope.finish(-1);
+        ObjectXML canonical_vm;
+        if (canonical_vm.update_from_str(vm_body) != 0) return scope.finish(-1);
+        int state = -1, lcm = -1, history = -1;
+        long long stamp = -1;
+        if (canonical_vm.xpath(state, "/VM/STATE", -1) != 0 ||
+            canonical_vm.xpath(lcm, "/VM/LCM_STATE", -1) != 0 ||
+            canonical_vm.xpath(history, "/VM/HISTORY_RECORDS/HISTORY/SEQ", -1) != 0 ||
+            canonical_vm.xpath(stamp, "/VM/STIME", -1LL) != 0 ||
+            history != original.history_sequence() || stamp != original.vm_stime())
+            return scope.finish(-1);
+        const bool active = state == VirtualMachine::ACTIVE && lcm == VirtualMachine::SHUTDOWN_POWEROFF;
+        const bool closed = state == VirtualMachine::POWEROFF && lcm == VirtualMachine::LCM_INIT;
+        if (!active && !(publication && closed)) return scope.finish(-1);
+        ObjectXML old_xml, new_xml;
+        if (old_xml.update_from_str(before) != 0 || new_xml.update_from_str(native_xml) != 0)
+            return scope.finish(-1);
+        const std::string base = table == "vm_pool" ? "/VM/HISTORY_RECORDS/HISTORY/" : "/HISTORY/";
+        int old_pending = -1, new_pending = -1;
+        long long old_end = -1, new_end = -1;
+        if (old_xml.xpath(old_pending, (base + "DRIVER_REQUEST_PENDING").c_str(), -1) != 0 ||
+            new_xml.xpath(new_pending, (base + "DRIVER_REQUEST_PENDING").c_str(), -1) != 0 ||
+            old_xml.xpath(old_end, (base + "RETIME").c_str(), -1LL) != 0 ||
+            new_xml.xpath(new_end, (base + "RETIME").c_str(), -1LL) != 0 ||
+            (old_pending != 0 && old_pending != 1) || new_pending != 0 ||
+            old_end < 0 || new_end < 0 ||
+            (retirement && old_end != new_end) ||
+            (publication && (original.closed_at() <= 0 ||
+                new_end != original.closed_at() || old_end > new_end)))
+            return scope.finish(-1);
+        if (table == "vm_pool")
+        {
+            int next_state = -1, next_lcm = -1;
+            if (new_xml.xpath(next_state, "/VM/STATE", -1) != 0 ||
+                new_xml.xpath(next_lcm, "/VM/LCM_STATE", -1) != 0 ||
+                (retirement && (next_state != VirtualMachine::ACTIVE ||
+                    next_lcm != VirtualMachine::SHUTDOWN_POWEROFF)) ||
+                (publication && (next_state != VirtualMachine::POWEROFF ||
+                    next_lcm != VirtualMachine::LCM_INIT))) return scope.finish(-1);
+            // Previous-state notification metadata and monitor samples are not
+            // placement or custody facts. Everything else must remain exact.
+            for (const auto path : {"/VM/STATE", "/VM/LCM_STATE", "/VM/PREV_STATE",
+                                    "/VM/PREV_LCM_STATE", "/VM/LAST_POLL", "/VM/MONITORING"})
+            {
+                old_xml.remove_nodes(path); new_xml.remove_nodes(path);
+            }
+        }
+        for (const auto& path : {base + "DRIVER_REQUEST_PENDING", base + "RETIME"})
+        {
+            old_xml.remove_nodes(path.c_str()); new_xml.remove_nodes(path.c_str());
+        }
+        std::ostringstream old_rest, new_rest;
+        old_rest << old_xml; new_rest << new_xml;
+        if (old_rest.str() != new_rest.str()) return scope.finish(-1);
+        ExactWrite marker;
+        marker.kind = table == "vm_pool" ? "VM" : "HISTORY";
+        marker.oid = oid;
+        marker.stamp = table == "vm_pool" ? original.vm_stime() : seq;
+        marker.closure = original.closure();
+        const bool written = exact_write(marker, before, native_xml,
+            [&](const std::string& intent) { return apply_exact_sql(sql, before, intent); }, error);
+        return scope.finish(written ? 0 : -1);
+    }
+    if (!tx->usable && (tx->failed || !untracked_material_allowed())) return scope.finish(-1);
     bool valid = row(db, table, oid, seq, before) &&
         one_drs_material::project(table, before, old_projection, error) &&
         one_drs_material::project(table, native_xml, new_projection, error);
@@ -520,7 +899,8 @@ int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
     {
         // Accounting cleanup/health edits must remain possible; an admission
         // context must stop before canonical writes when its guard is unusable.
-        if (active_context && active_context->transition != Transition::CLEANUP) return scope.finish(-1);
+        if ((active_context && active_context->transition != Transition::CLEANUP) ||
+            !untracked_material_allowed()) return scope.finish(-1);
         poisoned = true;
     }
     int rc;
@@ -608,6 +988,43 @@ int capture_start(std::string& epoch, std::string& error)
     { error = "A protected native plan owns the current admission lease"; return BUSY; }
     epoch = state.epoch;
     return OK;
+}
+
+int capture_terminal_poweroff(const VirtualMachine& vm, std::string& error)
+{
+    std::lock_guard<std::recursive_mutex> lock(guard);
+    State state;
+    const int rc = current(state, error);
+    if (rc != OK) return rc;
+    if (state.phase != "STABLE" || !vm.hasHistory() || !vm.is_history_open() ||
+        vm.get_state() != VirtualMachine::ACTIVE ||
+        vm.get_lcm_state() != VirtualMachine::SHUTDOWN_POWEROFF ||
+        (vm.get_action() != VMActions::POWEROFF_ACTION &&
+         vm.get_action() != VMActions::POWEROFF_HARD_ACTION &&
+         vm.get_action() != VMActions::MONITOR_ACTION) ||
+        vm.is_previous_history_open() || vm.cleanup_pending() ||
+        vm.capacity_admission_pending() || vm.is_resched())
+    {
+        error = "Native terminal physical power-off intent is not settled";
+        return STALE;
+    }
+    if (state.action_state == "NONE")
+    {
+        if (state.lease_state != "ACTIVE") return OK;
+    }
+    else if (state.lease_state != "NONE" && state.plan_id == vm.plan_id() &&
+        state.generation == vm.plan_action_generation() &&
+        state.action_id == vm.action_id() && state.vm_id == vm.get_oid() &&
+        state.target_host_id == vm.get_hid() && state.target_sequence == vm.history_sequence() &&
+        state.datastore_id == vm.get_ds_id() && state.cleanup_state == "NONE" &&
+        (state.operation == "deploy" || state.operation == "migrate"))
+    {
+        // The ensuing custody publication invalidates the old plan. This
+        // check never dispatches, restores capacity or retires its busy marker.
+        return OK;
+    }
+    error = "Another native action owns the material admission lease";
+    return BUSY;
 }
 
 int bind_input(const std::string& mode, int resource_id, const std::string& epoch,
@@ -1515,7 +1932,9 @@ void invalidate(const std::string& reason, bool unrelated)
     std::lock_guard<std::recursive_mutex> lock(guard);
     State state;
     std::string error;
-    if (current(state, error) != OK) { poisoned = true; return; }
+    int rc = current(state, error);
+    if (rc == STALE) rc = current(state, error);
+    if (rc != OK) { poisoned = true; return; }
     state.epoch = nonce();
     if (state.lease_state != "NONE") state.lease_state = "INVALID";
     if (unrelated)
@@ -1657,6 +2076,11 @@ bool persist_move_journal(int vm_id, const std::string& archive_nonce,
     if (!enabled.load() || !database || poisoned || !raft ||
         (!raft->is_leader() && !raft->is_solo())) return false;
     const auto term = raft->get_term();
+    State material;
+    bool present = false;
+    if (exact_pending_local || !load_state(material, present) || !present ||
+        material.exact.present() || material.process != instance ||
+        material.term != static_cast<unsigned long long>(term)) return false;
     const std::string name = "ONE_DRS_MOVE_V1_" + std::to_string(vm_id) +
         (archive ? "_NONCE_" + archive_nonce : "");
     std::string previous, error;
@@ -1683,6 +2107,50 @@ bool persist_move_journal(int vm_id, const std::string& archive_nonce,
         return false;
     }
     return true;
+}
+
+int write_poweroff_quota(SqlDB* db, std::ostringstream& sql, const std::string& table,
+                         int oid, const std::string& expected, const std::string& body,
+                         const std::string& identity)
+{
+    if (!enabled.load() || db != database || !sha(identity) || oid < 0 ||
+        sql.str().compare(0, 7, "UPDATE ") != 0 ||
+        !physical_poweroff || physical_poweroff->closure() != identity ||
+        (physical_poweroff->mode() != PoweroffWriteScope::Mode::QUOTA_RELEASE &&
+         physical_poweroff->mode() != PoweroffWriteScope::Mode::QUOTA_RETIREMENT) ||
+        (table != "user_quotas" && table != "group_quotas")) return -1;
+    MutationScope scope(db);
+    ExactWrite marker;
+    marker.kind = table == "user_quotas" ? "USER_QUOTA" : "GROUP_QUOTA";
+    marker.oid = oid; marker.stamp = 0; marker.closure = identity;
+    std::string error;
+    const bool written = exact_write(marker, expected, body,
+        [&](const std::string& intent) { return apply_exact_sql(sql, expected, intent); }, error);
+    return scope.finish(written ? 0 : -1);
+}
+
+bool persist_poweroff_custody(const VirtualMachine& vm, const std::string& expected,
+                              const std::string& body, const std::string& identity,
+                              std::string& error)
+{
+    if (vm.get_oid() < 0 || vm.get_stime() <= 0 || !sha(identity) ||
+        expected.empty() || body.empty() || body.size() > 2 * 1024 * 1024 ||
+        expected.size() > 2 * 1024 * 1024)
+    { error = "Invalid physical power-off custody identity or record bound"; return false; }
+    MutationScope scope;
+    ExactWrite marker;
+    marker.kind = "CUSTODY"; marker.oid = vm.get_oid();
+    marker.stamp = vm.get_stime(); marker.closure = identity;
+    const auto name = "ONE_DRS_SHARED_SECURITY_V1_" + std::to_string(vm.get_oid()) + '_' + std::to_string(vm.get_stime());
+    const bool written = exact_write(marker, expected, body, [&](const std::string& intent) {
+        char* value = database->escape_str(body);
+        if (!value) return -1;
+        std::ostringstream sql;
+        sql << "UPDATE system_attributes SET body='" << value << "' WHERE name='" << name << "'";
+        database->free_str(value);
+        return apply_exact_sql(sql, expected, intent);
+    }, error);
+    return scope.finish(written ? 0 : -1) == 0;
 }
 
 bool persist_shared_security(const VirtualMachine& vm, const std::string& expected,
@@ -1754,9 +2222,13 @@ int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& wr
     };
     if (nonmaterial.count(table)) return writer();
     MutationScope scope(db);
+    auto tx = outer();
+    if (physical_poweroff || (!tx->usable && (tx->failed || !untracked_material_allowed())))
+        return scope.finish(-1);
     if (!material_begin(table, -1, false))
     {
-        if (active_context && active_context->transition != Transition::CLEANUP) return scope.finish(-1);
+        if ((active_context && active_context->transition != Transition::CLEANUP) ||
+            !untracked_material_allowed()) return scope.finish(-1);
         poisoned = true;
     }
     int rc;

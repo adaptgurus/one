@@ -564,6 +564,18 @@ void save(const VirtualMachine& vm, const JSON& before, const JSON& after, bool 
                                                       boot_transition, error), error);
 }
 
+// Every physical closure phase is an isolated, exact native row mutation.
+// General shared-state boot/stop/placement writes keep their existing guard.
+void save_poweroff(const VirtualMachine& vm, const JSON& before, const JSON& after)
+{
+    const auto raw = after.dump();
+    require(!before.is_null() && after.contains("poweroff_closure") && raw.size() <= MAX_RECORD,
+            "Original physical power-off custody is unavailable or exceeds its bound");
+    std::string error;
+    require(one_drs_admission::persist_poweroff_custody(vm, before.dump(), raw,
+            text(after.at("poweroff_closure"), "identity_sha256"), error), error);
+}
+
 bool unrecorded_target(const VirtualMachine& vm, const JSON& p, const JSON& record, wire::VMHistory& h)
 {
     if (!vm.hasHistory() || !vm.is_history_open() || vm.is_previous_history_open() ||
@@ -680,9 +692,20 @@ void published_poweroff(const VirtualMachine& vm, const JSON& record)
             "Original powered-off quota publication is unproven; retain physical holds");
 }
 
-void retire_poweroff_request(VirtualMachine& vm)
+void retire_poweroff_request(VirtualMachine& vm, const JSON& record)
 {
-    if (!vm.driver_request_pending()) return;
+    // A reload reads canonical History separately from the VM body. A
+    // crash between their writes can therefore show pending=false while the
+    // embedded VM History still contains the old request. Re-publish both
+    // original rows on continuation, not only when pending is still true.
+    // QUOTAS_APPLIED means request retirement already completed; the
+    // following VM publication may itself have updated History before a crash.
+    // Do not rewrite that History with the earlier active VM representation.
+    if (!vm.driver_request_pending() && record.contains("poweroff_accounting") &&
+        text(record.at("poweroff_accounting"), "phase") == "QUOTAS_APPLIED") return;
+    one_drs_admission::PoweroffWriteScope original(vm,
+        text(record.at("poweroff_closure"), "identity_sha256"), record.dump(),
+        one_drs_admission::PoweroffWriteScope::Mode::REQUEST_RETIREMENT);
     auto request = vm.driver_request(); request.pending = false;
     vm.driver_request(request);
     auto pool = Nebula::instance().get_vmpool();
@@ -926,7 +949,7 @@ Result resume_fenced_poweroff(VirtualMachine& vm, std::string& identity, std::st
         if (poweroff_intent(vm))
         {
             original_poweroff(vm, record);
-            retire_poweroff_request(vm);
+            retire_poweroff_request(vm, record);
         }
         else published_poweroff(vm, record);
         identity = text(record["poweroff_closure"], "identity_sha256");
@@ -970,7 +993,7 @@ bool complete_fenced_poweroff(VirtualMachine& vm, const std::string& identity,
             record["poweroff_accounting"] = {{"schema", "onedrs.poweroff-accounting/v1"},
                 {"identity", identity}, {"uid", uid}, {"gid", gid}, {"quota_sha256", wire::sha256(xml)},
                 {"phase", "INTENT"}};
-            save(vm, before, record, false);
+            save_poweroff(vm, before, record);
         }
         auto phase = text(record.at("poweroff_accounting"), "phase");
         if (active)
@@ -981,11 +1004,17 @@ bool complete_fenced_poweroff(VirtualMachine& vm, const std::string& identity,
             require(active, "Quota intent cannot follow powered-off publication");
             // Each quota row contains its own receipt in the same SQL write
             // as the decrement. No low material guard is held across owner locks.
-            require(Quotas::release_running_once(uid, gid, &quota, identity),
-                    "Original user/group running quota release remains unresolved");
+            {
+                // Thread-local original custody binding, not a material lock.
+                // Owner locks remain outside the low native guard.
+                one_drs_admission::PoweroffWriteScope original(vm, identity, record.dump(),
+                    one_drs_admission::PoweroffWriteScope::Mode::QUOTA_RELEASE);
+                require(Quotas::release_running_once(uid, gid, &quota, identity),
+                        "Original user/group running quota release remains unresolved");
+            }
             const auto before = record;
             record["poweroff_accounting"]["phase"] = "QUOTAS_APPLIED";
-            save(vm, before, record, false);
+            save_poweroff(vm, before, record);
             phase = "QUOTAS_APPLIED";
         }
         if (phase == "QUOTAS_APPLIED")
@@ -995,6 +1024,8 @@ bool complete_fenced_poweroff(VirtualMachine& vm, const std::string& identity,
                 one_drs_admission::MutationScope mutation;
                 require(mutation.ready(), "Native power-off publication authority is unresolved");
                 original_poweroff(vm, record);
+                one_drs_admission::PoweroffWriteScope original(vm, identity, record.dump(),
+                    one_drs_admission::PoweroffWriteScope::Mode::VM_PUBLICATION, closed_at);
                 vm.set_state(VirtualMachine::POWEROFF);
                 vm.set_state(VirtualMachine::LCM_INIT);
                 vm.set_running_etime(static_cast<time_t>(closed_at));
@@ -1009,7 +1040,7 @@ bool complete_fenced_poweroff(VirtualMachine& vm, const std::string& identity,
             published_poweroff(*persisted, record);
             const auto before = record;
             record["poweroff_accounting"]["phase"] = "VM_PUBLISHED";
-            save(vm, before, record, false);
+            save_poweroff(vm, before, record);
             phase = "VM_PUBLISHED";
         }
         require(phase == "VM_PUBLISHED" || phase == "PLAN_RECONCILED",
@@ -1061,17 +1092,21 @@ bool acknowledge_fenced_poweroff(VirtualMachine& vm, const std::string& identity
         {
             const auto before = record;
             record["poweroff_accounting"]["phase"] = "PLAN_RECONCILED";
-            save(vm, before, record, false);
+            save_poweroff(vm, before, record);
         }
         // PLAN_RECONCILED proves that the original decrement, VM publication,
         // plan outcome and move journal are durable. A crash after either
         // receipt removal must not revisit the plan or decrement quota again.
         // Owner locks are acquired here without the low material guard.
-        require(Quotas::retire_running_release(vm.get_uid(), vm.get_gid(), identity),
-                "Original quota receipt retirement remains unresolved");
+        {
+            one_drs_admission::PoweroffWriteScope original(vm, identity, record.dump(),
+                one_drs_admission::PoweroffWriteScope::Mode::QUOTA_RETIREMENT);
+            require(Quotas::retire_running_release(vm.get_uid(), vm.get_gid(), identity),
+                    "Original quota receipt retirement remains unresolved");
+        }
         const auto before = record;
         record["poweroff_accounting"]["phase"] = "COMPLETE";
-        save(vm, before, record, false);
+        save_poweroff(vm, before, record);
         error.clear(); return true;
     }
     catch (const std::exception& e) { error = e.what(); return false; }
@@ -1281,7 +1316,7 @@ Result reconcile_fenced_attempt(VirtualMachine& vm, const wire::Proof& claim,
         if (stopping && record.contains("poweroff_closure"))
         {
             original_poweroff(vm, record);
-            retire_poweroff_request(vm);
+            retire_poweroff_request(vm, record);
             error.clear(); return PRESENT;
         }
         const auto before = record;
@@ -1344,8 +1379,8 @@ Result reconcile_fenced_attempt(VirtualMachine& vm, const wire::Proof& claim,
             // Validate all predecessor evidence before the single custody CAS.
             // A restart resumes this exact native intent without renewing proof
             // or issuing another physical command, driver reply or guest start.
-            save(vm, before, record, false);
-            retire_poweroff_request(vm);
+            save_poweroff(vm, before, record);
+            retire_poweroff_request(vm, record);
             error.clear(); return PRESENT;
         }
         if (text(a, "phase") != "FENCED")

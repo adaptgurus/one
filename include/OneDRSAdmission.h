@@ -95,6 +95,42 @@ private:
 int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
           const std::string& native_xml, int seq = -1);
 int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& writer);
+// Native-only, scoped to the original, validated physical power-off closure.
+// Only existing VM/History rows of that exact incarnation may be updated.
+class PoweroffWriteScope
+{
+public:
+    enum class Mode { REQUEST_RETIREMENT, VM_PUBLICATION, QUOTA_RELEASE, QUOTA_RETIREMENT };
+    PoweroffWriteScope(const VirtualMachine& vm, const std::string& identity,
+                       const std::string& custody, Mode mode, long long closed_at = 0);
+    ~PoweroffWriteScope();
+    PoweroffWriteScope(const PoweroffWriteScope&) = delete;
+    PoweroffWriteScope& operator=(const PoweroffWriteScope&) = delete;
+    int vm_id() const { return id; }
+    long long vm_stime() const { return stamp; }
+    int history_sequence() const { return sequence; }
+    const std::string& closure() const { return identity; }
+    const std::string& expected_custody() const { return custody; }
+    Mode mode() const { return operation; }
+    long long closed_at() const { return closure_time; }
+private:
+    const PoweroffWriteScope* previous;
+    int id, sequence;
+    long long stamp;
+    std::string identity, custody;
+    Mode operation;
+    long long closure_time;
+};
+
+// Quota callers already own the locked user/group row and its exact receipt
+// mutation. No generic SQL caller can choose an arbitrary recovery row.
+int write_poweroff_quota(SqlDB* db, std::ostringstream& sql, const std::string& table,
+                         int oid, const std::string& expected, const std::string& body,
+                         const std::string& identity);
+bool persist_poweroff_custody(const VirtualMachine& vm, const std::string& expected,
+                              const std::string& body, const std::string& identity,
+                              std::string& error);
+
 
 // Activate only after bootstrap and native pools exist, before admitting work.
 void enable(SqlDB* db);
@@ -102,6 +138,10 @@ void enable(SqlDB* db);
 // ENABLED is not an unprotected grant. OK means YES; UNPROTECTED means NO.
 int protection_policy(ObjectXML& cluster, std::string& error);
 int capture_start(std::string& epoch, std::string& error);
+// Existing physical power-off completion is not new placement admission.
+// Allow the exact retained action to be closed without first erasing its busy
+// marker. Caller holds the VM lock, fence authority and material guard.
+int capture_terminal_poweroff(const VirtualMachine& vm, std::string& error);
 int bind_input(const std::string& mode, int resource_id, const std::string& epoch,
                const std::string& native_input, InputBinding& binding, std::string& error,
                const std::string& automation_qualification_sha256 = "");

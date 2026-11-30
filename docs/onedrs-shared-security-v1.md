@@ -472,3 +472,46 @@ current source enrollment must be established for the actual infrastructure.
 The observed nested lab hosts, general-purpose subnet NFS export and existing
 runtime do not provide those qualifications. The code must not be enabled with
 invented receipts or by relaxing the refusal paths.
+
+## R22 isolated physical power-off material writes
+
+The existing replicated material-admission record now supports one optional
+canonical EXACT_WRITE intent. Only the original physical power-off continuation
+may create it, from a coherent STABLE material epoch. The intent binds the
+closure identity, a whitelisted existing custody/VM/History/user-quota/group-quota
+row identity, and SHA-256 of its complete original and intended row bytes. The
+previous admission record is compared byte-for-byte. The intent is replicated
+and read back before issuing the native canonical update. The update is itself
+conditional on both the original row bytes and the exact persisted intent at
+SQL application time. The epoch acknowledgement likewise compares the original
+intent. A late former-leader write cannot consume a removed intent.
+
+No second material write is permitted inside an unresolved isolated write.
+The leader/process-change or exact-intent reconciliation path first commits a
+replicated ordering barrier and re-reads the record. Only the exact original
+or intended row hash allows a new STABLE epoch, with any old lease invalidated.
+A missing row, third row hash, unknown ordering, malformed marker, or unrelated
+ambiguous mutation remains quarantined. The next attempt must reload the
+native objects; quota writes also compare the exact original custody body.
+The VM/History publication path checks incarnation, lifecycle, original
+driver tombstone and allowed field changes so a stale active snapshot cannot
+undo a committed power-off. No recovery path issues a second driver command,
+repeats a receipt-backed decrement, or creates physical authority.
+
+Terminal SHUTDOWN_POWEROFF reconciliation may proceed under the matching old
+action marker, without acquiring a placement lease. Another action, unsettled
+capacity or cleanup, an unqualified shared-state profile, or changed history
+remains held. Even a nonselected shutdown request cannot fall through into
+restart placement. Request retirement reconciles both original History and VM
+rows; QUOTAS_APPLIED resumes the later publication instead of reverting it.
+
+Upgrade boundary: all native writers must use this version before enabling
+this continuation. An older writer cannot interpret the optional marker.
+The pre-existing general-purpose material guard retains its conservative
+UNKNOWN behavior; this is not a generic repair for arbitrary old SQL or
+unrelated fence-registration/plan persistence ambiguity. R19/R20/R21 closures
+without an exact intent do not acquire invented evidence retroactively.
+The current source-only delivery has not been compiled, fault-injected,
+database-backend tested, packaged or deployed. Validate exact SQL predicates
+and log ordering on supported SQLite and MariaDB/MySQL versions, both solo
+and HA, before promotion; repeat all physical custody and owner-lock checks.

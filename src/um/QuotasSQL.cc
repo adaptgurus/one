@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "QuotasSQL.h"
+#include "OneDRSAdmission.h"
 #include "Nebula.h"
 
 #include "ObjectXML.h"
@@ -39,6 +40,7 @@ bool QuotasSQL::stage_running_release(const string& id, Template* tmpl)
     if (has_running_release(id)) return true;
     if (running_releases.size() >= MAX_RUNNING_RELEASES || !release_running(tmpl)) return false;
     running_releases.insert(id);
+    exact_release_write = id;
     return true;
 }
 
@@ -98,6 +100,7 @@ int QuotasSQL::select(SqlDB * db)
     int             rc;
 
     previous_body.clear();
+    exact_release_write.clear();
     running_releases.clear();
     set_callback(static_cast<Callbackable::Callback>(&QuotasSQL::select_cb));
 
@@ -170,7 +173,11 @@ int QuotasSQL::insert_replace(SqlDB *db, bool replace, string& error_str)
             << oid << ",'" << escaped << "')";
     }
     db->free_str(escaped);
-    if (db->exec_wr(oss) != 0) return -1;
+    const int write_rc = exact_release_write.empty() ? db->exec_wr(oss) :
+        (replace && !previous_body.empty() ?
+            one_drs_admission::write_poweroff_quota(db, oss, table(), oid,
+                previous_body, xml_quota, exact_release_write) : -1);
+    if (write_rc != 0) return -1;
     // UPDATE can match no rows and still report SQL success. Verify the
     // committed complete XML before acknowledging this owner's mutation.
     ostringstream read;
@@ -187,6 +194,7 @@ int QuotasSQL::insert_replace(SqlDB *db, bool replace, string& error_str)
         return -1;
     }
     previous_body = actual;
+    exact_release_write.clear();
     return 0;
 }
 

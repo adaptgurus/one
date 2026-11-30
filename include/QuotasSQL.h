@@ -33,7 +33,11 @@ public:
     bool durable_row() const { return !previous_body.empty(); }
     bool stage_running_release(const std::string& id, Template* tmpl);
     bool forget_running_release(const std::string& id)
-    { return running_releases.erase(id) != 0; }
+    {
+        if (running_releases.erase(id) == 0) return false;
+        exact_release_write = id;
+        return true;
+    }
     int set(Template* tmpl, std::string& error)
     {
         if (pending_running_releases())
@@ -111,6 +115,7 @@ private:
      */
     int oid;
     std::string previous_body;
+    std::string exact_release_write;
     std::set<std::string> running_releases;
 
     /**
