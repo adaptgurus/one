@@ -227,7 +227,13 @@ def main():
             ('fallback_marker_refused', 'fallback-marker-refused'),
             ('compound_invalidation', 'compound-invalidation'),
             ('compound_finish_cas', 'compound-finish-cas'),
-            ('raw_plan_guard', 'raw-plan-guard')]
+            ('raw_plan_guard', 'raw-plan-guard'),
+            ('compound_open_refused', 'compound-open-refused'),
+            ('compound_open_ack', 'compound-open-ack'),
+            ('compound_close_refused', 'compound-close-refused'),
+            ('compound_close_ack', 'compound-close-ack'),
+            ('compound_open_restart', 'compound-open-restart'),
+            ('compound_boundary_restart', 'compound-open-restart')]
         for index, (mode, database) in enumerate(cases):
             path = out / (database + '.sqlite')
             run(str(index).zfill(2) + '-' + mode, [str(binary), mode, str(path)], 45)

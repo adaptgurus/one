@@ -29,7 +29,8 @@ class ObservedDB : public SqliteDB
 {
 public:
     explicit ObservedDB(const std::string& path):SqliteDB(path,1000){}
-    int writes=0,hot_inserts=0,archive_inserts=0,hot_updates=0;
+    int writes=0,hot_inserts=0,archive_inserts=0,hot_updates=0,quota_writes=0;
+    bool lose_compound_open_ack=false,lose_compound_close_ack=false;
     bool lose_hot_ack=false,lose_archive_read=false,read_fault=false,lose_operator_ack=false,lose_custody_ack=false;
     int exec_wr(std::ostringstream& cmd) override
     {
@@ -40,9 +41,19 @@ public:
             const bool archive=move&&sql.find("_NONCE_")!=std::string::npos;
             const bool insert=sql.rfind("INSERT INTO",0)==0;
             ++writes;
+            if(sql.rfind("INSERT INTO user_quotas",0)==0)++quota_writes;
+            const bool state_update=sql.rfind("UPDATE system_attributes SET body='",0)==0 &&
+                sql.find("WHERE name='ONE_DRS_MATERIAL_ADMISSION_V1'")!=std::string::npos;
+            const auto proposed=state_update ? sql.substr(0,sql.find(" WHERE name=")) : "";
             if(move&&insert){if(archive)++archive_inserts;else ++hot_inserts;}
             if(move&&!archive&&sql.rfind("UPDATE",0)==0)++hot_updates;
             const int rc=SqliteDB::exec_wr(cmd);
+            if(rc==0&&lose_compound_open_ack&&state_update&&
+               proposed.find("<PHASE>UPDATING</PHASE>")!=std::string::npos)
+            {lose_compound_open_ack=false;return -1;}
+            if(rc==0&&lose_compound_close_ack&&state_update&&
+               proposed.find("<PHASE>STABLE</PHASE>")!=std::string::npos)
+            {lose_compound_close_ack=false;return -1;}
             if(rc==0&&archive&&lose_archive_read){read_fault=true;lose_archive_read=false;}
             if(rc==0&&move&&!archive&&lose_hot_ack){lose_hot_ack=false;return -1;}
             if(rc==0&&lose_operator_ack&&sql.find("ONE_DRS_OPERATOR_PUBLICATIONS_V1")!=std::string::npos&&
@@ -176,7 +187,7 @@ try
     {
         check(opening==one_drs_admission::STALE,"a new process must reload after native reconciliation");
         const int reopened=one_drs_admission::capture_start(epoch,error);
-        if(mode=="unrelated_fallback_restart")
+        if(mode=="unrelated_fallback_restart"||mode=="compound_boundary_restart")
         {
             check(reopened==one_drs_admission::STALE,"restart retains the unrelated material hold");
             const auto persisted=state_body();
@@ -349,6 +360,42 @@ try
         check(!journal.erase(operator_sample().nonce,error),"stale operator writer is refused before it can erase newer canonical bytes");
         check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==changed,"newer original journal bytes survive stale CAS refusal");
         check(!one_drs_admission::persist_operator_journal(original,"<QUOTAS/>"),"typed operator persistence refuses a foreign record root");
+    }
+    else if(mode=="compound_open_refused"||mode=="compound_open_ack"||
+            mode=="compound_open_restart"||mode=="compound_close_refused"||
+            mode=="compound_close_ack")
+    {
+        const bool opening=mode.find("compound_open_")==0;
+        const bool refused=mode.find("_refused")!=std::string::npos;
+        const bool restart=mode=="compound_open_restart";
+        if(refused)
+            reject_trigger(db,"UPDATE",std::string("NEW.name='ONE_DRS_MATERIAL_ADMISSION_V1' AND ")+
+                (opening ? "NEW.body LIKE '%<PHASE>UPDATING</PHASE>%'" :
+                 "OLD.body LIKE '%<PHASE>UPDATING</PHASE>%' AND NEW.body LIKE '%<PHASE>STABLE</PHASE>%'"));
+        else if(opening)db.lose_compound_open_ack=true;
+        else db.lose_compound_close_ack=true;
+        check(quota_write(db,7)!=0,"failed compound boundary never acknowledges original caller");
+        check(db.quota_writes==(opening?0:1),"first intent failure dispatches no material and close failure dispatches only original row");
+        check(one_drs_admission::test_poisoned(),"local boundary acknowledgement remains held");
+        const int prior=db.writes;
+        check(!one_drs_admission::read_only_snapshot_token(epoch),"unresolved boundary grants no review token");
+        check(db.writes==prior,"read-only snapshot does not retry a boundary");
+        if(refused)db.fixture_sql("DROP TRIGGER journal_fault");
+        if(restart)
+        {
+            check(state_body().find("<PHASE>UPDATING</PHASE>")!=std::string::npos,
+                  "original interrupted intent remains durable without local reconstruction");
+        }
+        else
+        {
+            check(one_drs_admission::capture_start(epoch,error)==one_drs_admission::STALE,
+                  "ordered acknowledgement reconciliation requires original object reload");
+            check(one_drs_admission::capture_start(epoch,error)==one_drs_admission::OK,
+                  "exact local before/after boundary becomes coherent");
+            check(!one_drs_admission::test_poisoned()&&token()!=initial,
+                  "reconciled boundary never reuses the old review token");
+            check(db.quota_writes==(opening?0:1),"reconciliation does not replay canonical material");
+        }
     }
     else if(mode=="compound_failure")
     {

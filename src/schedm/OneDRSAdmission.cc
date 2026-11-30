@@ -43,9 +43,14 @@ bool poisoned = false;
 // Set before attempting the replicated exact-intent write, so even an
 // unacknowledged marker that is not yet visible bars untracked material.
 bool exact_pending_local = false;
-// A single control-only STABLE -> STABLE state acknowledgement may be
-// ambiguous in the same process. Do not use this to clear material UNKNOWN.
+// Local exact acknowledgement custody. A control-only write is recoverable
+// between two STABLE states. The only additional recoverable boundaries are
+// the first intent before any material dispatch, and a successful compound
+// finish after every material write has been acknowledged. This is not a
+// generic historical UNKNOWN recovery record and is intentionally not
+// reconstructed from persisted cause text after a process restart.
 std::string control_before, control_after;
+bool control_compound_boundary = false;
 thread_local const PoweroffWriteScope* physical_poweroff = nullptr;
 thread_local const OperatorWriteScope* operator_publication = nullptr;
 thread_local const Context* active_context = nullptr;
@@ -285,6 +290,7 @@ bool save_state(const State& state, bool insert = false,
     {
         control_before = prior;
         control_after = body;
+        control_compound_boundary = false;
     }
     Bypass trusted_metadata;
     const int rc = database->exec_wr(sql);
@@ -293,7 +299,39 @@ bool save_state(const State& state, bool insert = false,
     const bool read = select_one(database, std::string("SELECT body FROM system_attributes WHERE name='") + RECORD + "'", actual, present);
     if (rc || !read || !present || actual != body || !same_term(state.term))
     { poisoned = true; return false; }
-    if (control_only) { control_before.clear(); control_after.clear(); }
+    if (control_only)
+    {
+        control_before.clear(); control_after.clear();
+        control_compound_boundary = false;
+    }
+    return true;
+}
+
+// Callers must hold the low guard. For opening, no material writer has
+// been invoked. For closing, all material writes and their readbacks were
+// acknowledged. A refused or lost acknowledgement is retained in memory
+// BEFORE the CAS is submitted; no other material dispatch may bypass it.
+bool save_compound_boundary(const State& proposed, const std::string& prior,
+                            bool opening)
+{
+    State original;
+    if (poisoned || exact_pending_local || !control_before.empty() ||
+        !original.from_xml(prior) || original.exact.present() ||
+        proposed.exact.present() || original.process != instance ||
+        proposed.process != instance || original.term != proposed.term ||
+        !same_term(original.term) ||
+        (opening ? (original.phase != "STABLE" || proposed.phase != "UPDATING") :
+                   (original.phase != "UPDATING" || proposed.phase != "STABLE")))
+    {
+        poisoned = true;
+        return false;
+    }
+    control_before = prior;
+    control_after = proposed.to_xml();
+    control_compound_boundary = true;
+    if (!save_state(proposed, false, prior)) return false;
+    control_before.clear(); control_after.clear();
+    control_compound_boundary = false;
     return true;
 }
 
@@ -400,14 +438,18 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
         // rule out a late control write. Reconcile that leader's actual state
         // below, including any material intent or unrelated UNKNOWN.
         control_before.clear(); control_after.clear();
+        control_compound_boundary = false;
         reload_required = true;
     }
     if (!control_before.empty())
     {
-        // Only a previously coherent control-only state write is eligible.
-        // Its exact prior or proposed bytes must survive the Raft barrier.
+        // Only the original local before/after bytes after the ordered
+        // barrier can prove a control-only or recoverable compound boundary.
+        // Never infer such a boundary from an arbitrary UPDATING/UNKNOWN row.
         const auto previous = state.to_xml();
-        if (!present || state.exact.present() || state.phase != "STABLE" ||
+        if (!present || state.exact.present() ||
+            (state.phase != "STABLE" &&
+             !(control_compound_boundary && state.phase == "UPDATING")) ||
             (previous != control_before && previous != control_after))
         {
             poisoned = true;
@@ -415,7 +457,10 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
             return STORAGE_ERROR;
         }
         state.process = instance; state.term = term; state.epoch = nonce();
-        state.cause = "CONTROL_ACK_RECONCILED_RELOAD_REQUIRED";
+        state.phase = "STABLE"; state.uncertainty = "NONE";
+        state.cause = control_compound_boundary ?
+            "COMPOUND_BOUNDARY_ACK_RECONCILED_RELOAD_REQUIRED" :
+            "CONTROL_ACK_RECONCILED_RELOAD_REQUIRED";
         if (state.lease_state != "NONE") state.lease_state = "INVALID";
         if (state.action_state != "NONE") state.action_state = "RECOVERY_REQUIRED";
         state.cleanup_forbidden = true;
@@ -426,6 +471,7 @@ int current(State& state, std::string& error, bool terminal_cleanup = false)
         if (!save_state(state, false, previous))
         { error = "Native control acknowledgement remains unresolved"; return STORAGE_ERROR; }
         control_before.clear(); control_after.clear();
+        control_compound_boundary = false;
         poisoned = false;
         reload_required = true;
     }
@@ -779,7 +825,8 @@ int MutationScope::finish(int rc)
         // Never replace an intervening intent or publish a successful outcome
         // after an unacknowledged nested control/material change.
         if (!impl->usable || exact_pending_local || !control_before.empty() ||
-            !save_state(impl->state, false, intent))
+            !(impl->failed ? save_state(impl->state, false, intent) :
+              save_compound_boundary(impl->state, intent, false)))
         {
             poisoned = true;
             impl->failed = true;
@@ -1039,7 +1086,7 @@ bool material_begin(const std::string& table, int oid, bool owned, bool cleanup_
         tx->state.epoch = nonce();
         tx->state.phase = "UPDATING";
         tx->state.cause = (owned ? "OWNED_TRANSITION:" : "MATERIAL_DRIFT:") + table + ':' + std::to_string(oid);
-        if (!sha(tx->state.epoch) || !save_state(tx->state, false, prior))
+        if (!sha(tx->state.epoch) || !save_compound_boundary(tx->state, prior, true))
         { tx->usable = false; tx->failed = true; return false; }
         tx->material = true;
     }
