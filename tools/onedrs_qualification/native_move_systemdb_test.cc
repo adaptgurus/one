@@ -122,7 +122,12 @@ try
     const std::string mode=argv[1],path=argv[2];
     const bool fresh=!std::filesystem::exists(path);
     ObservedDB db(path);
-    if(fresh)db.fixture_sql("CREATE TABLE system_attributes (name VARCHAR(128) PRIMARY KEY, body MEDIUMTEXT)");
+    if(fresh)
+    {
+        db.fixture_sql("CREATE TABLE system_attributes (name VARCHAR(128) PRIMARY KEY, body MEDIUMTEXT)");
+        db.fixture_sql("CREATE TABLE user_quotas (user_oid INTEGER PRIMARY KEY, body MEDIUMTEXT)");
+        db.fixture_sql("CREATE TABLE group_quotas (group_oid INTEGER PRIMARY KEY, body MEDIUMTEXT)");
+    }
     Nebula::instance().bind(&db);
     one_drs_admission::enable(&db);
     std::string error,epoch;
@@ -311,6 +316,19 @@ try
             material.finish(0);
         }
         Nebula::instance().set_test_realm("");
+        for(const auto table: {"user_quotas","group_quotas"})
+        {
+            const std::string body="<QUOTAS><ONEDRS_RUNNING_RELEASES><ID>"+std::string(64,'a')+
+                "</ID></ONEDRS_RUNNING_RELEASES></QUOTAS>";
+            db.fixture_sql(std::string("INSERT INTO ")+table+" VALUES(7,'"+body+"')");
+            {
+                one_drs_admission::MutationScope material;
+                check(material.ready()&&!one_drs_admission::legacy_admin_sql_allowed(error),
+                      "standalone quota receipt refuses arbitrary SQL even without realm or move custody");
+                material.finish(0);
+            }
+            db.fixture_sql(std::string("DELETE FROM ")+table);
+        }
         {Journal journal(42);check(journal.prepare(original,error),"original move custody is durable");}
         {
             one_drs_admission::MutationScope material;

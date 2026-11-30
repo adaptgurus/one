@@ -257,6 +257,8 @@ class OneDB
             return 0
         end
 
+        @backend.check_onedrs_repair_custody
+
         if ops[:verbose]
             pretty_print_db_version(db_version)
 
@@ -271,6 +273,8 @@ class OneDB
 
         begin
             timea = Time.now
+
+            @backend.check_onedrs_repair_custody
 
             # Delete indexes
             @backend.delete_idx db_version[:local_version]
@@ -344,6 +348,9 @@ class OneDB
             end
 
             -1
+        rescue OneDRSCustodyRefusal => e
+            warn e.message
+            return -1
         rescue Exception => e
             puts
             puts e.message
@@ -432,6 +439,7 @@ class OneDB
     end
 
     def fsck(ops)
+        dry = !!ops[:dry]
         ret = @backend.read_db_version
 
         if ops[:verbose]
@@ -443,17 +451,20 @@ class OneDB
 
         if File.exist? file
 
-            one_not_running() if ops[:dry].nil?
+            one_not_running() unless dry
 
             load(file)
             @backend.extend OneDBFsck
 
             @backend.check_db_version()
 
+            # Refusal before backup or the generic repair/rollback block.
+            @backend.check_onedrs_repair_custody unless dry
+
             ops[:backup] = @backend.bck_file if ops[:backup].nil?
 
             # FSCK will be executed, make DB backup
-            backup(ops[:backup], ops) if ops[:dry].nil?
+            backup(ops[:backup], ops) unless dry
 
             begin
                 puts "  > Running fsck" if ops[:verbose]
@@ -462,7 +473,7 @@ class OneDB
 
                 @backend.read_config
 
-                result = @backend.fsck(ops[:dry] || false)
+                result = @backend.fsck(dry)
 
                 if !result
                     raise "Error running fsck version #{ret[:version]}"
@@ -476,6 +487,9 @@ class OneDB
                 puts "  > Total time: #{"%0.02f" % (time1 - time0).to_s}s" if ops[:verbose]
 
                 return @backend.errors == 0 ? 0 : 1
+            rescue OneDRSCustodyRefusal => e
+                warn e.message
+                return -1
             rescue Exception => e
                 puts
                 puts e.message
@@ -487,7 +501,7 @@ class OneDB
 
                 ops[:force] = true
 
-                restore(ops[:backup], ops) if ops[:dry].nil?
+                restore(ops[:backup], ops) unless dry
 
                 return -1
             end
@@ -506,6 +520,7 @@ class OneDB
 
         if File.exist? file
 
+            @backend.check_onedrs_repair_custody
             load(file)
             @backend.extend OneDBPatch
 
@@ -526,6 +541,7 @@ class OneDB
 
                 time0 = Time.now
 
+                @backend.check_onedrs_repair_custody
                 result = @backend.patch(ops)
 
                 if !result
@@ -540,6 +556,9 @@ class OneDB
                 puts "  > Total time: #{"%0.02f" % (time1 - time0).to_s}s" if ops[:verbose]
 
                 return 0
+            rescue OneDRSCustodyRefusal => e
+                warn e.message
+                return -1
             rescue Exception => e
                 puts
                 puts e.message
@@ -583,12 +602,16 @@ class OneDB
             raise err_msg
         end
 
+        sqlite.backend.check_onedrs_repair_custody
+        @backend.check_onedrs_repair_custody
         backup(options[:backup], options)
 
         file = "#{RUBY_LIB_LOCATION}/onedb/sqlite2mysql.rb"
         load(file)
         @backend.extend Sqlite2MySQL
 
+        sqlite.backend.check_onedrs_repair_custody
+        @backend.check_onedrs_repair_custody
         @backend.convert(sqlite.backend.db)
 
         return 0

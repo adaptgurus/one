@@ -311,50 +311,6 @@ EOT
         end
     end
 
-    # Offline repair can rewrite History, plan inputs, host membership and
-    # quotas independently. Refuse before the first fix when original OneDRS
-    # custody exists; the ordinary fsck algorithm is not an authority to
-    # rebase historical proofs. Dry inspection remains available.
-    def check_onedrs_repair_custody
-        %w[user_quotas group_quotas].each do |table|
-            next unless @db.table_exists?(table.to_sym)
-
-            @db.fetch("SELECT 1 AS pending FROM #{table} WHERE body LIKE '%<ONEDRS_RUNNING_RELEASES>%' LIMIT 1").each do
-                raise 'OneDRS running-quota receipt exists; offline repair refused before any fix'
-            end
-        end
-        return unless @db.table_exists?(:system_attributes)
-
-        records = @db.fetch(
-            "SELECT name, body FROM system_attributes WHERE " \
-            "name = 'ONE_DRS_MATERIAL_ADMISSION_V1' OR " \
-            "name LIKE 'ONE_DRS_MOVE_V1_%' OR " \
-            "name LIKE 'ONE_DRS_SHARED_SECURITY_V1_%' OR " \
-            "name LIKE 'ONE_DRS_FENCED_RECOVERY_V1_%' OR " \
-            "name = 'ONE_DRS_OPERATOR_PUBLICATIONS_V1'"
-        )
-        records.each do |row|
-            if row[:name] != 'ONE_DRS_MATERIAL_ADMISSION_V1'
-                raise 'OneDRS immutable custody exists; use original native reconciliation before offline repair'
-            end
-
-            doc = Nokogiri::XML(row[:body].to_s) {|config| config.strict.nonet }
-            root = doc.root
-            unless !doc.internal_subset && root && root.name == 'ONE_DRS_ADMISSION_STATE' &&
-                   root.xpath('PHASE').length == 1 &&
-                   root.xpath('UNCERTAINTY').length == 1 &&
-                   root.xpath('LEASE/STATE').length == 1 &&
-                   root.xpath('LEASE/ACTION/STATE').length == 1 &&
-                   root.at_xpath('PHASE')&.text == 'STABLE' &&
-                   root.at_xpath('UNCERTAINTY')&.text == 'NONE' &&
-                   root.xpath('EXACT_WRITE').empty? &&
-                   %w[NONE INVALID COMPLETE].include?(root.at_xpath('LEASE/STATE')&.text) &&
-                   root.at_xpath('LEASE/ACTION/STATE')&.text == 'NONE'
-                raise 'OneDRS native material or action remains unresolved; offline repair refused'
-            end
-        end
-    end
-
     def fsck(dry = false)
         check_onedrs_repair_custody unless dry
 

@@ -47,7 +47,66 @@ class OneDBError < StandardError
 
 end
 
+# A custody refusal is not a failed repair and must never trigger rollback.
+class OneDRSCustodyRefusal < StandardError
+end
+
 class OneDBBacKEnd
+    # Generic database maintenance is not an authority to rebase native
+    # OneDRS evidence. Inspect retained custody before a destructive operation.
+    # Older schemas may lack these tables; a failed read is not proof of absence.
+    def check_onedrs_repair_custody
+        connect_db unless @db
+        tables = @db.tables.map(&:to_s)
+        %w[user_quotas group_quotas].each do |table|
+            next unless tables.include?(table)
+
+            @db.fetch("SELECT 1 AS pending FROM #{table} WHERE body IS NULL OR body LIKE '%ONEDRS_RUNNING_RELEASES%' LIMIT 1").each do
+                raise OneDRSCustodyRefusal, 'OneDRS running-quota receipt exists; generic database maintenance refused'
+            end
+        end
+        return unless tables.include?('system_attributes')
+
+        require 'nokogiri'
+
+        records = @db.fetch(
+            "SELECT name, body FROM system_attributes WHERE " \
+            "name = 'ONE_DRS_MATERIAL_ADMISSION_V1' OR " \
+            "name LIKE 'ONE_DRS_MOVE_V1_%' OR " \
+            "name LIKE 'ONE_DRS_SHARED_SECURITY_V1_%' OR " \
+            "name LIKE 'ONE_DRS_FENCED_RECOVERY_V1_%' OR " \
+            "name = 'ONE_DRS_OPERATOR_PUBLICATIONS_V1'"
+        )
+        records.each do |row|
+            if row[:name] != 'ONE_DRS_MATERIAL_ADMISSION_V1'
+                raise OneDRSCustodyRefusal, 'OneDRS immutable custody exists; use original native reconciliation before generic database maintenance'
+            end
+
+            doc = Nokogiri::XML(row[:body].to_s) {|config| config.strict.nonet }
+            root = doc.root
+            unless !doc.internal_subset && root && root.name == 'ONE_DRS_ADMISSION_STATE' &&
+                   root.xpath('VERSION').length == 1 &&
+                   root.at_xpath('VERSION')&.text == '2' &&
+                   root.xpath('PHASE').length == 1 &&
+                   root.xpath('UNCERTAINTY').length == 1 &&
+                   root.xpath('LEASE/STATE').length == 1 &&
+                   root.xpath('LEASE/ACTION/STATE').length == 1 &&
+                   root.xpath('LEASE/ACTION/CLEANUP/STATE').length == 1 &&
+                   %w[NONE COMPLETE].include?(root.at_xpath('LEASE/ACTION/CLEANUP/STATE')&.text) &&
+                   root.at_xpath('PHASE')&.text == 'STABLE' &&
+                   root.at_xpath('UNCERTAINTY')&.text == 'NONE' &&
+                   root.xpath('EXACT_WRITE').empty? &&
+                   %w[NONE INVALID COMPLETE].include?(root.at_xpath('LEASE/STATE')&.text) &&
+                   root.at_xpath('LEASE/ACTION/STATE')&.text == 'NONE'
+                raise OneDRSCustodyRefusal, 'OneDRS native material or action remains unresolved; generic database maintenance refused'
+            end
+        end
+    rescue OneDRSCustodyRefusal
+        raise
+    rescue StandardError, LoadError
+        raise OneDRSCustodyRefusal, 'Cannot establish absence of unresolved OneDRS custody; generic database maintenance refused'
+    end
+
 
     FEDERATED_TABLES = %w[group_pool user_pool acl zone_pool vdc_pool
                           marketplace_pool marketplaceapp_pool db_versioning]
@@ -372,6 +431,7 @@ class BackEndMySQL < OneDBBacKEnd
 
     def restore(bck_file, force=nil, federated=false)
         connect_db
+        check_onedrs_repair_custody
 
         if !federated && !force && db_exists?
             raise "MySQL database #{@db_name} at #{@server} exists," <<
@@ -547,6 +607,11 @@ class BackEndSQLite < OneDBBacKEnd
     end
 
     def restore(bck_file, force=nil, federated=false)
+        if File.exist?(@sqlite_file) || File.symlink?(@sqlite_file)
+            connect_db
+            check_onedrs_repair_custody
+        end
+
         if !federated
             if File.exist?(@sqlite_file) && !force
                 raise "File #{@sqlite_file} exists, use -f to overwrite."

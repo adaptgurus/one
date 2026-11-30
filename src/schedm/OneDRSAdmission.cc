@@ -2392,7 +2392,8 @@ bool legacy_admin_sql_allowed(std::string& error)
         !load_state(state, present) || !present ||
         state.to_xml() != tx->state.to_xml() || state.phase != "STABLE" ||
         state.exact.present() || state.lease_state == "ACTIVE" ||
-        state.action_state != "NONE" || !same_term(state.term))
+        state.action_state != "NONE" || state.uncertainty != "NONE" ||
+        (state.cleanup_state != "NONE" && state.cleanup_state != "COMPLETE") || !same_term(state.term))
     {
         error = "Original native admission or material custody is unresolved";
         return false;
@@ -2407,6 +2408,18 @@ bool legacy_admin_sql_allowed(std::string& error)
     {
         error = "Original OneDRS custody records exist or cannot be read; arbitrary live SQL is refused";
         return false;
+    }
+    for (const auto table : {"user_quotas", "group_quotas"})
+    {
+        count.clear();
+        observed = false;
+        if (!select_one(database, std::string("SELECT COUNT(*) FROM ") + table +
+            " WHERE body IS NULL OR body LIKE '%ONEDRS_RUNNING_RELEASES%'", count, observed) ||
+            !observed || count != "0")
+        {
+            error = "Original OneDRS quota receipts exist or cannot be read; arbitrary live SQL is refused";
+            return false;
+        }
     }
     error.clear();
     return true;
