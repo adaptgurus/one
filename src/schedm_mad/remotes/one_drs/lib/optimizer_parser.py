@@ -1738,26 +1738,6 @@ class OptimizerParser:
 
         return sys_storage, img_storage
 
-    def _build_dstores(self, vm_req, storage_map):
-        host_disks, share_ds = defaultdict(set), []
-        all_shared, _, host_ds = storage_map
-        for _ds_id in vm_req.datastores.id:
-            if _ds_id in host_ds:
-                host_ids = host_ds[_ds_id]
-                for host_id in host_ids:
-                    host_disks[host_id].add(0)
-            elif _ds_id in all_shared:
-                share_ds.append(_ds_id)
-        # TODO: Formulate the logic to decide whether shared or local
-        # datastores are allowed <MS 2025-08-25>.
-        # NOTE: Currently, the original logic is kept, which assumes
-        # allowing local (and forbidding shared) datastores if they are
-        # given in the VM requirements <MS 2025-08-25>.
-        host_disks_ = {
-            host_id: list(disk_ids) for host_id, disk_ids in host_disks.items()
-        }
-        return host_disks_, share_ds, bool(host_disks)
-
     def _build_disk_capacity(self, host):
         dstores = host.host_share.datastores
         used = dstores.used_disk

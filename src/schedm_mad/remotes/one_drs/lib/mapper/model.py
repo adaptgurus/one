@@ -18,7 +18,8 @@ class Allocation:
     nics: dict[int, int] = field(default_factory=dict)
 
 
-# TODO: Check if `.max_*` and `.total_*` are properly understood.
+# Capacity uses total usable capacity and current usage in the same units;
+# native parsing converts HostShare memory KiB to VM demand MiB.
 # @dataclass(frozen=True, slots=True)
 @dataclass(frozen=True)
 class Capacity:
@@ -207,8 +208,9 @@ class VMRequirements:
                     dstore_caps = host_caps[host_id].dstores
                     dstore_matches = []
                     for dstore_id in dstore_ids:
-                        dstore_cap = dstore_caps[dstore_id]
-                        if getattr(dstore_cap, var_name) >= req.size:
+                        dstore_cap = dstore_caps.get(dstore_id)
+                        if (dstore_cap is not None
+                                and getattr(dstore_cap, var_name) >= req.size):
                             dstore_matches.append(dstore_id)
                     if dstore_matches:
                         local_dstore_ids[host_id] = dstore_matches
@@ -217,7 +219,9 @@ class VMRequirements:
             shared_dstore_caps = {cap.id: cap for cap in dstore_capacities}
             shared_dstore_ids: list[int] = []
             for dstore_id in req.shared_dstore_ids:
-                shared_dstore_cap = shared_dstore_caps[dstore_id]
+                shared_dstore_cap = shared_dstore_caps.get(dstore_id)
+                if shared_dstore_cap is None:
+                    continue
                 # In PLACE, a rescheduled VM retaining this exact shared
                 # allocation needs no second disk copy. This is per-VM/per-
                 # requirement retention, never extra free space for new VMs.
@@ -263,7 +267,9 @@ class VMGroup:
                 if vm_req.id in self.vm_ids
             }
 
-        # TODO: Test filtering according to NIC requirements.
+        # Aggregate only group members. Pending group NICs constrain the
+        # common cluster; individual NIC assignment and IP counts stay in ILP.
+        vm_requirements = [req for req in vm_requirements if req.id in self.vm_ids]
         vm_ids = self.vm_ids
         memory = 0
         cpu_ratio = 0.0
@@ -287,13 +293,12 @@ class VMGroup:
             all_nic_matches += vm_req.nic_matches.values()
         group_req = VMRequirements(
             id=_MISSING_ID,
-            state=None,
+            state=(VMState.PENDING if all(req.state is VMState.PENDING
+                                         for req in vm_requirements) else None),
             memory=memory,
             cpu_ratio=cpu_ratio,
             pci_devices=pci_devices,
             host_ids=set.intersection(*all_host_ids) if all_host_ids else None,
-            # TODO: Check this logic.
-            share_vnets=all(vm_req.share_vnets for vm_req in vm_requirements),
             nic_matches=dict(enumerate(all_nic_matches))
         )
         matches = group_req.find_host_matches(
@@ -321,13 +326,6 @@ def _match_pci_device(
         and requirement.device_id in {pci_device.device_id, ''}
         and requirement.class_id in {pci_device.class_id, ''}
     )
-    # if requirement.vendor_id and requirement.vendor_id != capacity.vendor_id:
-    #     return False
-    # if requirement.device_id and requirement.device_id != capacity.device_id:
-    #     return False
-    # if requirement.class_id and requirement.class_id != capacity.class_id:
-    #     return False
-    # return True
 
 
 def _match_pci_devices(
@@ -396,33 +394,25 @@ def _find_host_matches(
     vnet_capacities: Collection[VNetCapacity],
     free: bool
 ) -> HostMatches:
-    # TODO: Consider if filtering by host ID and capacity is necessary.
+    # Retain native host/capacity eligibility before building decision variables.
     host_caps = {host_cap.id: host_cap for host_cap in host_capacities}
 
     if vm_requirements.state is VMState.PENDING:
-        # TODO: Consider additional filtering when shared VNets are not
-        # allowed.
-        # if not vm_requirements.share_vnets:
-        #     all_nic_matches: set[int] = set()
-        #     for vnet_ids in vm_requirements.nic_matches.values():
-        #         all_nic_matches |= set(vnet_ids)
-        #     if len(all_nic_matches) > len(vnet_capacities):
-        #         return HostMatches(hosts=[], pci_devices=[])
-
-        # Filter according to NICs. A VM can be allocated to a host only
-        # if the cluster of that host can support all NIC requirements.
-        # TODO: Test filtering according to NIC requirements.
-        # TODO: Consider using a similar approach for datastores when
-        # there is no appropriate shared storage.
+        # Each NIC must have an existing candidate in the chosen cluster.
+        # Distinct-VNet selection and shared IP capacity are enforced by the
+        # optimizer's per-NIC and per-VNet constraints.
         vnet_caps = {vnet_cap.id: vnet_cap for vnet_cap in vnet_capacities}
         cluster_ids: list[set[int]] = []
         for vnet_ids in vm_requirements.nic_matches.values():
             nic_cluster_ids: set[int] = set()
             for vnet_id in vnet_ids:
-                nic_cluster_ids |= set(vnet_caps[vnet_id].cluster_ids)
+                capacity = vnet_caps.get(vnet_id)
+                if capacity is not None:
+                    nic_cluster_ids |= set(capacity.cluster_ids)
             cluster_ids.append(nic_cluster_ids)
 
-        if cluster_ids and (common_ids := set.intersection(*cluster_ids)):
+        if cluster_ids:
+            common_ids = set.intersection(*cluster_ids)
             for id_, host_cap in tuple(host_caps.items()):
                 if host_cap.cluster_id not in common_ids:
                     del host_caps[id_]

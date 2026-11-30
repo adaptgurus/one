@@ -64,12 +64,13 @@ int main()
         check(initial != projection("host_pool", change(host, "<DRS_READY>YES", "<DRS_READY>NO")), "readiness loss is material");
         check(initial != projection("host_pool", change(host, "rack-a", "rack-b")), "owned failure domain is material");
         check(initial != projection("host_pool", change(host, "<VMS><ID>9", "<VMS><ID>10")), "native host membership is material");
-        const std::string vm = "<VM><ID>9</ID><UID>3</UID><GID>5</GID><STATE>3</STATE><LCM_STATE>3</LCM_STATE>"
+        const std::string vm = "<VM><ID>9</ID><STIME>1234</STIME><UID>3</UID><GID>5</GID><STATE>3</STATE><LCM_STATE>3</LCM_STATE>"
             "<MONITORING><CPU>20</CPU></MONITORING><TEMPLATE><CPU>1</CPU><MEMORY>128</MEMORY>"
             "<VMGROUP><VMGROUP_ID>4</VMGROUP_ID><ROLE>replica</ROLE></VMGROUP></TEMPLATE>"
             "<USER_TEMPLATE><SCHED_REQUIREMENTS>ID = 7</SCHED_REQUIREMENTS><SCHED_MESSAGE>old</SCHED_MESSAGE></USER_TEMPLATE>"
             "<HISTORY_RECORDS><HISTORY><SEQ>1</SEQ><HID>7</HID><DS_ID>100</DS_ID></HISTORY></HISTORY_RECORDS></VM>";
         const auto vm_initial = projection("vm_pool", vm);
+        check(vm_initial != projection("vm_pool", change(vm, "<STIME>1234", "<STIME>5678")), "original VM incarnation is material");
         check(vm_initial == projection("vm_pool", change(vm, "<MONITORING><CPU>20", "<MONITORING><CPU>90")), "soft VM monitoring is nonmaterial");
         check(vm_initial == projection("vm_pool", change(vm, "<SCHED_MESSAGE>old", "<SCHED_MESSAGE>new")), "scheduler log metadata is nonmaterial");
         check(vm_initial != projection("vm_pool", change(vm, "<TEMPLATE><CPU>1", "<TEMPLATE><CPU>3")), "VM requested CPU is material");

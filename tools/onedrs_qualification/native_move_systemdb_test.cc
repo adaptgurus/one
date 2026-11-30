@@ -1,6 +1,7 @@
 #include "Nebula.h"
 #include "OneDRSAdmission.h"
 #include "OneDRSMove.h"
+#include "OneDRSOperatorJournal.h"
 #include "NebulaUtil.h"
 #include "SqliteDB.h"
 #include <filesystem>
@@ -12,6 +13,7 @@
 namespace one_drs_admission
 {
 bool test_poisoned();
+bool test_custody(int, long long, const std::string&, const std::string&, std::string&);
 }
 using namespace one_drs_move;
 namespace
@@ -28,7 +30,7 @@ class ObservedDB : public SqliteDB
 public:
     explicit ObservedDB(const std::string& path):SqliteDB(path,1000){}
     int writes=0,hot_inserts=0,archive_inserts=0,hot_updates=0;
-    bool lose_hot_ack=false,lose_archive_read=false,read_fault=false;
+    bool lose_hot_ack=false,lose_archive_read=false,read_fault=false,lose_operator_ack=false,lose_custody_ack=false;
     int exec_wr(std::ostringstream& cmd) override
     {
         return one_drs_admission::raw_write(this,cmd,[&]
@@ -43,6 +45,12 @@ public:
             const int rc=SqliteDB::exec_wr(cmd);
             if(rc==0&&archive&&lose_archive_read){read_fault=true;lose_archive_read=false;}
             if(rc==0&&move&&!archive&&lose_hot_ack){lose_hot_ack=false;return -1;}
+            if(rc==0&&lose_operator_ack&&sql.find("ONE_DRS_OPERATOR_PUBLICATIONS_V1")!=std::string::npos&&
+               sql.rfind("INSERT INTO system_attributes(name,body) SELECT",0)==0)
+            {lose_operator_ack=false;return -1;}
+            if(rc==0&&lose_custody_ack&&sql.find("ONE_DRS_SHARED_SECURITY_V1_53_1800000000")!=std::string::npos&&
+               sql.rfind("INSERT INTO system_attributes(name,body) SELECT",0)==0)
+            {lose_custody_ack=false;return -1;}
             return rc;
         });
     }
@@ -56,6 +64,15 @@ public:
     {std::ostringstream sql(value);if(SqliteDB::exec_local_wr(sql)!=0)throw std::runtime_error("fixture SQL failed");}
 };
 
+one_drs_operator::Publication operator_sample()
+{
+    one_drs_operator::Publication p;
+    p.vm_id=53;p.group_id=23;p.actor_uid=12;p.authority=std::string(64,'1');
+    p.nonce=std::string(64,'2');p.action="VMGROUP_MEMBER_ADD";p.reason="Original operator's reviewed reason";p.role="app";
+    p.vm_before=std::string(64,'a');p.vm_after=std::string(64,'b');
+    p.group_before=std::string(64,'c');p.group_after=std::string(64,'d');
+    return p;
+}
 Record sample(int vid=42,const std::string& salt="original")
 {
     Record r;auto& s=r.snapshot;auto& q=r.request;
@@ -209,6 +226,74 @@ try
         {Journal journal(43);check(journal.ready()&&journal.prepare(sample(43,"fresh-review-after-fault"),error),"separate recovered process verifies archive before a newly reviewed claim");}
         check(prior.empty()?db.archive_inserts==1:db.archive_inserts==0,"recovery inserts only an absent archive and never rewrites a committed one");
         {Journal journal(43);check(journal.find(sample(43).request.nonce)->to_xml()==completed_archive(),"original archived receipt survives actual storage-fault recovery");}
+    }
+    else if(mode=="custody_first"||mode=="custody_lost_ack")
+    {
+        const std::string body=R"({"attempts":[],"schema":"onedrs.shared-security-record/v1","vm_id":53,"vm_stime":1800000000})";
+        db.lose_custody_ack=mode=="custody_lost_ack";
+        const bool saved=one_drs_admission::test_custody(53,1800000000,"",body,error);
+        check(saved==(mode=="custody_first"),"canonical JSON custody acknowledges only a certain native database write");
+        check(read("ONE_DRS_SHARED_SECURITY_V1_53_1800000000")==body,"canonical custody JSON is stored without the XML-only SystemDB validator");
+        if(saved)check(token()!=initial,"enrollment changes material and invalidates the earlier snapshot");
+        else check(one_drs_admission::test_poisoned(),"lost custody acknowledgement retains its exact recovery intent");
+    }
+    else if(mode=="custody_restart"||mode=="custody_lost_ack_restart")
+    {
+        const auto before=read("ONE_DRS_SHARED_SECURITY_V1_53_1800000000");
+        const std::string after=R"({"attempts":[],"schema":"onedrs.shared-security-record/v1","vm_id":53,"vm_stime":1800000000,"test_observation":1})";
+        check(!before.empty(),"restart preserves the exact original JSON custody row");
+        check(!one_drs_admission::test_custody(53,1800000000,"",after,error),"restarting custody cannot replace a previously enrolled original with another first insert");
+        check(one_drs_admission::test_custody(53,1800000000,before,after,error),"fresh exact original custody CAS can persist a subsequent observation");
+        check(read("ONE_DRS_SHARED_SECURITY_V1_53_1800000000")==after,"subsequent custody observation has exact durable bytes");
+    }
+    else if(mode=="operator_first")
+    {
+        check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1").empty(),"operator journal starts with genuine absence");
+        one_drs_operator::Journal journal;
+        check(journal.prepare(operator_sample(),error),"first operator prepare inserts an actual durable SystemDB row");
+        check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==journal.persisted_body(),"operator readback preserves the exact original journal bytes");
+        check(token()==initial,"operator metadata alone does not invalidate reviewed material");
+    }
+    else if(mode=="operator_restart"||mode=="operator_lost_ack_restart")
+    {
+        one_drs_operator::Journal journal;
+        const auto record=journal.for_vm(53);
+        check(record&&record->to_xml()==operator_sample().to_xml(),"restart reloads the exact original operator publication");
+        check(!journal.prepare(operator_sample(),error),"an existing original publication cannot be replayed");
+        check(journal.acknowledge(record->nonce,std::string(64,'3'),"Independent original row review",error),"reloaded journal accepts a distinct reviewed reconciliation acknowledgement");
+        check(token()==initial,"acknowledged operator metadata preserves this fresh native epoch");
+    }
+    else if(mode=="operator_insert_fail")
+    {
+        reject_trigger(db,"INSERT","NEW.name='ONE_DRS_OPERATOR_PUBLICATIONS_V1'");
+        one_drs_operator::Journal journal;
+        check(!journal.prepare(operator_sample(),error)&&!journal.ready(),"actual operator insert refusal never permits canonical membership writes");
+        check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1").empty()&&one_drs_admission::test_poisoned(),"failed operator insert remains absent behind its exact uncertain intent");
+    }
+    else if(mode=="operator_insert_restart")
+    {
+        db.fixture_sql("DROP TRIGGER journal_fault");
+        one_drs_operator::Journal journal;
+        check(journal.ready()&&journal.idle(53,23),"restart proves an uncommitted operator insert absent");
+        check(journal.prepare(operator_sample(),error),"new canonical owner can persist after absent-intent reconciliation");
+    }
+    else if(mode=="operator_lost_ack")
+    {
+        db.lose_operator_ack=true;
+        one_drs_operator::Journal journal;
+        check(!journal.prepare(operator_sample(),error)&&!journal.ready(),"committed operator insert with lost acknowledgement closes the caller");
+        check(!read("ONE_DRS_OPERATOR_PUBLICATIONS_V1").empty()&&one_drs_admission::test_poisoned(),"unacknowledged original operator record survives in real SQLite");
+    }
+    else if(mode=="operator_cas")
+    {
+        one_drs_operator::Journal journal;
+        check(journal.prepare(operator_sample(),error),"original operator intent exists before stale-writer check");
+        const auto original=journal.persisted_body();
+        const auto changed="<ONE_DRS_OPERATOR_PUBLICATIONS><VERSION>1</VERSION></ONE_DRS_OPERATOR_PUBLICATIONS>";
+        db.fixture_sql(std::string("UPDATE system_attributes SET body='")+changed+"' WHERE name='ONE_DRS_OPERATOR_PUBLICATIONS_V1'");
+        check(!journal.erase(operator_sample().nonce,error),"stale operator writer is refused before it can erase newer canonical bytes");
+        check(read("ONE_DRS_OPERATOR_PUBLICATIONS_V1")==changed,"newer original journal bytes survive stale CAS refusal");
+        check(!one_drs_admission::persist_operator_journal(original,"<QUOTAS/>"),"typed operator persistence refuses a foreign record root");
     }
     else if(mode=="legacy_guard")
     {

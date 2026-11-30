@@ -45,7 +45,7 @@ int main()
  std::string body;bool readable=true,writable=true,ambiguous=false;int writes=0;
  JournalBackend backend{
   [&](std::string& out){out=body;return readable;},
-  [&](const std::string& in){++writes;if(writable||ambiguous)body=in;return writable;}
+  [&](const std::string& expected,const std::string& in){++writes;if(body!=expected)return false;if(writable||ambiguous)body=in;return writable;}
  };
  {
   Journal journal(backend);check(journal.ready()&&journal.idle(53,23),"empty native journal has no active publication");
@@ -83,6 +83,17 @@ int main()
  body.clear();writable=false;ambiguous=false;
  {Journal journal(backend);check(!journal.prepare(p,error),"failed prepare stays unacknowledged");}
  check(body.empty(),"failed prepare did not invent durable authority");
+ writable=true;
+ {
+  Journal journal(backend);check(journal.prepare(p,error),"new reader persists the original absent journal");
+  const auto original=body;body="externally changed canonical row";
+  check(!journal.erase(p.nonce,error)&&body=="externally changed canonical row", "stale previous-body CAS cannot erase a changed journal");
+  body=original;
+ }
+ {
+  Journal journal(backend);check(journal.persisted_body()==body,"reloaded journal retains exact canonical bytes for row custody");
+  check(journal.erase(p.nonce,error),"fresh canonical previous-body CAS retires original acknowledged journal");
+ }
  std::cout<<"TOTAL "<<checks<<" PASS\n";return 0;
  }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

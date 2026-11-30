@@ -1,4 +1,5 @@
 #include "OneDRSOperatorJournal.h"
+#include "OneDRSAdmission.h"
 #include "Nebula.h"
 #include "ObjectXML.h"
 #include "NebulaUtil.h"
@@ -20,10 +21,8 @@ JournalBackend native_backend()
 {
     return {
         [](std::string& body) { body.clear(); return Nebula::instance().select_sys_attribute(RECORD,body)==0; },
-        [](const std::string& body) {
-            std::string error, actual;
-            const int rc=Nebula::instance().update_sys_attribute(RECORD,body,error);
-            return rc==0 && Nebula::instance().select_sys_attribute(RECORD,actual)==0 && actual==body;
+        [](const std::string& expected, const std::string& body) {
+            return one_drs_admission::persist_operator_journal(expected, body);
         }
     };
 }
@@ -99,6 +98,7 @@ Journal::Journal(JournalBackend b):lock(mutex),backend(std::move(b))
     }
     ObjectXML::free_nodes(nodes);
     valid=ok&&serialize(entries)==body;
+    if(valid) previous_body=body;
 }
 const Publication* Journal::for_group(int id) const
 { for(const auto& p:entries)if(p.group_id==id)return &p;return nullptr; }
@@ -113,7 +113,8 @@ bool Journal::idle(int vid,int gid) const
 bool Journal::save(std::string& error)
 {
     const auto body=serialize(entries);
-    if(!valid||!backend.write(body)){valid=false;error="Native membership journal persistence is unresolved";return false;}
+    if(!valid||!backend.write(previous_body,body)){valid=false;error="Native membership journal persistence is unresolved";return false;}
+    previous_body=body;
     return true;
 }
 bool Journal::prepare(const Publication& p,std::string& error)

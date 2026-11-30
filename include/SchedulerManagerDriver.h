@@ -89,9 +89,8 @@ protected:
     /* Driver Interface                                                       */
     /* ---------------------------------------------------------------------- */
     /**
-     *  TODO Sends a deploy request to the MAD: "DEPLOY ID XML_DRV_MSG"
-     *    @param oid the virtual machine id.
-     *    @param drv_msg xml data for the mad operation
+     *  Sends a native PLACE input to the scheduler MAD for the global plan.
+     *    @param msg complete native scheduler XML input
      */
     void place(const std::ostringstream& msg) const
     {
@@ -99,9 +98,9 @@ protected:
     }
 
     /**
-     *  TODO Sends a shutdown request to the MAD: "SHUTDOWN ID XML_DRV_MSG"
-     *    @param oid the virtual machine id.
-     *    @param drv_msg xml data for the mad operation
+     *  Sends a native OPTIMIZE input to the scheduler MAD for one cluster.
+     *    @param cluster_id original native cluster identity
+     *    @param msg complete native scheduler XML input
      */
     void optimize(const int cluster_id, const std::ostringstream& msg) const
     {
@@ -109,7 +108,7 @@ protected:
     }
 
     /**
-     *  TODO
+     *  Serializes and sends the typed scheduler protocol message.
      */
     void write_drv(SchedulerManagerMessages type,
                    const int id,

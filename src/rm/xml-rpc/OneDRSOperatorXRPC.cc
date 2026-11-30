@@ -648,12 +648,17 @@ public:
             string after;
             if(!vm_digest(*vm,after,att.resp_msg)||after!=record.vm_after||group->placement_sha256()!=record.group_after)
             {att.resp_msg="Reconstructed native publication differs from the durable approved delta";response(Request::ACTION,vid,att);return;}
-            // This is exact row reconciliation, not renewed reserve admission.
-            // Ordinary canonical interception keeps a pre-existing UNKNOWN
-            // reserve state poisoned; no plan Context or bypass is created.
+            // Each original row has its own durable intent. A reconciliation
+            // barrier forces a fresh object reload before any missing row can
+            // be written. No unrelated UNKNOWN state or old lease is cleared.
             one_drs_admission::MutationScope publication;
-            if((group_before&&groups->update(group.get())!=0)||(vm_before&&vmpool->update(vm.get())!=0))
-            {publication.finish(-1);att.resp_msg="Native membership reconciliation remains unresolved";response(Request::INTERNAL,vid,att);return;}
+            if (!publication.ready())
+            {publication.finish(0);att.resp_msg="Native membership authority requires fresh canonical readback";response(Request::INTERNAL,vid,att);return;}
+            {
+                one_drs_admission::OperatorWriteScope exact(*vm, gid, record.to_xml(), journal.persisted_body());
+                if((group_before&&groups->update(group.get())!=0)||(vm_before&&vmpool->update(vm.get())!=0))
+                {publication.finish(-1);att.resp_msg="Native membership reconciliation remains unresolved";response(Request::INTERNAL,vid,att);return;}
+            }
             auto actual_group=groups->get_ro(gid);auto actual_vm=vmpool->get_ro(vid);
             string actual_vm_sha;
             if(!actual_group||!actual_vm||actual_group->placement_sha256()!=record.group_after||
@@ -717,8 +722,16 @@ public:
         record.vm_before=expected;record.group_before=group_expected;record.group_after=group->placement_sha256();
         if(!vm_digest(*vm,record.vm_after,att.resp_msg)||!journal.prepare(record,att.resp_msg))
         {publication.finish(0);response(Request::INTERNAL,vid,att);return;}
-        if (groups->update(group.get()) != 0 || vmpool->update(vm.get()) != 0)
-        { publication.finish(-1); att.resp_msg = "Native membership publication is unresolved; reconcile native readback before any retry"; response(Request::INTERNAL, vid, att); return; }
+        {
+            one_drs_admission::OperatorWriteScope exact(*vm, gid, record.to_xml(), journal.persisted_body());
+            if (groups->update(group.get()) != 0 || vmpool->update(vm.get()) != 0)
+            { publication.finish(-1); att.resp_msg = "Native membership publication is unresolved; reconcile native readback before any retry"; response(Request::INTERNAL, vid, att); return; }
+        }
+        auto actual_group=groups->get_ro(gid);auto actual_vm=vmpool->get_ro(vid);
+        string actual_vm_sha;
+        if(!actual_group||!actual_vm||actual_group->placement_sha256()!=record.group_after||
+           !vm_digest(*actual_vm,actual_vm_sha,att.resp_msg)||actual_vm_sha!=record.vm_after)
+        {publication.finish(-1);att.resp_msg="Native membership rows do not match the recorded publication";response(Request::INTERNAL,vid,att);return;}
         if (publication.finish(0) != 0)
         { att.resp_msg = "Native membership epoch persistence is unresolved"; response(Request::INTERNAL, vid, att); return; }
         if(!journal.erase(nonce,att.resp_msg))

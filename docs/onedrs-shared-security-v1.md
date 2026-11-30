@@ -652,3 +652,26 @@ Uniform R25 native writers are required. Earlier writers do not understand
 the new intermediate phases. Arbitrary multi-row mutation ambiguity, old
 unproven dispatch intent, changed original custody and actual external
 authority/runtime/enrollment prerequisites remain fail-closed.
+
+## R26 typed JSON custody and recorded membership recovery
+
+Canonical shared-security JSON now persists through its typed generated-key
+LogDB path. The generic SystemDB insert/update writer validates XML and cannot
+store this JSON; passing the JSON through that writer prevented initial
+enrollment. Original-row and material-intent predicates now cover first
+insertion and subsequent custody transitions. Isolated custody writes retain
+an exact recovery intent. Existing compound native lifecycle writes retain
+their entire material scope and cannot be cleared by a one-row proof.
+
+The operator membership journal also has typed first-insert and exact
+previous-body update semantics. A prepared original publication authorizes
+only its recorded VMGroup and VM rows, each with an exact intent; both canonical
+after-images are read back before the journal is retired or reconciliation is
+acknowledged. Lost acknowledgement forces ordered recovery and fresh readback.
+Root VM STIME now participates in material identity. Uniform R26 writers and
+fresh reviews are required; old unresolved records keep their original custody.
+
+See [R26 source review](onedrs-source-review-r26.md) for the complete defect
+list, static verification, regression-source inventory, compatibility boundary
+and exact remaining source/external acceptance work. No compiler or tests were
+run and no package, runtime configuration or guest was changed in this phase.

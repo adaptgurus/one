@@ -4,6 +4,7 @@ from collections import defaultdict as ddict
 from collections.abc import Callable, Collection, Mapping
 from copy import deepcopy
 from itertools import chain, combinations
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 from pulp import (
@@ -12,7 +13,8 @@ from pulp import (
     LpMinimize as _MIN,
     LpProblem as Model,
     LpSenses as _SENSES,
-    LpSolutionOptimal as _OPTIMAL_STATUS,
+    LpSolutionOptimal as _OPTIMAL_SOLUTION,
+    LpStatusOptimal as _OPTIMAL_STATUS,
     LpSolver as Solver,
     LpStatus as _STATUS,
     LpVariable as Var,
@@ -36,12 +38,6 @@ from .model import (
     VMState,
     VNetCapacity,
 )
-
-# TODO: Consider using grouping instead of inverse matching for all
-# relations. It might be slower, but the code might be simpler.
-# TODO: Use `defaultdict` for grouping. Also, consider using it for
-# inverse matches.
-
 
 class ILPOptimizer(Mapper):
     __slots__ = (
@@ -164,7 +160,6 @@ class ILPOptimizer(Mapper):
         image_dstore_capacities: Collection[DStoreCapacity],
         vnet_capacities: Collection[VNetCapacity],
         criteria: Any,
-        # migrations: Optional[bool] = None,
         allowed_migrations: Optional[int] = None,
         allowed_host_migrations: Optional[int] = None,
         allowed_storage_migrations: Optional[int] = 0,
@@ -217,7 +212,6 @@ class ILPOptimizer(Mapper):
         all_waiting = all(
             vm_req.state in waiting_states for vm_req in vm_requirements
         )
-        # any_running = any(vm_req.state == 3 for vm_req in vm_requirements)
 
         # VM groups.
         # VM ID -> Affined VM group ID.
@@ -240,13 +234,20 @@ class ILPOptimizer(Mapper):
         self._failure_domain_spread = bool(failure_domain_spread)
         self._max_group_migrations = max_group_migrations
 
-        # Whether migrations are allowed.
-        # TODO: Add `migrations` as a parameter.
-        migrations = None
-        if migrations is None:
-            self._migrations = not all_waiting
-        else:
-            self._migrations = bool(migrations)
+        # Initial placement uses free capacity. Resident optimization uses
+        # total capacity; the explicit migration limits constrain movements.
+        self._migrations = not all_waiting
+        for name, limit in (("allowed_migrations", allowed_migrations),
+                            ("allowed_host_migrations", allowed_host_migrations),
+                            ("allowed_storage_migrations", allowed_storage_migrations),
+                            ("max_group_migrations", max_group_migrations)):
+            if limit is not None and (type(limit) is not int or limit < 0):
+                raise ValueError(name + " must be a nonnegative integer or None")
+        if migration_priority not in (None, "host", "storage"):
+            raise ValueError("migration_priority must be host, storage or None")
+        for req in vm_requirements:
+            if set(req.storage) - {0}:
+                raise ValueError("Native allocation requires a single system datastore (requirement 0)")
 
         # The number of allowed host migrations.
         self._n_migr_ub = allowed_host_migrations
@@ -267,10 +268,7 @@ class ILPOptimizer(Mapper):
 
         # Whether preemptive scheduling is allowed.
         if preemptive:
-            raise NotImplementedError(
-                "'preemptive' must be `False` because preemptive scheduling "
-                "is not supported at the moment"
-            )
+            raise ValueError("Native scheduling does not permit workload eviction")
         self._preemptive = bool(preemptive)
 
         # Whether to use a narrow problem definition (i.e. with free
@@ -279,7 +277,6 @@ class ILPOptimizer(Mapper):
             all_waiting
             and not preemptive
             and not self._migrations
-            # and self._ns_migr_ub == 0
         )
 
         # Host capacities.
@@ -340,6 +337,10 @@ class ILPOptimizer(Mapper):
         if not self._balance_constraints.keys() <= balanced_vars:
             names = self._balance_constraints.keys() - balanced_vars
             raise ValueError(f"'balance_constraints' {names} are not allowed")
+        for name, bound in self._balance_constraints.items():
+            if isinstance(bound, bool) or not isfinite(float(bound)) or float(bound) < 0:
+                raise ValueError("Balance bounds must be finite and nonnegative: " + name)
+            self._balance_constraints[name] = float(bound)
 
         # Mapping criteria.
         balance_criteria = {f'{name}_balance' for name in balanced_vars}
@@ -348,11 +349,19 @@ class ILPOptimizer(Mapper):
             for var_name, var_weight in criteria.items():
                 if var_name not in balance_criteria:
                     raise ValueError(f"'criteria' cannot be '{var_name}'")
-                self._criteria[var_name[:-8]] = float(var_weight)
-        elif criteria in balance_criteria:
+                weight = float(var_weight)
+                if isinstance(var_weight, bool) or not isfinite(weight) or weight < 0:
+                    raise ValueError("Objective weights must be finite and nonnegative")
+                if weight > 0:
+                    self._criteria[var_name[:-8]] = weight
+            if not self._criteria or not isfinite(sum(self._criteria.values())):
+                raise ValueError("Balance objective requires a finite positive total weight")
+        elif isinstance(criteria, str) and criteria in balance_criteria:
             self._criteria = {criteria[:-8]: 1.0}
-        else:
+        elif criteria in ("pack", "migration_count"):
             self._criteria = criteria
+        else:
+            raise ValueError("Unknown native scheduling objective")
 
         # Model.
         name = kwargs.pop('name', 'opennebula-scheduling-problem')
@@ -551,23 +560,15 @@ class ILPOptimizer(Mapper):
             for vm_id in self._curr_alloc:
                 x_pend[vm_id, -1] = 0.0
 
-        # TODO: If there is no cluster storage for a VM and that VM also
-        # cannot use any local datastore of a host, then
-        # `x_next[vm_id, host_id]` should be `0.0`. If there is no
-        # storage of a VM at all, then `x_pend[vm_id, -1]` should be
-        # `1.0`. This might be especially problematic to implement for
-        # affined VM groups.
-
-        # TODO: If there is no image storage for a pending VM to start,
-        # then `x_pend[vm_id, -1]` should be `1.0`. Consider affined VM
-        # groups carefully.
+        # Storage equalities and image-cluster exclusions below force missing
+        # storage to remain pending, including a whole initially affined group.
+        # Never replace the fixed zero for an already allocated resident.
 
         for vm_id, host_caps in vm_host_matches.items():
             if not host_caps:
-                # TODO: In this case, the check
-                # `x_pend.get(no_alloc) == 0.0` should be done. If
-                # `True`, it is certain that the problem is infeasible.
-                x_pend[vm_id, -1] = 1.0
+                # An unmatched resident makes the model infeasible; it cannot
+                # silently become pending when preemption is disabled.
+                x_pend.setdefault((vm_id, -1), 1.0)
                 continue
             if (
                 (vmg_id := affined_vms.get(vm_id)) is not None
@@ -617,8 +618,6 @@ class ILPOptimizer(Mapper):
             req_id = dstore_match.requirement
             if not vm_host_matches[vm_id]:
                 continue
-            # if self._vm_reqs[vm_id].storage[req_id].size == 0:
-            #     continue
             if keep_shared_dstore and (vm_id, req_id) in used_shared_dstores:
                 dstore_id = used_shared_dstores[vm_id, req_id]
                 if dstore_id in set(dstore_match.shared_dstores):
@@ -640,6 +639,8 @@ class ILPOptimizer(Mapper):
                 continue
             for nic_id, nic_matches in vm_req.nic_matches.items():
                 for vnet_id in nic_matches:
+                    if vnet_id not in self._vnet_caps:
+                        continue
                     vnet_match_idx = (vm_id, nic_id, vnet_id)
                     x_name = f'x_vnet_{vm_id}_{nic_id}_{vnet_id}'
                     x_vnet[vnet_match_idx] = Var(name=x_name, cat="Binary")
@@ -677,11 +678,9 @@ class ILPOptimizer(Mapper):
             all_host_ids = [host_cap.id for host_cap in host_caps]
             all_host_ids.append(-1)
             x_sum = sum_([x_all[vm_id, host_id] for host_id in all_host_ids])
-            # It can happen that `x_sum` is a constant. In such a case,
-            # (i.e. when `x_sum.expr` is an empty `dict`), no constraint
-            # is added.
-            if len(x_sum):
-                model += (x_sum == 1, f"vm_{vm_id}_to_exactly_one_host")
+            # Keep constant constraints too: an unmatched nonpreemptible
+            # resident has sum zero and must make the model infeasible.
+            model += (x_sum == 1, f"vm_{vm_id}_to_exactly_one_host")
 
         # The RAM demanded by all VMs allocated to a host cannot exceed
         # the RAM of that host.
@@ -791,12 +790,10 @@ class ILPOptimizer(Mapper):
                         )
 
         # Grouping `z`-variables.
-        # TODO: Consider using `itertools.groupby`.
         z_req: dict[tuple[int, int], LinExpr] = {}
         z_pcid: dict[tuple[int, str], LinExpr] = {}
         for (vm_id, req_idx, host_id, pcid_address), z_var in z.items():
             # Grouping by VM requirements.
-            # TODO: Reconsider the application of `dict.setdefault`.
             req_sum = z_req.setdefault((vm_id, req_idx), LinExpr())
             req_sum += z_var
             # Grouping by PCI device addresses.
@@ -878,8 +875,8 @@ class ILPOptimizer(Mapper):
                     xs_dstore_req[vm_id, req_id] = LinExpr()
 
         # A VM can use exactly one datastore for each storage
-        # requirement if it is allocated.
-        # TODO: Check what happens if a VM is left pending.
+        # requirement if it is allocated. A pending VM selects no storage;
+        # an empty match set forces pending or proves resident infeasibility.
         for (vm_id, req_id), req_sum in xs_dstore_req.items():
             model += (
                 req_sum == 1 - x_pend[vm_id, -1],
@@ -947,7 +944,6 @@ class ILPOptimizer(Mapper):
         x_vnet_share: ddict[tuple[int, int], LinExpr] = ddict(LinExpr)
         for (vm_id, nic_id, vnet_id), x_vnet_var in self._x_vnet.items():
             # Grouping by VM requirements.
-            # TODO: Reconsider the application of `dict.setdefault`.
             req_sum = x_vnet_req.setdefault((vm_id, nic_id), LinExpr())
             req_sum += x_vnet_var
             # Grouping by VNet IDs.
@@ -955,7 +951,14 @@ class ILPOptimizer(Mapper):
             vnet_id_sum += x_vnet_var
             # Grouping by VMs and VNets if shared VNets are not allowed.
             if not all_vm_reqs[vm_id].share_vnets:
-                x_vnet_share[vm_id, vnet_id] += x_vnet_var 
+                x_vnet_share[vm_id, vnet_id] += x_vnet_var
+
+        # Every declared NIC needs a constraint, even if no candidate exists.
+        # Missing inventory must not turn an empty sum into an omitted NIC.
+        for vm_id, vm_req in all_vm_reqs.items():
+            if vm_req.state is VMState.PENDING:
+                for nic_id in vm_req.nic_matches:
+                    x_vnet_req.setdefault((vm_id, nic_id), LinExpr())
 
         # One NIC requirement of a VM can correspond to exactly one
         # VNet.
@@ -978,7 +981,7 @@ class ILPOptimizer(Mapper):
         # `x_vnet_share` is an empty `defaultdict`.
         for (vm_id, vnet_id), vnet_share_sum in x_vnet_share.items():
             model += (
-                vnet_share_sum == 1 - x_pend[vm_id, -1],
+                vnet_share_sum <= 1 - x_pend[vm_id, -1],
                 f"vm_{vm_id}_vnet_{vnet_id}_1_requirement_constraint"
             )
 
@@ -989,7 +992,6 @@ class ILPOptimizer(Mapper):
         x_cluster: dict[tuple[int, int], LinExpr] = {}
         for vm_id, host_caps in vm_host_matches.items():
             for host_cap in host_caps:
-                # TODO: Reconsider the application of `dict.setdefault`.
                 alloc = (vm_id, host_cap.cluster_id)
                 if alloc not in x_cluster:
                     x_cluster[alloc] = LinExpr()
@@ -999,7 +1001,6 @@ class ILPOptimizer(Mapper):
         # datastore only if that VM is allocated to a host that is a
         # part of a cluster which corresponds to that datastore.
         for (vm_id, req_id, dstore_id), xs_var in xs_next_shared.items():
-            # TODO: Try to make this more efficient.
             x_cluster_sum = LinExpr()
             for cluster_id in all_dstore_caps[dstore_id].cluster_ids:
                 if (alloc := (vm_id, cluster_id)) in x_cluster:
@@ -1018,7 +1019,10 @@ class ILPOptimizer(Mapper):
                 continue
             all_cluster_ids: list[set[int]] = []
             for dstore_id in vm_req.image_storage:
-                cluster_ids = set(img_dstore_caps[dstore_id].cluster_ids)
+                capacity = img_dstore_caps.get(dstore_id)
+                # An absent image datastore has no eligible cluster, even
+                # for a zero-byte reference; never guess that it is available.
+                cluster_ids = set(capacity.cluster_ids) if capacity is not None else set()
                 all_cluster_ids.append(cluster_ids)
             if all_cluster_ids:
                 vm_cluster_matches[vm_id] = set.intersection(*all_cluster_ids)
@@ -1121,7 +1125,6 @@ class ILPOptimizer(Mapper):
 
     def _create_expressions(self) -> None:
         # Migration-related expressions.
-        # TODO: Make this code conditional, if migrations are allowed.
         prev_alloc = self._curr_alloc
         vm_host_matches = self._vm_host_matches
         x_next = self._x_next
@@ -1146,7 +1149,6 @@ class ILPOptimizer(Mapper):
                 vm_n_migr += migr
 
         # VM migrations across datastores.
-        # TODO: Try to optimize this part.
         # VMs that can migrate from one local datastore to another are
         # the VMs that are both:
         # 1. Currently allocated
@@ -1160,8 +1162,6 @@ class ILPOptimizer(Mapper):
         for ls_idx, xs_var in self._xs_next_local.items():
             vm_id, req_id, host_id, dstore_id = ls_idx
             req_idx = (vm_id, req_id)
-            # ls_alloc = (host_id, dstore_id)
-            # if used_local_dstores.get(req_idx) in {None, ls_alloc}:
             if (
                 (ls_alloc := used_local_dstores.get(req_idx)) is None
                 or ls_alloc[1] == dstore_id
@@ -1169,11 +1169,9 @@ class ILPOptimizer(Mapper):
                 # Filtering out non-allocated VM requirements and the
                 # currently-used host local datastore from the potential
                 # migration options.
-                # TODO: Decide if a migration to another host and its
-                # datastore with the same ID as the current datastore
-                # will count as a datastore migration, in addition to
-                # being counted as a host migration. Consider how that
-                # impacts penalization.
+                # Native local disk identity is host-relative. Moving to
+                # another host with the same local index is one host migration,
+                # not an additional independent datastore migration.
                 continue
             xs_migr[ls_idx] = xs_var
             if req_idx not in ns_migr:
@@ -1266,7 +1264,9 @@ class ILPOptimizer(Mapper):
         self._balance[name] = max_dstore_load
         self._benefit_loads[name] = []
 
-        # TODO: Consider NaN disk usage values.
+        for vm_req in all_vm_reqs.values():
+            if not isfinite(vm_req.disk_usage) or vm_req.disk_usage < 0:
+                raise ValueError("Disk balance requires finite nonnegative usage for every VM")
         # NOTE: Similar code already exists in `self._add_constraints`.
         # Grouping by hosts and their local datastores.
         local_dstore_usage: ddict[tuple[int, int], LinExpr] = ddict(LinExpr)
@@ -1287,6 +1287,8 @@ class ILPOptimizer(Mapper):
         # NOTE: Currently, disk usage is not suitable for the initial
         # placement.
         total = sum(vm_req.disk_usage for vm_req in all_vm_reqs.values())
+        if not isfinite(total):
+            raise ValueError("Disk balance total usage is not finite")
         if total != 0.0:
             for (host_id, dstore_id), usage_sum in local_dstore_usage.items():
                 self._benefit_loads[name].append(usage_sum / total)
@@ -1330,6 +1332,15 @@ class ILPOptimizer(Mapper):
 
         var_sum: dict[int, LinExpr] = {}
         for host_id, vm_reqs in self._host_vm_matches.items():
+            capacity = getattr(host_caps[host_id], var_name)
+            if capacity is None or not isfinite(capacity.total) or capacity.total < 0:
+                raise ValueError("Balance requires a finite nonnegative host capacity: " + name)
+            if self._narrow and (not isfinite(capacity.usage) or capacity.usage < 0):
+                raise ValueError("Balance requires finite nonnegative host usage: " + name)
+            for vm_req in vm_reqs:
+                amount = getattr(vm_req, name)
+                if not isfinite(amount) or amount < 0:
+                    raise ValueError("Balance requires finite nonnegative VM usage: " + name)
             var_sum[host_id] = sum_(
                 getattr(vm_req, name) * x_next[vm_req.id, host_id]
                 for vm_req in vm_reqs
@@ -1349,9 +1360,7 @@ class ILPOptimizer(Mapper):
         return max_host_load
 
     def _add_balance_objectives(self, objs: dict[str, float]) -> None:
-        # Minimize the load disbalance accross the hosts.
-        # TODO: Check the approach with both `max_host_load` and
-        # `max_host_free`.
+        # Minimize the weighted peak resource loads across eligible hosts.
 
         add_var = self._add_balance_variable
         balance_vars = self._balance
@@ -1362,7 +1371,7 @@ class ILPOptimizer(Mapper):
                 add_var(name=name)
             obj += (weight / sum_weights) * balance_vars[name]
 
-        # TODO: Reconsider the implementation of both penalties.
+        # Prefer placement, then use a bounded migration tie penalty.
         n_pend_vms = sum_(self._x_pend.values())
         pend_penalty = 1.1 * n_pend_vms
         n_migr_vms = self._w_migr * sum_(self._n_migr.values())
@@ -1381,8 +1390,11 @@ class ILPOptimizer(Mapper):
             self._add_balance_objectives(self._criteria)
         elif self._criteria == "migration_count":
             model.sense = _MIN
-            # TODO: Decide whether to penalize storage migrations.
-            model += sum_(self._n_migr.values())
+            # Place every feasible pending VM before minimizing all enabled
+            # migration kinds. At most two movements per VM can contribute,
+            # so one pending penalty dominates the entire migration count.
+            movements = sum_(self._n_migr.values()) + sum_(self._ns_migr.values())
+            model += movements + (2 * len(self._vm_reqs) + 1) * sum_(self._x_pend.values())
         elif self._criteria == "pack":
             # Minimize the number of used hosts.
             model.sense = _MIN
@@ -1416,83 +1428,70 @@ class ILPOptimizer(Mapper):
             model += n_hosts + pend_penalty + migr_penalty
             self._benefit_primary = n_hosts.copy()
         else:
-            raise NotImplementedError()
+            raise ValueError("Unknown native scheduling objective")
 
     def _set_opt_placement(self) -> None:
+        self._opt_placement = {}
         if self._model.status != _OPTIMAL_STATUS:
             return
-        # self._opt_placement = {
-        #     vm_id: host_id
-        #     for (vm_id, host_id), x_next_var in self._x_next.items()
-        #     if round(value(x_next_var))
-        # }
+        if self._model.sol_status != _OPTIMAL_SOLUTION:
+            raise ValueError("Native solver has not proven an optimal solution")
 
-        vm_host_matches = self._vm_host_matches
-        x_pend = self._x_pend
-        x_next = self._x_next
-        xs_next_shared = self._xs_next_shared
-        xs_next_local = self._xs_next_local
-        xs_next_shared = self._xs_next_shared
-        x_vnet = self._x_vnet
-        opt_placement = self._opt_placement
+        def chosen(variable):
+            number = value(variable)
+            if number is None or not isfinite(number):
+                raise ValueError("Native solver allocation is not finite")
+            rounded = round(number)
+            if rounded not in (0, 1) or abs(number - rounded) > 1e-6:
+                raise ValueError("Native solver allocation is not binary")
+            return bool(rounded)
 
-        # Searching for the local datastore.
-        vm_local_dstores: dict[tuple[int, int], int] = {}
-        for (vm_id, req_id, _, dstore_id), xs_var in xs_next_local.items():
-            if round(value(xs_var)):
-                vm_local_dstores[vm_id, req_id] = dstore_id
-
-        # Searching for the shared datastore.
-        vm_shared_dstores: dict[tuple[int, int], int] = {}
-        for (vm_id, req_id, dstore_id), xs_var in xs_next_shared.items():
-            if round(value(xs_var)):
-                vm_shared_dstores[vm_id, req_id] = dstore_id
-
+        # Build the entire result before publishing any allocation. A missing
+        # or ambiguous host, NIC or required datastore invalidates the result.
+        stores_by_vm = ddict(list)
+        for (vid, req_id, hid, dsid), variable in self._xs_next_local.items():
+            if chosen(variable):
+                if req_id != 0:
+                    raise ValueError("Native solver selected an unknown system datastore requirement")
+                stores_by_vm[vid].append((dsid, "local", hid))
+        for (vid, req_id, dsid), variable in self._xs_next_shared.items():
+            if chosen(variable):
+                if req_id != 0:
+                    raise ValueError("Native solver selected an unknown system datastore requirement")
+                stores_by_vm[vid].append((dsid, "shared", None))
+        opt_placement = {}
         for vm_id, vm_req in self._vm_reqs.items():
-            # VM is not allocated.
-            if round(value(x_pend[vm_id, -1])):
+            hosts = [host.id for host in self._vm_host_matches[vm_id]
+                     if chosen(self._x_next[vm_id, host.id])]
+            pending = chosen(self._x_pend[vm_id, -1])
+            if len(hosts) != (0 if pending else 1):
+                raise ValueError("Native solver did not select exactly one host per placed VM")
+            if pending:
+                if vm_id in self._curr_alloc:
+                    raise ValueError("Native solver attempted to evict an allocated resident")
+                if stores_by_vm[vm_id]:
+                    raise ValueError("Native solver assigned storage to an unplaced VM")
                 opt_placement[vm_id] = None
                 continue
-
-            # VM is allocated.
-            # Searching for the host.
-            host_id = -1
-            for host_cap in vm_host_matches[vm_id]:
-                if round(value(x_next[vm_id, host_cap.id])):
-                    host_id = host_cap.id
-                    break
-
-            # Searching for the NICs.
-            nics: dict[int, int] = {}
+            host_id = hosts[0]
+            nics = {}
             if vm_req.state is VMState.PENDING:
-                for nic_id, nic_matches in vm_req.nic_matches.items():
-                    for vnet_id in nic_matches:
-                        if round(value(x_vnet[vm_id, nic_id, vnet_id])):
-                            nics[nic_id] = vnet_id
-                            break
-
-            # Searching for the datastore.
-            dstore_id: int
-            dstore_type: Optional[Literal['local', 'shared']]
-            if (vm_id, 0) in vm_local_dstores:
-                dstore_id = vm_local_dstores[vm_id, 0]
-                dstore_type = "local"
-            elif (vm_id, 0) in vm_shared_dstores:
-                dstore_id = vm_shared_dstores[vm_id, 0]
-                dstore_type = "shared"
-            else:
-                # NOTE: This case should probably never happen.
-                dstore_id = -1
-                dstore_type = None
-
-            # Adding the allocation for the VM.
-            opt_placement[vm_id] = Allocation(
-                vm_id=vm_id,
-                host_id=host_id,
-                dstore_id=dstore_id,
-                dstore_type=dstore_type,
-                nics=nics
-            )
+                for nic_id, matches in vm_req.nic_matches.items():
+                    selected = [vnet_id for vnet_id in set(matches)
+                                if chosen(self._x_vnet.get((vm_id, nic_id, vnet_id), 0))]
+                    if len(selected) != 1:
+                        raise ValueError("Native solver did not select exactly one network per NIC")
+                    nics[nic_id] = selected[0]
+                if not vm_req.share_vnets and len(set(nics.values())) != len(nics):
+                    raise ValueError("Native solver violated the distinct network policy")
+            stores = stores_by_vm[vm_id]
+            if len(stores) != len(vm_req.storage):
+                raise ValueError("Native solver did not select exactly one required system datastore")
+            if stores and stores[0][2] not in (None, host_id):
+                raise ValueError("Native solver selected storage outside the VM host")
+            dstore_id, dstore_type = stores[0][:2] if stores else (-1, None)
+            opt_placement[vm_id] = Allocation(vm_id, host_id, dstore_id, dstore_type, nics)
+        self._opt_placement = opt_placement
 
     def _optimize(self) -> None:
         self._add_variables()
@@ -1516,9 +1515,9 @@ class ILPOptimizer(Mapper):
     def placements(
         self, top_k: int = 1
     ) -> list[dict[int, Optional[Allocation]]]:
-        if top_k == 1:
-            return [self._opt_placement]
-        raise NotImplementedError()
+        if type(top_k) is not int or top_k != 1:
+            raise ValueError("Native scheduling publishes exactly one optimal placement")
+        return [self._opt_placement]
 
     def report(self, path: str = "") -> str:
         model = self._model

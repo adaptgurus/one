@@ -85,7 +85,7 @@ def run(decoded_data: bytes) -> int:
         evidence.after_solve(report, optimizer._curr_placement, optimizer._opt_placement,
                              getattr(optimizer, "benefit_decision", None))
         status = report.splitlines()[1].strip().upper()
-        if status in {"ERROR", "INFEASIBLE"}:
+        if status != "OPTIMAL":
             raise ValueError("Unable to find optimal solution")
         serializer = OptimizerSerializer(
             parser.plan_id, parser.plan_template_sha256, parser.plan_eligibility,

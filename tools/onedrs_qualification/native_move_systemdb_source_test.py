@@ -122,8 +122,13 @@ def selected(text):
               function(text, 'bool read_only_ready()'),
               function(text, 'bool read_only_snapshot_token('),
               function(text, 'bool persist_move_journal('),
+              function(text, 'bool persist_operator_journal('),
+              function(text, 'bool persist_custody_row('),
               function(text, 'int raw_write('),
-              '\nbool test_poisoned(){return poisoned;}\n}\n']
+              '\nbool test_poisoned(){return poisoned;}\n'
+              'bool test_custody(int vid, long long stamp, const std::string& expected, '
+              'const std::string& body, std::string& error) '
+              '{ return persist_custody_row(vid, stamp, expected, body, false, error); }\n}\n']
     return '\n'.join(bodies)
 
 
@@ -139,7 +144,7 @@ def main():
     assert out.parent.is_dir() and out.parent.stat().st_uid == os.geteuid()
     assert os.statvfs(out.parent).f_bavail * os.statvfs(out.parent).f_frsize >= 1024**3
     text = (source / 'src/schedm/OneDRSAdmission.cc').read_text()
-    # R22-R25 deliberately changed the raw-write boundary. Extract the
+    # R22-R26 deliberately changed the raw-write boundary. Extract the
     # current production bodies verbatim, not the older reference guard.
     logdb = (source / 'src/sql/LogDB.cc').read_text()
     assert 'return one_drs_admission::raw_write(this, cmd, [&]() { return _exec_wr_untracked(cmd, federated); });' in logdb
@@ -151,13 +156,14 @@ def main():
     generated = out / 'selected_admission.cc'
     generated.write_text(selected(text))
     journal = (reference if args.old_backend else source) / 'src/schedm/OneDRSMoveJournal.cc'
+    operator_journal = source / 'src/rm/xml-rpc/OneDRSOperatorJournal.cc'
     test = Path(__file__).with_name('native_move_systemdb_test.cc')
     result = {'status': 'FAIL_SOURCE_SQL_RETAINED',
         'scope': 'REAL_SYSTEMDB_SQLITE_PRODUCTION_JOURNAL_AND_SELECTED_ADMISSION_SOURCE_ONLY',
         'old_native_backend_selected': args.old_backend,
         'native_daemon_execution': False, 'replicated_raft_credit': False,
         'provider_calls': 0, 'steps': [],
-        'source_pins': {str(p): sha(p) for p in [journal, source / 'src/schedm/OneDRSAdmission.cc',
+        'source_pins': {str(p): sha(p) for p in [journal, operator_journal, source / 'src/schedm/OneDRSAdmission.cc',
             source / 'include/OneDRSAdmission.h', reference / 'src/nebula/SystemDB.cc',
             reference / 'src/sql/SqlDB.cc', reference / 'src/sql/SqliteDB.cc',
             reference / 'src/xml/ObjectXML.cc', reference / 'src/common/NebulaUtil.cc',
@@ -183,6 +189,7 @@ def main():
             '-I' + str(reference / 'src/rm/api'), '-I' + str(reference / 'src/rm/xml-rpc'), '-I/usr/include/libxml2']
         objects = []
         units = [('admission', generated, True), ('journal', journal, True),
+                 ('operator-journal', operator_journal, True),
                  ('systemdb', reference / 'src/nebula/SystemDB.cc', True),
                  ('sqldb', reference / 'src/sql/SqlDB.cc', True),
                  ('sqlite', reference / 'src/sql/SqliteDB.cc', True),
@@ -204,7 +211,13 @@ def main():
             ('archive_fail', 'archive-failure'), ('archive_fault_restart', 'archive-failure'),
             ('archive_readback_fail', 'archive-readback'), ('archive_fault_restart', 'archive-readback'),
             ('hot_update_fail', 'hot-index-failure'), ('archive_fault_restart', 'hot-index-failure'),
-            ('concurrent', 'concurrent'), ('legacy_guard', 'legacy-guard')]
+            ('concurrent', 'concurrent'), ('legacy_guard', 'legacy-guard'),
+            ('operator_first', 'operator'), ('operator_restart', 'operator'),
+            ('operator_insert_fail', 'operator-insert'), ('operator_insert_restart', 'operator-insert'),
+            ('operator_lost_ack', 'operator-lost'), ('operator_lost_ack_restart', 'operator-lost'),
+            ('operator_cas', 'operator-cas'), ('custody_first', 'custody'),
+            ('custody_restart', 'custody'), ('custody_lost_ack', 'custody-lost'),
+            ('custody_lost_ack_restart', 'custody-lost')]
         for index, (mode, database) in enumerate(cases):
             path = out / (database + '.sqlite')
             run(str(index).zfill(2) + '-' + mode, [str(binary), mode, str(path)], 45)

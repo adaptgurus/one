@@ -1,5 +1,6 @@
 #include "OneDRSAdmission.h"
 #include "OneDRSMaterial.h"
+#include "OneDRSOperatorJournal.h"
 #include "Callbackable.h"
 #include "LogDB.h"
 #include "Nebula.h"
@@ -45,6 +46,7 @@ bool exact_pending_local = false;
 // ambiguous in the same process. Do not use this to clear material UNKNOWN.
 std::string control_before, control_after;
 thread_local const PoweroffWriteScope* physical_poweroff = nullptr;
+thread_local const OperatorWriteScope* operator_publication = nullptr;
 thread_local const Context* active_context = nullptr;
 thread_local unsigned int bypass = 0;
 
@@ -84,8 +86,8 @@ struct ExactWrite
     int oid = -1;
     long long stamp = -1;
     bool present() const { return !kind.empty(); }
-    bool metadata() const { return kind == "MOVE" || kind == "MOVE_ARCHIVE" || kind == "PLAN"; }
-    bool may_be_absent() const { return kind == "FENCE" || metadata(); }
+    bool metadata() const { return kind == "MOVE" || kind == "MOVE_ARCHIVE" || kind == "PLAN" || kind == "OPERATOR_JOURNAL"; }
+    bool may_be_absent() const { return kind == "FENCE" || kind == "CUSTODY" || metadata(); }
     bool valid() const
     {
         return (oid >= 0 || (kind == "PLAN" && oid == -1)) &&
@@ -93,7 +95,7 @@ struct ExactWrite
             (((kind == "CUSTODY" || kind == "VM") && stamp > 0) ||
              (kind == "HISTORY" && stamp >= 0 && stamp <= INT_MAX) ||
              ((kind == "USER_QUOTA" || kind == "GROUP_QUOTA" ||
-               kind == "FENCE" || metadata()) && stamp == 0));
+               kind == "FENCE" || kind == "VMGROUP" || metadata()) && stamp == 0));
     }
     std::string to_xml() const
     {
@@ -296,6 +298,7 @@ bool save_state(const State& state, bool insert = false,
 
 std::string exact_attribute(const ExactWrite& e)
 {
+    if (e.kind == "OPERATOR_JOURNAL") return "ONE_DRS_OPERATOR_PUBLICATIONS_V1";
     if (e.kind == "CUSTODY")
         return "ONE_DRS_SHARED_SECURITY_V1_" + std::to_string(e.oid) + '_' + std::to_string(e.stamp);
     if (e.kind == "FENCE")
@@ -317,6 +320,8 @@ bool exact_row(const ExactWrite& e, std::string& body)
         sql << "SELECT body FROM plan_pool WHERE cid=" << e.oid;
     else if (e.kind == "VM")
         sql << "SELECT body FROM vm_pool WHERE oid=" << e.oid;
+    else if (e.kind == "VMGROUP")
+        sql << "SELECT body FROM vmgroup_pool WHERE oid=" << e.oid;
     else if (e.kind == "HISTORY")
         sql << "SELECT body FROM history WHERE vid=" << e.oid << " AND seq=" << e.stamp;
     else if (e.kind == "USER_QUOTA")
@@ -667,6 +672,13 @@ PoweroffWriteScope::PoweroffWriteScope(const VirtualMachine& vm, const std::stri
 }
 PoweroffWriteScope::~PoweroffWriteScope() { physical_poweroff = previous; }
 
+OperatorWriteScope::OperatorWriteScope(const VirtualMachine& vm, int group_id,
+                                       const std::string& publication, const std::string& body):
+    previous(operator_publication), id(previous ? -1 : vm.get_oid()), group(group_id),
+    stamp(vm.get_stime()), record(publication), journal(body)
+{ operator_publication = this; }
+OperatorWriteScope::~OperatorWriteScope() { operator_publication = previous; }
+
 
 void enable(SqlDB* db)
 {
@@ -790,6 +802,19 @@ bool poweroff_custody_current()
         actual == p.expected_custody();
 }
 
+bool operator_custody_current()
+{
+    if (!operator_publication) return true;
+    const auto& p = *operator_publication;
+    if (p.vm_id() < 0 || p.group_id() < 0 || p.vm_stime() <= 0 ||
+        p.publication().empty() || p.expected_journal().empty()) return false;
+    std::string actual;
+    bool present = false;
+    return select_one(database, "SELECT body FROM system_attributes WHERE "
+        "name='ONE_DRS_OPERATOR_PUBLICATIONS_V1'", actual, present) && present &&
+        actual == p.expected_journal();
+}
+
 // The original material intent must still exist at SQL application time,
 // not merely when the old leader enqueues the log entry. The aggregate
 // derived table is deliberately non-mergeable, including when updating
@@ -814,7 +839,8 @@ int apply_exact_sql(std::ostringstream& sql, const std::string& before,
 }
 
 bool exact_write(ExactWrite marker, const std::string& expected, const std::string& body,
-                 const std::function<int(const std::string&)>& writer, std::string& error)
+                 const std::function<int(const std::string&)>& writer, std::string& error,
+                 bool preserve_owned_lease = false)
 {
     auto tx = outer();
     if (!tx || !tx->active || !tx->usable || tx->failed || tx->material || poisoned ||
@@ -832,6 +858,7 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
     bool present = false;
     if (!marker.valid() || !load_state(observed, present) || !present ||
         observed.to_xml() != tx->state.to_xml() || !poweroff_custody_current() ||
+        !operator_custody_current() ||
         !exact_row(marker, actual) || actual != expected)
     {
         error = "Exact physical write's original row or material snapshot changed";
@@ -857,7 +884,8 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
     };
     exact_pending_local = true;
     if (!save_state(pending, false, original_state) || !same_term(pending.term) ||
-        !poweroff_custody_current() || !exact_row(marker, actual) || actual != expected)
+        !poweroff_custody_current() || !operator_custody_current() ||
+        !exact_row(marker, actual) || actual != expected)
         return uncertain();
     int rc;
     {
@@ -877,6 +905,15 @@ bool exact_write(ExactWrite marker, const std::string& expected, const std::stri
     }
     else
     {
+        if (preserve_owned_lease)
+        {
+            // A validated boot custody transition advances material but keeps
+            // only its already-dispatched original action. The uncertain path
+            // never uses this restoration: current() always invalidates it.
+            const auto epoch = pending.epoch;
+            pending = original;
+            pending.epoch = epoch;
+        }
         pending.exact = {};
         pending.phase = "STABLE"; pending.uncertainty = "NONE";
         pending.cause = "EXACT_NATIVE_WRITE_COMMITTED";
@@ -949,10 +986,74 @@ int write(SqlDB* db, std::ostringstream& sql, const std::string& table, int oid,
           const std::string& native_xml, int seq)
 {
     if (!enabled.load() || db != database || bypass || !one_drs_material::supported_table(table))
-        return physical_poweroff ? -1 : db->exec_wr(sql);
+        return physical_poweroff || operator_publication ? -1 : db->exec_wr(sql);
     MutationScope scope(db);
     auto tx = outer();
     std::string before, old_projection, new_projection, error;
+    if (operator_publication)
+    {
+        const auto& original = *operator_publication;
+        one_drs_operator::Publication record;
+        const bool vm = table == "vm_pool";
+        if (physical_poweroff || active_context ||
+            (table != "vm_pool" && table != "vmgroup_pool") ||
+            sql.str().compare(0, 7, "UPDATE ") != 0 ||
+            !record.from_xml(original.publication()) ||
+            record.to_xml() != original.publication() || record.state != "PREPARED" ||
+            record.vm_id != original.vm_id() || record.group_id != original.group_id() ||
+            oid != (vm ? record.vm_id : record.group_id) || !operator_custody_current() ||
+            !row(db, table, oid, seq, before) || before.empty() || native_xml.empty())
+            return scope.finish(-1);
+        // Require this exact original record in the canonical bounded journal,
+        // not merely a caller-provided pair of material hashes.
+        ObjectXML journal(original.expected_journal());
+        std::vector<xmlNodePtr> entries;
+        journal.get_nodes("/ONE_DRS_OPERATOR_PUBLICATIONS/OPERATOR_PUBLICATION", entries);
+        int matches = 0;
+        for (const auto node : entries)
+        {
+            ObjectXML child(node);
+            std::ostringstream xml;
+            xml << child;
+            one_drs_operator::Publication stored;
+            if (stored.from_xml(xml.str()) && stored.to_xml() == original.publication()) ++matches;
+        }
+        ObjectXML::free_nodes(entries);
+        if (matches != 1) return scope.finish(-1);
+        const auto identity = [&](const std::string& body) {
+            ObjectXML xml;
+            int id = -1;
+            long long stamp = -1;
+            return xml.update_from_str(body) == 0 &&
+                xml.xpath(id, vm ? "/VM/ID" : "/VM_GROUP/ID", -1) == 0 && id == oid &&
+                (!vm || (xml.xpath(stamp, "/VM/STIME", -1LL) == 0 &&
+                          stamp == original.vm_stime() && stamp > 0));
+        };
+        if (!identity(before) || !identity(native_xml)) return scope.finish(-1);
+        if (vm)
+        {
+            if (!one_drs_material::project(table, before, old_projection, error) ||
+                !one_drs_material::project(table, native_xml, new_projection, error))
+                return scope.finish(-1);
+        }
+        else { old_projection = before; new_projection = native_xml; }
+        const auto old_sha = one_util::sha256_digest(old_projection);
+        const auto new_sha = one_util::sha256_digest(new_projection);
+        const auto expected_sha = vm ? record.vm_before : record.group_before;
+        const auto after_sha = vm ? record.vm_after : record.group_after;
+        if ((old_sha != expected_sha && old_sha != after_sha) || new_sha != after_sha)
+            return scope.finish(-1);
+        // A previously acknowledged row is not replayed. The caller separately
+        // verifies both canonical rows before retiring the original journal.
+        if (old_sha == after_sha) return scope.finish(0);
+        ExactWrite marker;
+        marker.kind = vm ? "VM" : "VMGROUP";
+        marker.oid = oid; marker.stamp = vm ? original.vm_stime() : 0;
+        marker.closure = record.nonce;
+        const bool written = exact_write(marker, before, native_xml,
+            [&](const std::string& intent) { return apply_exact_sql(sql, before, intent); }, error);
+        return scope.finish(written ? 0 : -1);
+    }
     if (physical_poweroff)
     {
         const auto& original = *physical_poweroff;
@@ -2411,6 +2512,25 @@ bool persist_move_journal(int vm_id, const std::string& archive_nonce,
     return scope.finish(written ? 0 : -1) == 0;
 }
 
+bool persist_operator_journal(const std::string& expected, const std::string& body)
+{
+    const std::string opening = "<ONE_DRS_OPERATOR_PUBLICATIONS>",
+                      closing = "</ONE_DRS_OPERATOR_PUBLICATIONS>";
+    if (body.empty() || body.size() > 4 * 1024 * 1024 || expected.size() > 4 * 1024 * 1024 ||
+        body.find("<!") != std::string::npos || body.find('\0') != std::string::npos ||
+        body.compare(0, opening.size(), opening) != 0 || body.size() < closing.size() ||
+        body.compare(body.size() - closing.size(), closing.size(), closing) != 0) return false;
+    MutationScope scope;
+    ExactWrite marker;
+    marker.kind = "OPERATOR_JOURNAL"; marker.oid = 0; marker.stamp = 0;
+    marker.closure = one_util::sha256_digest(body);
+    std::string error;
+    const bool written = exact_write(marker, expected, body, [&](const std::string& intent) {
+        return apply_exact_attribute(marker, expected, body, intent);
+    }, error);
+    return scope.finish(written ? 0 : -1) == 0;
+}
+
 bool persist_fence_context(int host_id, const std::string& configuration,
                            const std::string& expected, const std::string& body,
                            long long expires_at, std::string& error)
@@ -2526,13 +2646,63 @@ bool persist_poweroff_custody(const VirtualMachine& vm, const std::string& expec
     return scope.finish(written ? 0 : -1) == 0;
 }
 
+namespace
+{
+// JSON custody is native generated canonical data. SystemDB's generic writer
+// accepts XML only, so this typed key/body path writes through the same LogDB
+// directly, with original row and current material-intent predicates.
+bool persist_custody_row(int vm_id, long long stime, const std::string& expected,
+                         const std::string& body, bool owned, std::string& error)
+{
+    MutationScope scope;
+    auto tx = outer();
+    if (!scope.ready() || !tx || !tx->active || tx->failed ||
+        vm_id < 0 || stime <= 0 || body.empty() || body.front() != '{' || body.back() != '}' ||
+        body.find('\0') != std::string::npos || body.size() > 2 * 1024 * 1024 ||
+        expected.size() > 2 * 1024 * 1024)
+    { error = "Invalid or unresolved original native custody write"; return false; }
+    ExactWrite marker;
+    marker.kind = "CUSTODY"; marker.oid = vm_id; marker.stamp = stime;
+    marker.closure = one_util::sha256_digest(body);
+    marker.before_sha = one_util::sha256_digest(expected);
+    marker.after_sha = one_util::sha256_digest(body);
+    if (!tx->material)
+    {
+        const bool written = exact_write(marker, expected, body, [&](const std::string& intent) {
+            return apply_exact_attribute(marker, expected, body, intent);
+        }, error, owned);
+        return scope.finish(written ? 0 : -1) == 0;
+    }
+    // An existing compound native lifecycle scope must keep its entire intent.
+    // Do not replace it with a one-row proof or clear any earlier uncertainty.
+    std::string actual;
+    if (!exact_row(marker, actual) || actual != expected ||
+        !material_begin("ONE_DRS_SHARED_SECURITY", vm_id, owned))
+    { error = "Original native custody or compound material scope changed"; return false; }
+    State observed;
+    bool present = false;
+    if (!load_state(observed, present) || !present || observed.to_xml() != tx->state.to_xml() ||
+        observed.phase != "UPDATING" || observed.exact.present() || !same_term(observed.term))
+    { error = "Compound native custody intent is unavailable"; return false; }
+    int rc;
+    {
+        Bypass custody_write;
+        rc = apply_exact_attribute(marker, expected, body, observed.to_xml());
+    }
+    if (rc != 0 || !same_term(observed.term) || !exact_row(marker, actual) || actual != body)
+    {
+        poisoned = true;
+        error = "Native shared-state persistence is uncertain; reconcile the original compound attempt";
+        scope.finish(-1); return false;
+    }
+    return scope.finish(0) == 0;
+}
+}
+
 bool persist_shared_security(const VirtualMachine& vm, const std::string& expected,
                              const std::string& body, bool boot_transition,
                              std::string& error)
 {
-    if (vm.get_oid() < 0 || vm.get_stime() <= 0 || body.empty() ||
-        body.size() > 2 * 1024 * 1024 || expected.size() > 2 * 1024 * 1024)
-    { error = "Invalid native shared-state record bound"; return false; }
     MutationScope scope;
     if (!scope.ready()) { error = "Native material authority is unresolved"; return false; }
     bool owned = false;
@@ -2551,27 +2721,8 @@ bool persist_shared_security(const VirtualMachine& vm, const std::string& expect
             if (!owned) { error = "Shared-state transition does not own the active native action"; return false; }
         }
     }
-    const auto name = "ONE_DRS_SHARED_SECURITY_V1_" + std::to_string(vm.get_oid()) + '_' + std::to_string(vm.get_stime());
-    auto& nd = Nebula::instance();
-    std::string actual;
-    if (nd.select_sys_attribute(name, actual) != 0 || actual != expected)
-    { error = "Native shared-state previous-body comparison failed"; return false; }
-    if (!material_begin("ONE_DRS_SHARED_SECURITY", vm.get_oid(), owned))
-    { error = "Shared-state material publication refused"; return false; }
-    int rc;
-    {
-        // Only the generated key and already-validated canonical body are
-        // written. Generic SystemDB writes retain their conservative boundary.
-        Bypass exact_custody_write;
-        rc = expected.empty() ? nd.insert_sys_attribute(name, body, error) : nd.update_sys_attribute(name, body, error);
-    }
-    if (rc != 0 || nd.select_sys_attribute(name, actual) != 0 || actual != body)
-    {
-        poisoned = true;
-        error = "Native shared-state persistence is uncertain; reconcile the original attempt";
-        scope.finish(-1); return false;
-    }
-    return scope.finish(0) == 0;
+    const bool written = persist_custody_row(vm.get_oid(), vm.get_stime(), expected, body, owned, error);
+    return scope.finish(written ? 0 : -1) == 0;
 }
 }
 
@@ -2599,7 +2750,8 @@ int raw_write(SqlDB* db, std::ostringstream& sql, const std::function<int()>& wr
     if (nonmaterial.count(table)) return writer();
     MutationScope scope(db);
     auto tx = outer();
-    if (physical_poweroff || (!tx->usable && (tx->failed || !untracked_material_allowed())))
+    if (physical_poweroff || operator_publication ||
+        (!tx->usable && (tx->failed || !untracked_material_allowed())))
         return scope.finish(-1);
     if (!material_begin(table, -1, false))
     {

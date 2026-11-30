@@ -43,6 +43,12 @@ def main():
     elapsed = time.time() - start_time
     placement = optimizer._opt_placement
 
+    # Refuse every unproven result before writing a scheduler response.
+    status = optimizer.report().splitlines()[1].strip().upper()
+    if status != "OPTIMAL":
+        parser.log_general("ERROR", "Unable to find a proven optimal solution")
+        return 1
+
     # Serialize Optimizer response
     serializer = OptimizerSerializer(parser.plan_id)
     scheduler_output, logs = serializer.build_optimizer_output(
@@ -58,17 +64,13 @@ def main():
         parser.log_vm(level, vm_id, message)
 
     # General log message
-    status = optimizer.report().splitlines()[1].strip().upper()
-    if status == "ERROR" or status == "INFEASIBLE":
-        parser.log_general("ERROR", "Unable to find optimal solution")
-        sys.exit(1)
-    elif any(alloc is None for alloc in placement.values()):
+    if any(alloc is None for alloc in placement.values()):
         parser.log_general("WARN", "Some VMs could not be allocated")
     else:
         parser.log_general("INFO", f"Optimization problem solved in {int(elapsed)}s")
 
-    sys.exit(0)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

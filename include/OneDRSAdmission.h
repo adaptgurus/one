@@ -122,6 +122,29 @@ private:
     long long closure_time;
 };
 
+// Native membership repair is a recorded two-row operation. The caller holds
+// the VM, VMGroup and journal locks; each canonical row gets its own durable
+// exact intent. This scope authorizes neither placement nor arbitrary writes.
+class OperatorWriteScope
+{
+public:
+    OperatorWriteScope(const VirtualMachine& vm, int group_id,
+                       const std::string& publication, const std::string& journal);
+    ~OperatorWriteScope();
+    OperatorWriteScope(const OperatorWriteScope&) = delete;
+    OperatorWriteScope& operator=(const OperatorWriteScope&) = delete;
+    int vm_id() const { return id; }
+    int group_id() const { return group; }
+    long long vm_stime() const { return stamp; }
+    const std::string& publication() const { return record; }
+    const std::string& expected_journal() const { return journal; }
+private:
+    const OperatorWriteScope* previous;
+    int id, group;
+    long long stamp;
+    std::string record, journal;
+};
+
 // Quota callers already own the locked user/group row and its exact receipt
 // mutation. No generic SQL caller can choose an arbitrary recovery row.
 int write_poweroff_quota(SqlDB* db, std::ostringstream& sql, const std::string& table,
@@ -236,6 +259,9 @@ bool read_only_snapshot_token(std::string& token);
 // a plan/action lease or exclude generic SystemDB writes from material admission.
 bool persist_move_journal(int vm_id, const std::string& archive_nonce,
                           const std::string& expected, const std::string& body);
+// Native membership journal, including its first absent-row insertion. The
+// exact original body is retained by Journal across every mutation.
+bool persist_operator_journal(const std::string& expected, const std::string& body);
 // Exact canonical plan row insert/update/delete and signed fence contexts
 // use isolated replicated intents. Plan/journal writes preserve the stable epoch only on
 // successful same-term acknowledgement; interrupted writes invalidate leases.

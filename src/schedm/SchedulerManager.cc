@@ -175,8 +175,8 @@ void SchedulerManager::trigger_place()
                 return;
             }
 
-            //TODO Check a PLACE planning is not being applied
-            //send place request to driver, reset window
+            // The driver checks the canonical placement plan under its lock
+            // before emitting an input. Reset this coalescing window.
             last_place = the_time;
             wnd_start  = 0;
             wnd_length = 0;
@@ -335,7 +335,8 @@ void SchedulerManager::timer_action()
                 << " time to retry: " << rt;
         });
 
-        //TODO Check there is no placement plan active
+        // SchedulerManagerDriver::place checks the applying plan under the
+        // native plan lock for timer, trigger and completion entry points.
 
         if (!expired && !pending)
         {

@@ -4,7 +4,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from lib.mapper.model import Allocation,Capacity,DStoreCapacity,DStoreRequirement,HostCapacity,VMRequirements,VMState
 from lib.mapper.ilp_optimizer import ILPOptimizer
-from pulp import PULP_CBC_CMD
+from pulp import PULP_CBC_CMD,LpStatusInfeasible
 
 class RetainedRecoveryStorage(unittest.TestCase):
     @staticmethod
@@ -39,7 +39,8 @@ class RetainedRecoveryStorage(unittest.TestCase):
 
     def test_retention_does_not_bypass_destination_compute_capacity(self):
         opt=self.optimizer([self.vm(10)],[Allocation(10,0,42,'shared')],host_used=8000)
-        self.assertIsNone(opt._opt_placement[10])
+        self.assertEqual(opt._model.status,LpStatusInfeasible)
+        self.assertEqual(opt._opt_placement,{})
 
     def test_missing_existing_allocation_does_not_receive_storage_credit(self):
         opt=self.optimizer([self.vm(10)],[])

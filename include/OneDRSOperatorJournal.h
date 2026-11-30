@@ -20,7 +20,7 @@ struct JournalBackend
 {
     // read: success with empty body means no previous native record.
     std::function<bool(std::string&)> read;
-    std::function<bool(const std::string&)> write;
+    std::function<bool(const std::string& expected, const std::string& body)> write;
 };
 // Acquire only after native VM/group locks and release before any new object
 // lock. The native material MutationScope, if used, is below this mutex.
@@ -30,6 +30,7 @@ public:
     Journal();
     explicit Journal(JournalBackend);
     bool ready() const { return valid; }
+    const std::string& persisted_body() const { return previous_body; }
     const Publication* for_group(int) const;
     const Publication* for_vm(int) const;
     bool idle(int vm_id, int group_id) const;
@@ -43,6 +44,7 @@ private:
     std::unique_lock<std::mutex> lock;
     JournalBackend backend;
     std::vector<Publication> entries;
+    std::string previous_body;
     bool valid = false;
 };
 }
