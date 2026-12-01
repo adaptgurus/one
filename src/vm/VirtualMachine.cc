@@ -14,6 +14,8 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 #include "OneDRSAdmission.h"
+#include "OneDRSSharedSecurity.h"
+#include "HostPool.h"
 #include "VirtualMachine.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
@@ -2232,6 +2234,36 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
         error = "Checked migration does not support pinned/NUMA or PCI VMs";
         return false;
     }
+    // A checked managed move is not an abrupt host-failure restart.
+    // Never apply the crash-only BIOS/continuous-TPM profile here. Preserve
+    // an enrolled current-state VM's existing migration prohibition, and
+    // refuse if original custody cannot be read, even without a profile.
+    if (!one_drs_shared_security::action_allowed(*this, "MIGRATE", error))
+        return false;
+
+    // A stale native RUNNING state alone cannot prove a managed source.
+    // Read immutable pool snapshots; do not take mutable host locks under
+    // the caller's VM/plan lock. Both histories/accounting must still belong
+    // to the exact monitored hosts before the checked action is accepted.
+    auto pool = Nebula::instance().get_hpool();
+    if (!pool)
+    {
+        error = "Checked migration host inventory is unavailable";
+        return false;
+    }
+    const auto source = pool->get_ro(get_hid());
+    const auto destination = pool->get_ro(target_hid);
+    if (!source || !destination || source->get_state() != Host::MONITORED ||
+        destination->get_state() != Host::MONITORED ||
+        source->get_cluster_id() != target_cid ||
+        destination->get_cluster_id() != target_cid ||
+        !source->get_vm_ids().count(get_oid()) ||
+        destination->get_vm_ids().count(get_oid()))
+    {
+        error = "Checked migration requires exact monitored source and target accounting";
+        return false;
+    }
+    error.clear();
     return true;
 }
 

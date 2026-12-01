@@ -84,6 +84,12 @@ int preflight_protected_shape(const Plan& plan, string& error, bool checked = fa
                 error = "Protected migration requires a settled same-datastore cross-host native placement";
                 return -1;
             }
+            // Protected automatic DRS and checked manual plans use the same
+            // managed-move gate for RUNNING guests. UNKNOWN recovery retains
+            // its separate native signed fencing and security-state checks.
+            if (!recovery && !vm->checked_migration_supported(action.host_id(),
+                    host->get_cluster_id(), action.ds_id(), error))
+                return -1;
         }
         else if (protected_plan && action.operation() == "deploy")
         {

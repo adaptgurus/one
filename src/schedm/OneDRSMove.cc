@@ -4,7 +4,6 @@
 #include "OneDRSMoveXML.h"
 #include "OneDRSAdmission.h"
 #include "OneDRSEligibility.h"
-#include "OneDRSFencedRecovery.h"
 #include "OneDRSSharedSecurity.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSOperatorJournal.h"
@@ -239,6 +238,9 @@ bool collect(int vid,int target,bool live,const RequestAttributes& att,Pending& 
     }
     std::string detail;
     if(!cluster->recommendations_qualified(detail))block(s,"NATIVE_POLICY_UNQUALIFIED",detail);
+    // One common managed-migration guard owns the RUNNING state, host
+    // accounting and continuous-state custody decision. No crash-only
+    // security profile is consulted by this ordinary move preflight.
     if(!vm->checked_migration_supported(target,s.cluster,s.datastore,detail)||vm->is_resched()||
        !vm->is_history_open()||vm->get_lock_state()!=PoolObjectSQL::ST_NONE)
         block(s,"VM_STATE_UNSUPPORTED",detail);
@@ -253,8 +255,6 @@ bool collect(int vid,int target,bool live,const RequestAttributes& att,Pending& 
     if(destination->get_vm_ids().count(vid))block(s,"CAPACITY_PENDING","Target already accounts for this native VM");
     HostShareCapacity capacity;vm->get_capacity(capacity);
     if(!destination->test_capacity(capacity,detail,true))block(s,"CAPACITY_BLOCKED",detail);
-    if(!one_drs_fenced_recovery::security_supported(*vm,target,detail))
-        block(s,"SECURITY_STATE_UNSUPPORTED",detail);
     std::unique_ptr<VMGroup> group;
     if(auto member=vm->get_template_attribute("VMGROUP"))
     {

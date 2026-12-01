@@ -4,6 +4,32 @@
 
 # Native authenticated fenced recovery
 
+## R45 managed movement is a separate capability
+
+The fenced recovery security gate is for the original UNKNOWN source and its
+unplanned restart. It is not a prerequisite for ordinary native placement,
+Balance/Pack or managed migration of a healthy, stable RUNNING VM. The
+checked managed-migration predicate independently checks the current native
+VM lifecycle, original host accounting, destination accounting, cluster and
+datastore, and the existing durable shared-state action guard. An ordinary
+UEFI, Secure Boot or vTPM VM without an enrolled continuous-state profile is
+not rejected solely for lacking that crash-only profile. The native driver,
+CPU/device compatibility, storage, authorization and other native checks
+remain authoritative. Enrolled continuous-state VMs still cannot enter
+ordinary managed movement outside their custody contract.
+
+The generic signed independent compute/storage evidence contract does not
+require an IPMI, Redfish, switched-PDU or dedicated NFS implementation.
+Alternative independently qualified authorities must satisfy the same exact
+original source, durable exclusion, exclusive writer and release/readback
+contract. Neither monitor loss nor an unverified provider assertion is
+sufficient. The implemented dedicated shared-security profile's runtime,
+NFS and enrollment prerequisites remain required if that advanced
+continuous-state crash-recovery capability is selected. They do not apply
+to all managed DRS actions. Actual abrupt-host recovery still requires
+the existing independent native admission and security gates.
+
+
 ## Authority and scope
 
 This native metadata boundary allows a settled `ACTIVE/UNKNOWN` VM to retain a

@@ -1023,6 +1023,15 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         }
     }
 
+    // Native automatic DRS plans also own a durable plan action identity.
+    // They must not bypass the managed-move check just because they are
+    // not an explicitly reviewed checked plan. A global UNKNOWN recovery
+    // is deliberately excluded here and must consume its own fence proof.
+    if (att.checked_plan_generation.empty() && !att.plan_action.generation.empty() &&
+        vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::RUNNING &&
+        !vm->checked_migration_supported(hid, cluster_id, ds_id, att.resp_msg))
+        return Request::ACTION;
+
     if (vm->is_previous_history_open() ||
         (vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::SUSPENDED &&
