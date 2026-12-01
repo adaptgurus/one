@@ -68,6 +68,19 @@ The profile has these source-enforced properties:
   disabled backup rollback. Successful version checks alone do not qualify a
   runtime: its exact binaries, mapped libraries, kernel, machine identity,
   daemon identities, mounts and independent qualification are also checked.
+- R44 requires the EL9 dynamic SELinux and DAC labeling profile: both
+  drivers must be explicitly dynamic with relabel enabled. Original
+  observation retains the actual source labels; the prepared deployment
+  contains only the unchanged dynamic policy, not source-allocated
+  labels. Source and live target QEMU/swtpm must share the actual
+  domain's sVirt MCS category pair, its image-label categories must match,
+  DAC must match the enrolled QEMU UID/GID, and global SELinux must be
+  Enforcing. Process start identities, command/executable and context
+  are bracketed across the existing process asset checks. Static labels,
+  relabel suppression, duplicate/foreign drivers and per-device label
+  overrides are refused. These observations do not replace independent
+  installed policy, per-domain permissive-mode, NFS file-label and
+  cross-guest device/disk isolation qualification.
 - System libvirt at `qemu:///system`, Python with libvirt bindings and Linux
   pidfd support. The entry point is a root-owned regular executable at
   `/usr/libexec/onedrs-shared-security`, not a writable remotes script.

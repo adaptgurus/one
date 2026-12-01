@@ -345,6 +345,94 @@ def command_options(value):
     return result
 
 
+def enforcing_selinux():
+    # Global enforcement is necessary, but does not independently qualify
+    # the host's installed policy or NFS file/device isolation.
+    need(Path("/sys/fs/selinux/enforce").read_bytes().strip() == b"1",
+         "Shared security recovery requires SELinux Enforcing")
+
+
+def mcs_context(value, image=False):
+    prefix = "system_u:object_r:svirt_image_t:" if image else "system_u:system_r:svirt_t:"
+    need(isinstance(value, str) and value.startswith(prefix),
+         "Guest security context is not the qualified sVirt domain")
+    match = re.fullmatch(r"s0:c(0|[1-9][0-9]{0,3}),c(0|[1-9][0-9]{0,3})", value[len(prefix):])
+    need(match is not None and 0 <= int(match[1]) < int(match[2]) <= 1023,
+         "Guest security context lacks two distinct canonical MCS categories")
+    return tuple(int(x) for x in match.groups())
+
+
+def dynamic_security_labels(domain, live, qemu_uid=None, qemu_gid=None):
+    """Validate the EL9 dynamic SELinux/DAC policy, not source-host labels.
+
+    Live XML has allocated labels; deployment XML carries only dynamic
+    policy. Device/source overrides, static labels and relabel=no are outside
+    this narrowly qualified profile. The original observed XML is retained.
+    """
+    labels = domain.findall("seclabel")
+    need(len(labels) == 2 and len(domain.findall(".//seclabel")) == len(labels),
+         "Guest requires exactly two domain security drivers without overrides")
+    by_model = {}
+    for label in labels:
+        model = label.get("model")
+        need(model in ("selinux", "dac") and model not in by_model and
+             label.attrib == {"model": model, "type": "dynamic", "relabel": "yes"} and
+             not (label.text or "").strip(),
+             "Guest security driver is not dynamically relabeled")
+        by_model[model] = label
+        if not live:
+            need(not list(label), "Deployment XML cannot reuse host-allocated security labels")
+        else:
+            need(len(label) == 2 and {child.tag for child in label} == {"label", "imagelabel"} and
+                 all(not child.attrib and not list(child) and not (child.tail or "").strip()
+                     for child in label),
+                 "Actual guest security labels are incomplete or ambiguous")
+    if not live:
+        return None
+    label = node_text(by_model["selinux"], "label")
+    image = node_text(by_model["selinux"], "imagelabel")
+    need(mcs_context(label) == mcs_context(image, image=True),
+         "Guest process and image security categories differ")
+    dac = node_text(by_model["dac"], "label")
+    need(re.fullmatch(r"\+[1-9][0-9]*:\+[1-9][0-9]*", dac) is not None and
+         dac == node_text(by_model["dac"], "imagelabel"), "Guest DAC identity differs")
+    if qemu_uid is not None or qemu_gid is not None:
+        need(dac == "+" + str(qemu_uid) + ":+" + str(qemu_gid),
+             "Guest DAC label differs from its qualified QEMU identity")
+    return label
+
+
+def deployment_security_labels(domain, qemu_uid, qemu_gid):
+    # Strip only actual host-allocated labels from the verified dynamic
+    # policy. Do not normalize static or weak policy into an allowed policy.
+    dynamic_security_labels(domain, True, qemu_uid, qemu_gid)
+    for label in domain.findall("seclabel"):
+        for child in list(label):
+            label.remove(child)
+    dynamic_security_labels(domain, False)
+
+
+def process_start_ticks(proc):
+    raw = (proc / "stat").read_bytes()
+    need(len(raw) <= 8192 and b") " in raw, "Guest writer process identity is unavailable")
+    rest = raw.rsplit(b") ", 1)[1].split()
+    need(len(rest) > 19 and re.fullmatch(br"[1-9][0-9]*", rest[19]) is not None,
+         "Guest writer start identity is unavailable")
+    return int(rest[19])
+
+
+def writer_security(proc, args, exe, start, expected_label):
+    # A process may disappear/reuse a PID while its mappings are inspected.
+    # Bracket the observed credentials/code with the original process.
+    need(process_start_ticks(proc) == start and os.readlink(proc / "exe") == exe and
+         (proc / "cmdline").read_bytes().split(b"\0") == args,
+         "Original guest writer process changed")
+    actual = (proc / "attr/current").read_bytes().rstrip(b"\0\r\n").decode("ascii")
+    need(actual == expected_label, "Guest writer SELinux context differs from its domain")
+    mcs_context(actual)
+    return digest(actual.encode("ascii"))
+
+
 def original_domain(raw):
     domain = xml(raw)
     need(domain.tag == "domain" and domain.get("type") == "kvm", "Original domain is not KVM")
@@ -506,6 +594,7 @@ class Authority:
         return self.conn
 
     def inspect_runtime(self, p, domain, check_mounts=True):
+        enforcing_selinux()
         now = int(time.time())
         need(now > 0 and now < integer(self.catalog["valid_until"], 1, (1 << 63) - 1) and
              now < integer(self.runtime["qualified_until"], 1, (1 << 63) - 1), "Independent runtime qualification expired")
@@ -556,6 +645,7 @@ class Authority:
 
     def validate_domain(self, p, d):
         need(d.tag == "domain" and d.attrib == {"type": "kvm"}, "Only the pinned KVM domain profile is accepted")
+        dynamic_security_labels(d, False)
         need(node_text(d, "name") == "one-" + str(p["vm_id"]) and node_text(d, "uuid") == p["uuid"],
              "Domain identity differs from the original native VM")
         marker = only(d, "metadata/{" + NAMESPACE + "}custody")
@@ -812,6 +902,8 @@ class Authority:
             secret.setValue(raw, 0)
 
     def qualified_processes(self, p, domain, source=False):
+        enforcing_selinux()
+        expected_label = dynamic_security_labels(domain, True, self.runtime["qemu_uid"], self.runtime["qemu_gid"])
         processes = {"qemu": [], "swtpm": []}
         tpm_candidates = []
         for proc in Path("/proc").iterdir():
@@ -825,11 +917,11 @@ class Authority:
             if exe == node_text(domain, "devices/emulator") and b"-uuid" in args:
                 i = args.index(b"-uuid")
                 if i + 1 < len(args) and args[i + 1].decode() == p["uuid"]:
-                    processes["qemu"].append((int(proc.name), args, exe))
+                    processes["qemu"].append((int(proc.name), args, exe, process_start_ticks(proc)))
             if exe == "/usr/bin/swtpm" and b"--tpmstate" in args:
                 i = args.index(b"--tpmstate")
                 if i + 1 < len(args):
-                    tpm_candidates.append((int(proc.name), args, exe))
+                    tpm_candidates.append((int(proc.name), args, exe, process_start_ticks(proc)))
         need(len(processes["qemu"]) == 1, "Original QEMU process identity is ambiguous")
         qemu_args = processes["qemu"][0][1]
         sockets = set()
@@ -850,7 +942,7 @@ class Authority:
                 if "socket" in item and isinstance(item.get("path"), str):
                     sockets.add(item["path"])
         for entry in tpm_candidates:
-            _, args, _ = entry
+            _, args, _, _ = entry
             if b"--ctrl" not in args or args.index(b"--ctrl") + 1 >= len(args):
                 continue
             ctrl = command_options(args[args.index(b"--ctrl") + 1])
@@ -860,7 +952,9 @@ class Authority:
         need(all(len(v) == 1 for v in processes.values()), "Current domain does not have one exact QEMU and TPM writer")
         summary = {}
         for kind, entries in processes.items():
-            pid, args, exe = entries[0]
+            pid, args, exe, start = entries[0]
+            proc = Path("/proc") / str(pid)
+            label_sha = writer_security(proc, args, exe, start, expected_label)
             if not source:
                 self.inspect_mounts(p, pid)
             status = Path("/proc/" + str(pid) + "/status").read_text()
@@ -902,7 +996,11 @@ class Authority:
                      hash_file(path) == self.runtime["assets"][path], "Running asset differs from its pinned file")
                 loaded.add(path)
             need(exe in loaded, "Actual running executable could not be verified")
-            summary[kind] = {"executable": exe, "assets": sorted(loaded)}
+            need(writer_security(proc, args, exe, start, expected_label) == label_sha,
+                 "Guest writer security context changed during inspection")
+            summary[kind] = {"executable": exe, "assets": sorted(loaded),
+                             "pid": pid, "start_ticks": start, "selinux_context_sha256": label_sha}
+        enforcing_selinux()
         if source:
             args = processes["swtpm"][0][1]
             state = command_options(args[args.index(b"--tpmstate") + 1])
@@ -1010,6 +1108,7 @@ class Authority:
     def prepared_domain(self, observation, p):
         """Only host storage custody and durability policy may change."""
         d = xml(base64.b64decode(observation["domain_base64"], validate=True))
+        deployment_security_labels(d, self.runtime["qemu_uid"], self.runtime["qemu_gid"])
         osnode = only(d, "os")
         osnode.attrib.pop("firmware", None)
         for element in osnode.findall("firmware"):
@@ -1082,6 +1181,8 @@ class Authority:
     def verify_live(self, p, expected, dom):
         actual = xml(dom.XMLDesc(0).encode())
         need(dom.UUIDString() == p["uuid"] and dom.name() == "one-" + str(p["vm_id"]), "Running domain identity differs")
+        dynamic_security_labels(expected, False)
+        dynamic_security_labels(actual, True, self.runtime["qemu_uid"], self.runtime["qemu_gid"])
         # Libvirt may append addresses, aliases and generated device details.
         # Every explicitly enrolled element/attribute must remain exact; extra
         # state-bearing devices and firmware/CPU choices are independently closed.
@@ -1093,6 +1194,10 @@ class Authority:
                 by_tag.setdefault(child.tag, []).append(child)
             offsets = {}
             for child in want:
+                # Dynamic labels are checked as an exact independent policy
+                # above; allocated contexts and driver order may differ.
+                if want.tag == "domain" and child.tag == "seclabel":
+                    continue
                 index = offsets.get(child.tag, 0)
                 options = by_tag.get(child.tag, [])
                 need(index < len(options), "Actual domain omitted an enrolled hardware element")
@@ -1103,7 +1208,7 @@ class Authority:
                  "Actual domain added a device outside its original identity")
         need(len(actual.findall("os/loader")) == 1 and len(actual.findall("os/nvram")) == 1 and
              len(actual.findall("cpu")) == 1, "Actual security profile is ambiguous")
-        processes = self.qualified_processes(p, expected)
+        processes = self.qualified_processes(p, actual)
         return digest(canonical({"profile_sha256": digest(canonical(p)), "host_id": self.hid,
                                  "host_boot_id": self.boot, "processes": processes}))
 
