@@ -164,8 +164,12 @@ class NativeOutcomeTests(unittest.TestCase):
             validate_outcome(*args)
 
     def test_background_resident_cannot_move(self):
-        with self.assertRaisesRegex(ValueError,"background resident"):
+        with self.assertRaisesRegex(ValueError,"fixed native resident was moved"):
             validate_outcome(*basic(),background_ids={1})
+
+    def test_enrolled_current_state_resident_cannot_move(self):
+        with self.assertRaisesRegex(ValueError, "fixed native resident was moved"):
+            validate_outcome(*basic(), live_pinned_ids={1})
 
     def test_current_resident_custody_is_required(self):
         args=list(basic());del args[1][2]
@@ -287,7 +291,7 @@ class NativeOutcomeTests(unittest.TestCase):
 
     def test_degraded_cannot_move_healthy_background(self):
         args=degraded();args[2][3]=allocation(3,1);args[0].action.append(action(3,1))
-        with self.assertRaisesRegex(ValueError,"background resident"):
+        with self.assertRaisesRegex(ValueError,"fixed native resident was moved"):
             validate_outcome(*args,background_ids={3},recovery_ids={1,2},degraded_recovery=True)
 
     def test_degraded_complete_batch_and_retained_reserve_required(self):

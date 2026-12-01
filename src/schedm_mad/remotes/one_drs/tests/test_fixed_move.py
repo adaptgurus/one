@@ -10,6 +10,7 @@ from lib.fixed_move import FixedMove, fixed_request, fixed_plan
 from lib.mapper.model import Allocation, Capacity, DStoreRequirement, HostCapacity, VMGroup, VMRequirements, VMState
 from lib.models.admission import AdmissionInput
 from lib.optimizer_parser import OptimizerParser
+from lib.reserve_input import NativeReserveInput
 from lib.resilience import ResiliencePolicy
 
 
@@ -26,7 +27,8 @@ def parser():
         plan_id = 100
         plan_template_sha256 = "b" * 64
         plan_eligibility = {(42, 1): "c" * 64}
-        _reserve_input = SimpleNamespace(binding=AdmissionInput("1"*64, "2"*64, "3"*64, "4"*64, "OPTIMIZE", 100))
+        _reserve_input = NativeReserveInput(AdmissionInput("1"*64, "2"*64, "3"*64, "4"*64, "OPTIMIZE", 100),
+                                           frozenset(), False, {})
         _reserve_state = (hosts, requirements, policy, [], set(), set(), False)
         optimizer = SimpleNamespace(_curr_placement=current)
         def __init__(self):
@@ -102,6 +104,19 @@ class FixedMoveTests(unittest.TestCase):
         values[0][1] = replace(values[0][1], committed_memory=90)
         with self.assertRaisesRegex(ValueError, "insufficient native capacity"):
             fixed_plan(native, FixedMove("a"*64, 42, 1, False))
+
+    def test_current_state_resident_cannot_be_moved_even_without_reserve(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                native = parser()
+                values = list(native._reserve_state)
+                values[2] = replace(values[2], enabled=enabled)
+                native._reserve_state = tuple(values)
+                native._reserve_input = replace(native._reserve_input, live_pinned_ids=frozenset({42}))
+                before = deepcopy(native.optimizer._curr_placement)
+                with self.assertRaisesRegex(ValueError, "enrolled current-state resident"):
+                    fixed_plan(native, FixedMove("a"*64, 42, 1, False))
+                self.assertEqual(before, native.optimizer._curr_placement)
 
     def test_recovery_background_or_unhealthy_target_never_replaced(self):
         for field, value in ((4, {42}), (5, {43}), (6, True)):

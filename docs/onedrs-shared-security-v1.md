@@ -194,6 +194,19 @@ temporary; an interrupted two-link window is reconciled by exact inode identity
 before normal single-link validation. Existing current state is never replaced.
 Local journal publication uses atomic no-replace rename and directory fsync.
 
+R43 verifies the exact bytes, owner, private mode, link count and inode identity
+of both original publication names, and syncs the file and directory before
+removing the deterministic temporary link. Missing, corrupt or unrelated link
+partners are held without replacement or cleanup. A separate temporary beside
+a published single-link file is unresolved, not safe to remove. Repeated
+ENROLL acknowledgement and first boot share the exact original enrollment
+evidence validator (profile, VM incarnation, source host/boot, history,
+generation, observation and native evidence digest). An acknowledged
+enrollment without a writer is checked against current NVRAM/TPM bytes and
+local writer closure; a changed receipt or changed state cannot acknowledge
+enrollment or authorize first boot. Original catalog hash remains in the
+receipt across an independently verified catalog renewal.
+
 ## Boot and recovery operations
 
 Native RPC is `one.host.onedrssecurestate(session, host_id, vm_id, action,

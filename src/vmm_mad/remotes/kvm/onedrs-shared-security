@@ -206,6 +206,115 @@ def publish(path, data, replace=False):
         os.close(fd)
 
 
+def state_inode(st):
+    return st.st_dev, st.st_ino
+
+
+def state_stamp(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def state_name(directory, name):
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def state_file(st, uid, links, maximum, allow_empty=False):
+    need(st is not None and stat.S_ISREG(st.st_mode) and st.st_uid == uid and
+         stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == links and
+         (0 if allow_empty else 1) <= st.st_size <= maximum,
+         "Original enrollment file custody differs")
+
+
+def verify_state_bytes(directory, name, expected, uid, links):
+    """Verify one exact name through its descriptor, including two-link recovery."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                 dir_fd=directory)
+    try:
+        before = os.fstat(fd)
+        state_file(before, uid, links, len(expected))
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(len(expected) + 1)
+        need(data == expected and state_stamp(before) == state_stamp(os.fstat(fd)) and
+             state_stamp(before) == state_stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)),
+             "Existing shared state cannot be replaced")
+        os.fsync(fd)
+        return before
+    finally:
+        os.close(fd)
+
+
+def finish_state_link(directory, name, temporary, data, uid):
+    """Preserve both original links until the exact file is verified and durable."""
+    current = verify_state_bytes(directory, name, data, uid, 2)
+    prepared = state_name(directory, temporary)
+    state_file(prepared, uid, 2, len(data))
+    need(state_stamp(current) == state_stamp(prepared),
+         "Current state has a link outside the original prepared enrollment")
+    # A link may be visible after a lost reply but not yet durable. Sync the
+    # exact original pair before removing the one deterministic temporary.
+    os.fsync(directory)
+    need(state_stamp(current) == state_stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) and
+         state_stamp(current) == state_stamp(os.stat(temporary, dir_fd=directory, follow_symlinks=False)),
+         "Original enrollment link pair changed")
+    os.unlink(temporary, dir_fd=directory)
+    os.fsync(directory)
+    verify_state_bytes(directory, name, data, uid, 1)
+
+
+def publish_current_state(directory, name, data, uid):
+    """No-clobber enrollment publication under the qualified exclusive writer.
+
+    Only a deterministic, single-link, original temporary may be repaired.
+    A missing or foreign partner of an existing final inode is not absence.
+    """
+    need(isinstance(data, bytes) and 0 < len(data) <= MAX_STATE and
+         name not in ("", ".", "..") and "/" not in name,
+         "Invalid original state publication")
+    temporary = ".onedrs-enroll-" + digest(data) + "-" + name
+    current = state_name(directory, name)
+    if current is not None:
+        if current.st_nlink == 2:
+            finish_state_link(directory, name, temporary, data, uid)
+        else:
+            verify_state_bytes(directory, name, data, uid, 1)
+            need(state_name(directory, temporary) is None,
+                 "Existing current state has a separate unresolved enrollment temporary")
+            os.fsync(directory)
+        return
+
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        out = os.open(temporary, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    except FileExistsError:
+        out = os.open(temporary, flags, dir_fd=directory)
+    try:
+        original = os.fstat(out)
+        state_file(original, uid, 1, len(data), allow_empty=True)
+        need(state_name(directory, name) is None and
+             state_stamp(original) == state_stamp(os.stat(temporary, dir_fd=directory, follow_symlinks=False)),
+             "Original prepared state or destination changed before repair")
+        os.ftruncate(out, 0)
+        with os.fdopen(os.dup(out), "wb") as stream:
+            stream.write(data)
+            stream.flush()
+        os.fsync(out)
+        written = os.fstat(out)
+        state_file(written, uid, 1, len(data))
+        need(written.st_size == len(data) and state_inode(written) == state_inode(original) and
+             state_stamp(written) == state_stamp(os.stat(temporary, dir_fd=directory, follow_symlinks=False)),
+             "Original prepared enrollment changed during repair")
+        # A no-clobber hard link never overwrites current state, including
+        # after ambiguous NFS replies. The exact pair is reconciled on retry.
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        finish_state_link(directory, name, temporary, data, uid)
+    finally:
+        os.close(out)
+
+
 def xml(raw):
     need(0 < len(raw) <= MAX_XML and not re.search(br"<!\s*(DOCTYPE|ENTITY)", raw, re.I) and b"\x00" not in raw,
          "Domain XML contains unsupported declarations or exceeds its bound")
@@ -1023,10 +1132,8 @@ class Authority:
                 if len(info["record"]["attempts"]) == 1 and info["record"]["attempts"][0]["phase"] == "RESERVED":
                     need(self.hid == p["source_host_id"] and self.boot == info["record"]["enrollment_boot_id"],
                          "First boot is not on the original enrolled source boot")
-                    enrollment = exact_json(read_file(self.enrollment_path(p), private=True))
-                    need(digest(canonical(enrollment["evidence"])) == enrollment["evidence_sha256"] ==
-                         info["record"]["enrollment_evidence_sha256"] and
-                         all(files[key] == enrollment["evidence"][key] for key in ("nvram_sha256", "tpm_sha256")),
+                    enrollment = self.enrollment_receipt(p, info["record"])
+                    need(all(files[key] == enrollment["evidence"][key] for key in ("nvram_sha256", "tpm_sha256")),
                          "First boot no longer consumes the original enrolled current state")
                 journal = {"schema": "onedrs.shared-security-attempt/v1", "catalog_sha256": self.pin,
                            "profile_sha256": digest(canonical(p)), "host_id": self.hid, "host_boot_id": self.boot,
@@ -1091,6 +1198,36 @@ class Authority:
     def enrollment_path(self, p):
         return self.journal + "/enrollment-" + p["enrollment_id"] + ".json"
 
+    def enrollment_receipt(self, p, record=None):
+        saved = exact_json(read_file(self.enrollment_path(p), private=True))
+        fields(saved, "evidence evidence_sha256")
+        evidence = saved["evidence"]
+        fields(evidence, "schema catalog_sha256 profile_sha256 host_id host_boot_id vm_id vm_stime history_sequence state_generation source_observation_sha256 nvram_sha256 tpm_sha256")
+        need(evidence["schema"] == "onedrs.shared-security-enrollment/v1" and
+             hex64(saved["evidence_sha256"]) == digest(canonical(evidence)) and
+             evidence["profile_sha256"] == digest(canonical(p)) and
+             evidence["host_id"] == self.hid == p["source_host_id"] and
+             evidence["host_boot_id"] == self.boot and
+             evidence["vm_id"] == p["vm_id"] and evidence["vm_stime"] == p["vm_stime"] and
+             evidence["history_sequence"] == p["source_history_sequence"] and
+             evidence["state_generation"] == p["state_generation"] and
+             evidence["source_observation_sha256"] == p["state"]["source_observation_sha256"],
+             "Original enrollment evidence identity differs")
+        # The catalog may have been renewed since original acceptance. Its
+        # original hash remains in the evidence; the native record pins that
+        # exact evidence, while INFO independently checks the current catalog.
+        hex64(evidence["catalog_sha256"]); hex64(evidence["nvram_sha256"]); hex64(evidence["tpm_sha256"])
+        if record is not None:
+            need(record["schema"] == "onedrs.shared-security-record/v1" and
+                 record["vm_id"] == p["vm_id"] and record["vm_stime"] == p["vm_stime"] and
+                 record["profile_sha256"] == evidence["profile_sha256"] and
+                 record["enrollment_id"] == p["enrollment_id"] and
+                 record["state_generation"] == p["state_generation"] and
+                 record["enrollment_boot_id"] == self.boot and
+                 record["enrollment_evidence_sha256"] == saved["evidence_sha256"],
+                 "Native receipt does not acknowledge the original enrollment")
+        return saved
+
     def enroll(self, vid):
         p, _, domain = self.profile(vid)
         need(self.hid == p["source_host_id"], "Only the original source can enroll current state")
@@ -1103,9 +1240,13 @@ class Authority:
                  "Enrollment requires the original native POWEROFF history")
             path = self.enrollment_path(p)
             if info["record"] is not None:
-                saved = exact_json(read_file(path, private=True))
-                need(saved["evidence_sha256"] == info["record"]["enrollment_evidence_sha256"] and
-                     not info["record"]["attempts"], "Original enrollment already has a writer or a different receipt")
+                saved = self.enrollment_receipt(p, info["record"])
+                need(not info["record"]["attempts"], "Original enrollment already has a writer")
+                self.no_writers(p, original=True)
+                files = self.inspect_files(p)
+                need(all(files[key] == saved["evidence"][key] for key in ("nvram_sha256", "tpm_sha256")),
+                     "Acknowledged enrollment no longer has its original current state")
+                self.no_writers(p, original=True)
                 return info
             self.no_writers(p, original=True)
             owners = self.owners()
@@ -1136,7 +1277,7 @@ class Authority:
                         "state_generation": p["state_generation"], "source_observation_sha256": state["source_observation_sha256"],
                         "nvram_sha256": digest(nv), "tpm_sha256": digest(tpm)}
             try:
-                prior = exact_json(read_file(path, private=True))
+                prior = self.enrollment_receipt(p)
                 need(prior["evidence"] == evidence, "Original enrollment intent changed; no recapture is permitted")
             except FileNotFoundError:
                 publish(path, canonical({"evidence": evidence, "evidence_sha256": digest(canonical(evidence))}) + b"\n")
@@ -1153,55 +1294,14 @@ class Authority:
             return self.request(p, "ENROLL", p["source_history_sequence"], evidence=digest(canonical(evidence)))
 
     def copy_current(self, target, data, kind):
-        """All NFS directories are preprovisioned by the storage authority.
-
-        Create as the enrolled daemon UID so root_squash is never bypassed.
-        A prior interrupted copy is reusable only when its exact bytes match.
-        """
-        parent, name = os.path.dirname(target), os.path.basename(target)
-        temporary = ".onedrs-enroll-" + digest(data) + "-" + name
+        """Publish original bytes as the enrolled daemon; never bypass root squash."""
+        parent, name = os.path.dirname(absolute(target)), os.path.basename(target)
         with self.daemon(kind):
             fd = open_path(parent, owners=self.owners(), directory=True)
             try:
-                need(os.fstat(fd).st_uid == self.runtime[kind + "_uid"], "State directory has the wrong daemon owner")
-                try:
-                    current = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if current.st_nlink == 2:
-                        prepared = os.stat(temporary, dir_fd=fd, follow_symlinks=False)
-                        need(stat.S_ISREG(current.st_mode) and current.st_uid == self.runtime[kind + "_uid"] and
-                             (current.st_dev, current.st_ino) == (prepared.st_dev, prepared.st_ino),
-                             "Current state has a link outside the original prepared enrollment")
-                        os.unlink(temporary, dir_fd=fd)
-                        os.fsync(fd)
-                    need(read_file(target, owners=self.owners(), limit=len(data)) == data, "Existing shared state cannot be replaced")
-                    os.fsync(fd)
-                    return
-                except FileNotFoundError:
-                    pass  # Only an unacknowledged original enrollment creates state.
-                out = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600, dir_fd=fd)
-                try:
-                    st = os.fstat(out)
-                    need(stat.S_ISREG(st.st_mode) and st.st_uid == self.runtime[kind + "_uid"] and
-                         st.st_nlink == 1 and st.st_mode & 0o077 == 0 and st.st_size <= len(data),
-                         "Original prepared enrollment copy has different custody")
-                    # The native ENROLL has not been acknowledged and the source
-                    # is stopped. Only this deterministic original temporary is
-                    # repaired; the named current state is never overwritten.
-                    os.ftruncate(out, 0)
-                    with os.fdopen(os.dup(out), "wb") as stream:
-                        stream.write(data); stream.flush()
-                    os.fsync(out)
-                    # NFSv4 has no portable RENAME_NOREPLACE operation. A
-                    # no-clobber link is durable before removing its one known
-                    # original temporary. The exact inode pair above reconciles
-                    # a crash in that window without replacing current state.
-                    os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                    os.fsync(fd)
-                    os.unlink(temporary, dir_fd=fd)
-                    os.fsync(fd)
-                finally:
-                    os.close(out)
-                need(read_file(target, owners=self.owners(), limit=len(data)) == data, "Published current-state copy differs")
+                uid = self.runtime[kind + "_uid"]
+                need(os.fstat(fd).st_uid == uid, "State directory has the wrong daemon owner")
+                publish_current_state(fd, name, data, uid)
             finally:
                 os.close(fd)
 
