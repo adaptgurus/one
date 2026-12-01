@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -133,6 +134,8 @@ class RuntimeManifestTests(unittest.TestCase):
             target = repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
+            if path in runtime.EXECUTABLE_SOURCES:
+                target.chmod(0o755)
         def git(*args):
             return subprocess.check_output(["git", "-C", str(repo), *args],
                                            stderr=subprocess.DEVNULL, text=True).strip()
@@ -146,6 +149,60 @@ class RuntimeManifestTests(unittest.TestCase):
         frozen = runtime.source_blobs(repo, commit)
         self.assertEqual(b"VALUE = 1\n", frozen[runtime.SOURCE_ROOT + "lib/new_admission.py"][1])
         self.assertEqual("PASS", runtime.verify(self.payload, runtime.runtime_files(frozen))["state"])
+
+    def test_custody_helpers_and_all_lifecycle_drivers_are_required(self):
+        paths = {f["path"] for f in self.files}
+        self.assertTrue(runtime.ROOT_EXECUTABLES <= paths)
+        for name in ("deploy", "cancel", "shutdown"):
+            self.assertIn("var/lib/one/remotes/vmm/kvm/" + name, paths)
+        for path in runtime.ROOT_EXECUTABLES:
+            item = next(f for f in self.files if f["path"] == path)
+            self.assertEqual(item["required_mode"], 0o755)
+            self.assertEqual(item["required_rpm_user"], "root")
+            self.assertEqual(item["required_rpm_group"], "root")
+            self.assertEqual((self.payload / path).stat().st_mode & 0o777, 0o755)
+
+    def test_required_scheduler_root_context_modules(self):
+        for name in runtime.SCHEDULER_CONTEXT_MODULES:
+            relative = runtime.RUNTIME_ROOT + name
+            self.assertIn(relative, {f["path"] for f in self.files})
+            source = fixture()
+            del source[runtime.SOURCE_ROOT + name]
+            with self.assertRaisesRegex(ValueError, "Missing required"):
+                runtime.runtime_files(source)
+        source = fixture()
+        source[runtime.SOURCE_ROOT + "unreviewed_root.py"] = blob(b"pass")
+        with self.assertRaisesRegex(ValueError, "Unmapped runtime"):
+            runtime.runtime_files(source)
+
+    def test_missing_custody_helper_fails(self):
+        source = fixture()
+        del source["src/vmm_mad/remotes/kvm/onedrs-shared-security"]
+        with self.assertRaisesRegex(ValueError, "Missing required"):
+            runtime.runtime_files(source)
+
+    def test_protected_executable_mode_and_hardlink_drift_fail(self):
+        path = self.payload / "usr/libexec/onedrs-shared-security"
+        path.chmod(0o777)
+        self.assertIn({"path": "usr/libexec/onedrs-shared-security",
+                       "reason": "PROTECTED_EXECUTABLE_METADATA_DIFFERS"},
+                      runtime.verify(self.payload, self.files)["problems"])
+        path.chmod(0o755)
+        os.link(path, self.root / "hardlink")
+        self.assertEqual("FAIL", runtime.verify(self.payload, self.files)["state"])
+
+    def test_protected_helper_parent_mode_is_verified(self):
+        (self.payload / "usr/libexec").chmod(0o777)
+        self.assertIn({"path": "usr/libexec/onedrs-shared-security",
+                       "reason": "WRITABLE_PROTECTED_EXECUTABLE_ANCESTRY"},
+                      runtime.verify(self.payload, self.files)["problems"])
+
+    def test_writable_remote_helper_alias_is_refused(self):
+        alias = self.payload / "var/lib/one/remotes/vmm/kvm/onedrs-shared-security"
+        alias.write_bytes(b"unsafe alias")
+        self.assertIn({"path": str(alias.relative_to(self.payload)),
+                       "reason": "UNEXPECTED_CUSTODY_HELPER_ALIAS"},
+                      runtime.verify(self.payload, self.files)["problems"])
 
     def test_short_or_symbolic_source_identity_is_refused(self):
         for value in ["HEAD", "abc123", "A" * 40, "a" * 40 + "\n"]:

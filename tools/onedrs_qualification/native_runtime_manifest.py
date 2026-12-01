@@ -37,16 +37,37 @@ COHORT_SINGLE_FILES = {
     'src/cloud/common/CloudAuth.rb': ('usr/lib/one/ruby/cloud/CloudAuth.rb', 'opennebula-libs'),
     'src/oca/ruby/opennebula/virtual_machine.rb': ('usr/lib/one/ruby/opennebula/virtual_machine.rb', 'opennebula-libs'),
     'src/vmm_mad/remotes/kvm/deploy': ('var/lib/one/remotes/vmm/kvm/deploy', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/cancel': ('var/lib/one/remotes/vmm/kvm/cancel', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/shutdown': ('var/lib/one/remotes/vmm/kvm/shutdown', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/onedrs_cpu_preflight': ('usr/libexec/onedrs_cpu_preflight', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/onedrs-shared-security': ('usr/libexec/onedrs-shared-security', 'opennebula'),
 }
 SOURCE_SINGLE_FILES = {**MAD_RUBY_FILES, **COHORT_SINGLE_FILES}
+# install.sh's system layout places these helpers outside writable remotes.
+# Packaging ownership is independently checked against the RPM file metadata.
+ROOT_EXECUTABLES = frozenset({
+    'usr/libexec/onedrs_cpu_preflight',
+    'usr/libexec/onedrs-shared-security',
+})
+EXECUTABLE_SOURCES = frozenset(source for source, (target, _) in COHORT_SINGLE_FILES.items()
+                               if target in ROOT_EXECUTABLES or target.startswith('var/lib/one/remotes/vmm/kvm/'))
+FORBIDDEN_HELPER_ALIASES = frozenset(
+    'var/lib/one/remotes/vmm/kvm/' + PurePosixPath(path).name for path in ROOT_EXECUTABLES)
+
 SOURCE_ONLY_FILES = {SOURCE_ROOT + "lib/xsd_parser.sh"}
+# These two sibling modules are imported by optimize and the native proof
+# readers, and installed as scheduler-root files by install.sh. Unknown
+# top-level modules still require explicit mapping and review.
+SCHEDULER_CONTEXT_MODULES = frozenset({
+    "native_automation_context.py", "native_automation_startup.py",
+})
 REQUIRED = {
     SOURCE_ROOT + "optimize", SOURCE_ROOT + "place", CONFIG_SOURCE,
     SOURCE_ROOT + "lib/__init__.py",
     SCHEMA_SOURCE + "cluster.xsd", SCHEMA_SOURCE + "plan.xsd",
     SCHEMA_SOURCE + "vm.xsd", SCHEMA_SOURCE + "acct.xsd",
     SCHEMA_SOURCE + "scheduler_driver_action.xsd",
-} | set(SOURCE_SINGLE_FILES)
+} | set(SOURCE_SINGLE_FILES) | {SOURCE_ROOT + name for name in SCHEDULER_CONTEXT_MODULES}
 SHEBANG = b"#!/usr/bin/env python3\n"
 PACKAGED_SHEBANG = b"#!/usr/bin/python3.12\n"
 
@@ -83,6 +104,8 @@ def source_blobs(repo: Path, commit: str) -> dict[str, tuple[str, bytes]]:
         path = encoded_path.decode("utf-8")
         if kind != "blob" or mode not in {"100644", "100755"}:
             raise ValueError("Nonregular source entry: " + path)
+        if path in EXECUTABLE_SOURCES and mode != "100755":
+            raise ValueError("Required native custody executable lacks source execute mode: " + path)
         entries.append((path, object_id))
     if not entries:
         raise ValueError("Empty runtime source tree")
@@ -135,6 +158,8 @@ def runtime_files(blobs: dict[str, tuple[str, bytes]]) -> list[dict]:
                 target = RUNTIME_ROOT + relative
             elif source == CONFIG_SOURCE:
                 target = CONFIG_TARGET
+            elif relative in SCHEDULER_CONTEXT_MODULES:
+                target = RUNTIME_ROOT + relative
             elif relative.startswith("lib/") and relative.endswith((".py", ".sh")):
                 target = RUNTIME_ROOT + relative
             else:
@@ -155,6 +180,8 @@ def runtime_files(blobs: dict[str, tuple[str, bytes]]) -> list[dict]:
             "source_sha256": sha(original), "sha256": sha(content),
             "packaging_transform": transform, "content": content,
             "rpm_component": component,
+            **({"required_mode": 0o755, "required_rpm_user": "root",
+                "required_rpm_group": "root"} if target in ROOT_EXECUTABLES else {}),
         })
     paths = [item["path"] for item in files]
     if len(paths) != len(set(paths)):
@@ -180,7 +207,7 @@ def stage(output: Path, record: dict, files: list[dict]) -> None:
         target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(item["content"])
-        target.chmod(0o644)
+        target.chmod(item.get("required_mode", 0o644))
     with (output / "onedrs-runtime-source-manifest.json").open("x") as stream:
         json.dump(record, stream, indent=2, sort_keys=True)
         stream.write("\n")
@@ -212,6 +239,22 @@ def verify(payload: Path, files: list[dict]) -> dict:
             problems.append({"path": item["path"], "reason": error})
         elif sha(target.read_bytes()) != item["sha256"]:
             problems.append({"path": item["path"], "reason": "CONTENT_DIFFERS"})
+        elif item["path"] in ROOT_EXECUTABLES:
+            metadata = target.lstat()
+            if stat.S_IMODE(metadata.st_mode) != item["required_mode"] or metadata.st_nlink != 1:
+                problems.append({"path": item["path"], "reason": "PROTECTED_EXECUTABLE_METADATA_DIFFERS"})
+            parent = target.parent
+            while parent != payload:
+                if not parent.is_dir() or stat.S_IMODE(parent.stat().st_mode) & 0o022:
+                    problems.append({"path": item["path"], "reason": "WRITABLE_PROTECTED_EXECUTABLE_ANCESTRY"})
+                    break
+                parent = parent.parent
+    for alias in sorted(FORBIDDEN_HELPER_ALIASES):
+        target, error = regular_path(payload, alias)
+        # Missing is expected; any alias file, special inode or symlink
+        # is not part of the reviewed system layout.
+        if error != "MISSING":
+            problems.append({"path": alias, "reason": "UNEXPECTED_CUSTODY_HELPER_ALIAS"})
     for directory in (RUNTIME_ROOT, SCHEMA_ROOT):
         root = payload / directory
         if root.is_symlink():

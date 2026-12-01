@@ -26,10 +26,23 @@ LIBS_VENDOR_SHA = "d785f97ab0bf4b8dbb2015556f6910aa1e9ee1010d973c57ade95ef9ad278
 BASELINE_SHA = "3e2f14229ee5a1687eb8bc6948cf8fbeb92d6dc446279a1fb9ffb0b26eecefbe"
 BASELINE_RELEASE = "14.ls.onedrs.5995c42b.lab.el9"
 PYTHON_MANIFEST_SHA = "bf2054ef545ef9496d7c6b439ab89afb53940eae2e9d0a2484b3ef5d60f1eb32"
-SECURITY_DRIVER_SHA = "3cc0513112d22968859fb822fc4605347c8067fc7a5b169933775ae340584e9b"
+# The complete baseline RPM is independently pinned above. Runtime changes
+# come from the exact reviewed native commit, not a stale deploy-driver hash.
+CUSTODY_ROOT_EXECUTABLES = {
+    "/usr/libexec/onedrs_cpu_preflight", "/usr/libexec/onedrs-shared-security",
+}
+CUSTODY_REMOTE_DRIVERS = {
+    "/var/lib/one/remotes/vmm/kvm/deploy",
+    "/var/lib/one/remotes/vmm/kvm/cancel",
+    "/var/lib/one/remotes/vmm/kvm/shutdown",
+}
 PYTHON_ROOT = "/usr/lib/one/python"
 SCHEDULER_ROOT = "/var/lib/one/remotes/scheduler/one_drs"
 SCHEMA_ROOT = "/usr/share/one/schemas/xsd"
+SCHEDULER_CONTEXT_MODULES = {
+    SCHEDULER_ROOT + "/native_automation_context.py",
+    SCHEDULER_ROOT + "/native_automation_startup.py",
+}
 SCRIPT_TAGS = (
     "prein", "preinprog", "postin", "postinprog", "preun", "preunprog",
     "postun", "postunprog", "pretrans", "pretransprog", "posttrans", "posttransprog",
@@ -340,15 +353,54 @@ def replace_python(closure, payload, metadata):
                 content_transforms=[])
 
 
+def protected_executable_ancestry(payload, metadata, name):
+    # An RPM's file owner is meaningful only if no package-owned parent
+    # directory is writable by an untrusted identity. System parents not
+    # owned by these RPMs remain an explicit host installation check.
+    parent = PurePosixPath(name).parent
+    while str(parent) != "/":
+        key = str(parent)
+        if key in metadata:
+            entry = metadata[key]
+            require(stat.S_ISDIR(entry["mode"]) and entry["user"] == "root"
+                    and entry["group"] == "root" and not entry["mode"] & 0o022,
+                    "Protected executable parent RPM metadata differs: " + key)
+        target = payload / key.lstrip("/")
+        if target.exists() or target.is_symlink():
+            require(target.is_dir() and not target.is_symlink()
+                    and not target.stat().st_mode & 0o022,
+                    "Protected executable parent payload differs: " + key)
+        parent = parent.parent
+
+
 def overlay(files, payload, metadata, component):
     for item in files:
         if item["rpm_component"] != component:
             continue
-        name = "/" + item["path"]
+        name = safe_path("/" + item["path"])
         target = payload / item["path"]
-        require(not target.is_symlink(), "Runtime target is symlink: " + name)
-        if name not in metadata:
-            require(name.startswith(SCHEDULER_ROOT + "/lib/") or name.startswith(SCHEMA_ROOT + "/"),
+        # Prevent an ancestor symlink from redirecting a private overlay
+        # outside the verified extraction, including a root executable.
+        cursor = payload
+        for part in PurePosixPath(item["path"]).parts:
+            cursor = cursor / part
+            require(not cursor.is_symlink(), "Runtime path is symlink: " + name)
+        if name in CUSTODY_ROOT_EXECUTABLES:
+            protected_executable_ancestry(payload, metadata, name)
+            require(component == "opennebula" and item.get("required_mode") == 0o755
+                    and item.get("required_rpm_user") == "root"
+                    and item.get("required_rpm_group") == "root",
+                    "Protected executable lacks exact source metadata: " + name)
+            if name not in metadata:
+                require(not target.exists(), "Unowned protected executable already exists: " + name)
+                metadata[name] = new_attrs(stat.S_IFREG | 0o755)
+            original = metadata[name]
+            require(original["mode"] == stat.S_IFREG | 0o755
+                    and original["user"] == "root" and original["group"] == "root"
+                    and original["flags"] == 0 and original["verify"] == 4294967295,
+                    "Protected executable RPM metadata differs: " + name)
+        elif name not in metadata:
+            require(name in SCHEDULER_CONTEXT_MODULES or name.startswith(SCHEDULER_ROOT + "/lib/") or name.startswith(SCHEMA_ROOT + "/"),
                     "New runtime file requires reviewed ownership: " + name)
             if name.startswith(SCHEDULER_ROOT + "/"):
                 mode = 0o750 if name.endswith(".sh") else 0o640
@@ -357,9 +409,55 @@ def overlay(files, payload, metadata, component):
             else:
                 metadata[name] = new_attrs(stat.S_IFREG | 0o644)
                 add_parents(metadata, name, SCHEMA_ROOT)
+        require(stat.S_ISREG(metadata[name]["mode"]) and not metadata[name]["flags"] & 64,
+                "Runtime target is not a packaged regular file: " + name)
+        if target.exists():
+            require(target.is_file() and target.stat().st_nlink == 1,
+                    "Runtime target is not a single-link regular file: " + name)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(item["content"])
         target.chmod(stat.S_IMODE(metadata[name]["mode"]))
+
+
+def expected_library_changes(files, original):
+    # Only the declared source cohort may change vendor library content.
+    # Compare the complete actual changed set against exact source digests.
+    expected = set()
+    for item in files:
+        if item["rpm_component"] != "opennebula-libs":
+            continue
+        name = "/" + item["path"]
+        require(name in original and stat.S_ISREG(original[name]["mode"]),
+                "Library cohort lacks reviewed vendor metadata: " + name)
+        if original[name]["digest"] != item["sha256"]:
+            expected.add(name)
+    return expected
+
+
+def verify_custody_cohort(files, payload, metadata):
+    expected = {"/" + item["path"]: item for item in files
+                if item["rpm_component"] == "opennebula"}
+    paths = CUSTODY_ROOT_EXECUTABLES | CUSTODY_REMOTE_DRIVERS
+    require(paths <= set(expected), "Incomplete frozen custody runtime cohort")
+    observed = {}
+    for name in sorted(paths):
+        item = expected[name]
+        target = payload / item["path"]
+        require(name in metadata and target.is_file() and not target.is_symlink()
+                and sha(target) == item["sha256"], "Custody source bytes differ: " + name)
+        mode = metadata[name]["mode"]
+        require(stat.S_ISREG(mode) and stat.S_IMODE(mode) & 0o100,
+                "Custody executable is not executable: " + name)
+        if name in CUSTODY_ROOT_EXECUTABLES:
+            protected_executable_ancestry(payload, metadata, name)
+            require(mode == stat.S_IFREG | 0o755 and metadata[name]["user"] == "root"
+                    and metadata[name]["group"] == "root" and metadata[name]["flags"] == 0
+                    and metadata[name]["verify"] == 4294967295
+                    and stat.S_IMODE(target.stat().st_mode) == 0o755
+                    and target.stat().st_nlink == 1,
+                    "Custody executable owner or mode differs: " + name)
+        observed[name] = item["sha256"]
+    return observed
 
 
 def audit_package(old, new, metadata, payload, release, extra_requirements=()):
@@ -432,6 +530,7 @@ def build(args):
         lib_payload = args.output / "libs-payload"
         record["vendor_libs_files_verified"] = extract(args.libs_rpm, lib_payload, lib_h)
         lib_attrs = attrs(lib_h)
+        expected_lib_changed = expected_library_changes(files, lib_attrs)
         overlay(files, lib_payload, lib_attrs, "opennebula-libs")
         lib_package, lib_new, lib_result = build_component(
             top, "opennebula-libs", libs_spec(lib_h, lib_attrs, lib_payload, args.release),
@@ -439,7 +538,7 @@ def build(args):
         record["packages"].append(lib_result)
         lib_changed = [n for n, old in attrs(lib_h).items()
                        if stat.S_ISREG(old["mode"]) and sha(lib_payload / n.lstrip("/")) != old["digest"]]
-        require(lib_changed == ["/usr/lib/one/ruby/ActionManager.rb"], "Unexpected library content change")
+        require(set(lib_changed) == expected_lib_changed, "Unexpected library content change")
         record["library_changed_files"] = lib_changed
         if args.libs_only:
             record["status"] = "PASS_LIBRARY_PACKAGE_INTEGRITY_ONLY"
@@ -471,8 +570,7 @@ def build(args):
         record["removed_stale_runtime_files"] = removed
         overlay(files, payload, metadata, "opennebula")
         record["python_closure"] = replace_python(args.python_closure, payload, metadata)
-        require(sha(payload / "var/lib/one/remotes/vmm/kvm/deploy") == SECURITY_DRIVER_SHA,
-                "Security deploy driver changed")
+        record["custody_cohort_sha256"] = verify_custody_cohort(files, payload, metadata)
         spec = (args.baseline / "rpmbuild/SPECS/opennebula-r14-checked-api-lab.spec").read_text()
         require(spec.count("Release: " + BASELINE_RELEASE) == 1, "Baseline release declaration differs")
         spec = spec.replace("Release: " + BASELINE_RELEASE, "Release: " + args.release)
@@ -503,7 +601,9 @@ def build(args):
         require(verification["state"] == "PASS", "Frozen runtime closure differs: " + repr(verification))
         record["runtime_verification"] = verification
         record["source_manifest_sha256"] = sha(args.output / "source-overlay/onedrs-runtime-source-manifest.json")
-        record["security_deploy_driver_sha256"] = SECURITY_DRIVER_SHA
+        record["security_deploy_driver_sha256"] = record["custody_cohort_sha256"]["/var/lib/one/remotes/vmm/kvm/deploy"]
+        record["compute_host_installation_qualified"] = False
+        record["node_sudo_policy_qualified"] = False
         record["status"] = "PASS_MATCHED_PACKAGE_INTEGRITY_ONLY"
         return record
     except Exception as error:
