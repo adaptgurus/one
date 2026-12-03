@@ -302,7 +302,7 @@ Request::ErrorCode ClusterAPI::Optimize(int oid,
             att.resp_msg = "Checked recommendation lifecycle requires optimizechecked";
             return Request::ACTION;
         }
-        if (plan->state() == PlanState::APPLYING)
+        if (plan->execution_pending())
         {
             att.resp_msg = "Can't optimize cluster. A previous plan is currently being applied.";
 
@@ -413,7 +413,7 @@ Request::ErrorCode ClusterAPI::UpdateDrsChecked(int oid,
         att.resp_msg = "Cannot find plan for existing cluster";
         return Request::INTERNAL;
     }
-    if (plan->state() == PlanState::APPLYING || plan->generating())
+    if (plan->execution_pending() || plan->generating())
     {
         att.resp_msg = "Cannot change checked policy while a plan is applying or generating";
         return Request::ACTION;
@@ -481,7 +481,7 @@ Request::ErrorCode ClusterAPI::OptimizeChecked(int oid,
         auto pool = Nebula::instance().get_planpool();
         auto plan = pool->get(oid);
         if (!plan) return Request::INTERNAL;
-        if (plan->generating() || plan->state() == PlanState::APPLYING ||
+        if (plan->generating() || plan->execution_pending() ||
             plan->visible_sha256() != expected_plan_sha256 ||
             (plan->has_request() && plan->request().nonce == request_nonce))
         {
@@ -570,10 +570,9 @@ Request::ErrorCode ClusterAPI::PlanDelete(int oid,
     auto plpool = Nebula::instance().get_planpool();
     auto plan = plpool->get(oid);
 
-    if (plan && (plan->generating() ||
-        (plan->checked_execution() && plan->state() == PlanState::APPLYING)))
+    if (plan && (plan->generating() || plan->execution_pending()))
     {
-        att.resp_msg = "Cannot delete an in-flight checked recommendation lifecycle";
+        att.resp_msg = "Cannot delete an in-flight native plan or recommendation lifecycle";
         return Request::ACTION;
     }
     if (!plan || plan->state() == PlanState::NONE)
@@ -606,6 +605,11 @@ int ClusterAPI::drop(std::unique_ptr<PoolObjectSQL> object,
     int oid = object->get_oid();
     {
         auto plan=Nebula::instance().get_planpool()->get(oid);
+        if (!plan || plan->execution_pending() || plan->generating())
+        {
+            att.resp_msg="Cannot delete cluster while original native plan custody remains";
+            return Request::ACTION;
+        }
         if(plan&&!one_drs_move::settle_completed(*plan,att.resp_msg))return Request::ACTION;
     }
     int rc = SharedAPI::drop(std::move(object), false, att);

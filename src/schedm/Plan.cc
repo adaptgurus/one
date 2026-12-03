@@ -20,6 +20,7 @@
 #include "NebulaUtil.h"
 #include <openssl/rand.h>
 #include <algorithm>
+#include <ctime>
 
 using namespace std;
 
@@ -322,8 +323,12 @@ void Plan::check_completed()
     for (const auto& a : _actions)
     {
         if (a.state() == PlanState::READY ||
-            a.state() == PlanState::APPLYING)
+            a.state() == PlanState::APPLYING ||
+            a.state() == PlanState::TIMEOUT)
         {
+            // Timeout is not a driver completion. Retain the native plan
+            // generation and its outstanding concurrency slot for the late
+            // generation-correlated LCM callback or owner reconciliation.
             return;
         }
 
@@ -335,10 +340,6 @@ void Plan::check_completed()
         if (a.state() == PlanState::ERROR)
         {
             new_state = PlanState::ERROR;
-        }
-        else if (a.state() == PlanState::TIMEOUT)
-        {
-            new_state = PlanState::TIMEOUT;
         }
     }
 
@@ -356,24 +357,9 @@ void Plan::timeout_actions(int timeout)
     for (auto& a : _actions)
     {
         if (a.state() == PlanState::APPLYING &&
-            a.timestamp() + timeout < now)
+            (a.timestamp() <= 0 || std::difftime(now, a.timestamp()) >= std::max(1,timeout)))
         {
             a.state(PlanState::TIMEOUT);
-        }
-    }
-}
-
-/* -------------------------------------------------------------------------- */
-/* -------------------------------------------------------------------------- */
-
-void Plan::count_actions(int &cluster_actions, std::map<int, int>& host_actions)
-{
-    for (const auto& a : _actions)
-    {
-        if (a.state() == PlanState::APPLYING)
-        {
-            host_actions[a.host_id()]++;
-            cluster_actions++;
         }
     }
 }

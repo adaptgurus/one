@@ -21,7 +21,9 @@ class DispatchGuard(unittest.TestCase):
             self.assertLess(a.index("vmpool->get(vid)"),a.index("scheduler_validate(*vm)"))
             self.assertLess(a.index("scheduler_validate(*vm)"),a.index("add_history(vm.get()"))
         a=s[s.index("int VirtualMachineAPI::add_history("):]
-        self.assertLess(a.index("att.scheduler_history_attempted = true"),a.index("vm->add_history("))
+        self.assertLess(a.index("vm->add_history("),a.index("att.scheduler_history_attempted = true"))
+        self.assertLess(a.index("att.scheduler_history_attempted = true"),a.index("vmpool->upsert_checked_history(vm)"))
+        self.assertLess(a.index("att.scheduler_history_attempted = true"),a.index("vmpool->insert_history(vm)"))
         self.assertIn("vm->plan_action_generation(att.plan_action.generation)",a)
     def test_no_dispatch_is_only_pre_history(self):
         s=read("src/schedm/PlanManager.cc")

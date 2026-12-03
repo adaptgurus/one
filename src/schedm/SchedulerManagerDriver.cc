@@ -71,7 +71,7 @@ void SchedulerManagerDriver::place() const
     // Pool observations below never acquire a cluster lock; the existing
     // native order remains plan -> VM/host -> admission.
     auto plan = Nebula::instance().get_planpool()->get(-1);
-    if (!plan || plan->state() == PlanState::APPLYING || plan->generating()) return;
+    if (!plan || plan->execution_pending() || plan->generating()) return;
     std::string epoch, admission_error;
     if (one_drs_admission::capture_start(epoch, admission_error) != one_drs_admission::OK) return;
     SchedRequest sr(vmpool, hpool, dspool, vnpool, upool, clpool);

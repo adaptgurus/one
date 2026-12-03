@@ -216,7 +216,8 @@ public:
 
     /**
      * Check if plan is completed and set appropriate state:
-     * DONE, TIMEOUT or ERROR depending on the state of the actions
+     * DONE or ERROR once every native action is resolved. A TIMEOUT action
+     * still owns its native work and prevents completion.
      */
     void check_completed();
 
@@ -227,6 +228,17 @@ public:
     const std::vector<PlanAction>& actions() const
     {
         return _actions;
+    }
+
+    // Also recognize outstanding actions in historical plans whose old
+    // scheduler published a terminal ERROR/TIMEOUT plan prematurely.
+    bool execution_pending() const
+    {
+        if (_state == PlanState::APPLYING) return true;
+        for (const auto& a : _actions)
+            if (a.state() == PlanState::APPLYING || a.state() == PlanState::TIMEOUT)
+                return true;
+        return false;
     }
 
     PlanAction* get_next_action();
@@ -243,13 +255,6 @@ public:
      */
     void timeout_actions(int timeout);
 
-    /**
-     * Count the number of actions per host and cluster
-     *
-     * @param cluster_actions Number of actions in the cluster
-     * @param host_actions Map of host_id to number of actions
-     */
-    void count_actions(int &cluster_actions, std::map<int, int>& host_actions);
 
 private:
     friend class PlanPool;

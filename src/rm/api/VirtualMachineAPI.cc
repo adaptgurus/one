@@ -4928,7 +4928,6 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
                                    bool             enforce,
                                    RequestAttributes& att)
 {
-    att.scheduler_history_attempted = true;
     one_drs_admission::MutationScope publication;
     if (!publication.ready() && enforce)
     {
@@ -4982,6 +4981,7 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
         vm->set_state(VirtualMachine::CHECKED_MIGRATE_PENDING);
     }
 
+    att.scheduler_history_attempted = true;
     if (((enforce || !att.plan_action.generation.empty() || !att.checked_plan_generation.empty()) ?
          vmpool->upsert_checked_history(vm) : vmpool->insert_history(vm)) != 0)
     {

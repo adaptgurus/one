@@ -260,6 +260,15 @@ void PlanManager::add_plan(const string& xml)
         return;
     }
 
+    for (const auto& action : plan.actions())
+    {
+        if (action.state()!=PlanState::READY)
+        {
+            NebulaLog::error("PLM","Optimizer response contains a non-READY native action");
+            return;
+        }
+    }
+
     if (plan.actions().empty() && plan.response_nonce().empty())
     {
         NebulaLog::debug("PLM", "Legacy plan has no actions, skipping...");
@@ -281,7 +290,7 @@ void PlanManager::add_plan(const string& xml)
             NebulaLog::error("PLM", "Plan not found, unable to update plan for cluster " + to_string(plan.cid()));
             return;
         }
-        if (cplan->state() == PlanState::APPLYING)
+        if (cplan->execution_pending())
         {
             NebulaLog::info("PLM", "Cannot add plan. A plan is already in progress.");
             return;
@@ -371,6 +380,8 @@ void PlanManager::add_plan(const string& xml)
 /* -------------------------------------------------------------------------- */
 static int start_check_plan(Plan& p, std::string& error)
 {
+    if(p.execution_pending())
+    {error="Original native action custody remains unresolved";return -1;}
     if(!p.explicit_move_nonce().empty())
     {error="Explicit native move requires its original one-shot checked authorization";return -1;}
     if (p.has_request())
@@ -388,6 +399,9 @@ static int start_check_plan(Plan& p, std::string& error)
             return -1;
         case PlanState::DONE:
             error = "Plan is already done";
+            return -1;
+        case PlanState::TIMEOUT:
+            error = "Timed-out native plan requires original outcome reconciliation";
             return -1;
         case PlanState::ERROR:
             error = "Plan is in error state";
@@ -664,7 +678,7 @@ void PlanManager::timer_action()
 
                 if (auto plan = plan_pool->get_ro(cid))
                 {
-                    if (plan->state() == PlanState::APPLYING)
+                    if (plan->execution_pending())
                     {
                         continue;
                     }
@@ -848,6 +862,50 @@ bool verified_guarded_fenced_source(const Plan& plan, const PlanAction& a,
         one_drs_fenced_recovery::known_source(*locked,source,error,a.host_id(),&proof)==one_drs_fenced_recovery::KNOWN &&
         source==locked->get_hid() && proof.survivor_scope && !proof.physical_evidence_sha256.empty();
 }
+bool dispatch_footprint(const Plan& plan, const PlanAction& a,
+                        one_drs_dispatch::Footprint& result,
+                        const VirtualMachine* locked=nullptr, bool started=false)
+{
+    auto& nd=Nebula::instance();
+    auto target=nd.get_hpool()->get_ro(a.host_id());
+    if (!target || a.vm_id()<0) return false;
+    result={a.vm_id(),-1,-1,a.host_id(),target->get_cluster_id()};
+    std::unique_ptr<VirtualMachine> snapshot;
+    if (!locked)
+    {
+        snapshot=nd.get_vmpool()->get_ro(a.vm_id());
+        locked=snapshot.get();
+    }
+    if (!locked) return false;
+    if (a.operation()=="migrate")
+    {
+        if (!locked->hasHistory()) return false;
+        const bool published=started && locked->plan_id()==plan.cid() &&
+            locked->action_id()==a.id() &&
+            locked->plan_action_generation()==plan.generation() &&
+            locked->get_hid()==a.host_id();
+        if (published)
+        {
+            if (!locked->hasPreviousHistory()) return false;
+            result.source=locked->get_previous_hid();
+            result.source_cluster=locked->get_previous_cid();
+        }
+        else
+        {
+            // Before target History publication (or after rollback), the
+            // current native host is the source. A foreign generation
+            // already on the target is not a proven original source.
+            if (started && locked->get_hid()==a.host_id()) return false;
+            result.source=locked->get_hid();
+            result.source_cluster=locked->get_cid();
+        }
+        auto source=nd.get_hpool()->get_ro(result.source);
+        if (!source || source->get_cluster_id()!=result.source_cluster) return false;
+    }
+    else if (a.operation()!="deploy") return false;
+    return result.valid() && (plan.cid()<0 || plan.cid()==result.target_cluster);
+}
+
 bool action_requires_enrollment_guard(const PlanAction& a, const VirtualMachine* locked=nullptr)
 {
     std::unique_ptr<VirtualMachine> snapshot;
@@ -858,7 +916,7 @@ bool action_requires_enrollment_guard(const PlanAction& a, const VirtualMachine*
 }
 }
 
-bool PlanManager::start_action(Plan& plan, PlanAction& action)
+bool PlanManager::start_action(Plan& plan, PlanAction& action, const one_drs_dispatch::Footprint& footprint)
 {
     const int plan_id = plan.cid();
     bool action_live=live_resched;
@@ -943,6 +1001,8 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     auto validate = [&](const VirtualMachine& vm) {
         try
         {
+            one_drs_dispatch::Footprint current;
+            if (!dispatch_footprint(plan,action,current,&vm) || !(current==footprint)) return false;
             auto target=Nebula::instance().get_hpool()->get_ro(action.host_id());
             if (!target || target->get_state()!=Host::MONITORED ||
                 !one_drs_production::host_ready(*target, false)) return false;
@@ -1092,7 +1152,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
                 vm->plan_id() == context.plan_id && vm->action_id() == context.action_id &&
                 vm->plan_action_generation() == context.generation &&
                 vm->get_hid() == context.target_host_id && vm->get_ds_id() == context.datastore_id;
-            if (vm && !published && plan.explicit_move_nonce().empty())
+            if (no_dispatch && vm && !published && plan.explicit_move_nonce().empty())
             {
                 context.transition = one_drs_admission::Transition::CLEANUP;
                 string ignored;
@@ -1100,7 +1160,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
             }
             else one_drs_admission::invalidate("NATIVE_API_ADMISSION_REQUIRES_RECONCILIATION", false);
         }
-        if (ra.group_placement_busy && admission == one_drs_admission::UNPROTECTED &&
+        if (no_dispatch && ra.group_placement_busy && admission == one_drs_admission::UNPROTECTED &&
             plan.explicit_move_nonce().empty())
         {
             // This flag is set only before API admission writes. A queued LCM
@@ -1110,7 +1170,10 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
             if (plan_pool->update(&plan) != 0) action.state(PlanState::ERROR);
             return false;
         }
-        action.state(PlanState::ERROR);
+        // Preserve uncertain asynchronous work under the original plan
+        // generation. A generic API failure after attempted History cannot
+        // release capacity or admit another native action.
+        action.state(no_dispatch ? PlanState::ERROR : PlanState::TIMEOUT);
 
         auto error_msg = Request::failure_message(rc, ra, aname, ra.resp_obj);
 
@@ -1237,11 +1300,17 @@ bool PlanManager::reconcile_fenced_poweroff(int vid, int plan_id, int action_id,
 
 /* -------------------------------------------------------------------------- */
 
-void PlanManager::execute_plan(Plan& plan)
+void PlanManager::execute_plan(Plan& plan, one_drs_dispatch::Budget& budget)
 {
     if (plan.state() != PlanState::APPLYING)
     {
-        NebulaLog::info("PLM", "Plan " + to_string(plan.cid()) + " is not applying");
+        if (plan.execution_pending())
+        {
+            // Preserve legacy timeout/error rows instead of allowing
+            // replacement of unresolved old actions. No new dispatch.
+            plan.state(PlanState::APPLYING);
+            fail_ready_actions(plan,"Historical native action awaits original reconciliation");
+        }
         return;
     }
 
@@ -1256,44 +1325,50 @@ void PlanManager::execute_plan(Plan& plan)
     }
 
     plan.timeout_actions(action_timeout);
-    if (admission == one_drs_admission::OK)
+    for (const auto& action : plan.actions())
     {
-        for (const auto& action : plan.actions())
+        if (action.state() == PlanState::TIMEOUT)
         {
-            if (action.state() == PlanState::TIMEOUT)
-            {
+            if (admission == one_drs_admission::OK)
                 one_drs_admission::invalidate("NATIVE_PROTECTED_ACTION_TIMED_OUT", false);
-                fail_ready_actions(plan, "Protected native action timed out; no later action is admitted");
-                finish_native_plan(plan);
-                return;
-            }
+            fail_ready_actions(plan, "Native action outcome unresolved after deadline; retain original action custody");
+            return;
         }
     }
 
-    // Update counter, num of running actions per host, per cluster
-    map<int, int> host_actions;
-    int           cluster_actions = 0;
-
-    plan.count_actions(cluster_actions, host_actions);
-
-    // Execute plan actions
+    // The shared budget includes all active native plans, not just this
+    // cluster's optimization plan. Global PLACE counts by actual cluster.
     while (auto action = plan.get_next_action())
     {
-        if (host_actions[action->host_id()] >= max_actions_per_host
-            || cluster_actions >= max_actions_per_cluster)
+        one_drs_dispatch::Footprint footprint;
+        if (!dispatch_footprint(plan,*action,footprint))
         {
+            // This is a pre-dispatch source/target identity failure.
+            action->state(PlanState::ERROR);
+            action->timestamp(time(nullptr));
+            one_drs_move::action_result(plan,*action,false);
             break;
         }
+        if (!budget.allows(footprint,max_actions_per_host,max_actions_per_cluster))
+            break;
 
-        if (start_action(plan, *action))
+        const bool accepted=start_action(plan,*action,footprint);
+        if (accepted || action->state()==PlanState::APPLYING || action->state()==PlanState::TIMEOUT)
         {
-            host_actions[action->host_id()]++;
-            cluster_actions++;
+            // Even an uncertain publication owns its original slots.
+            if (!budget.include(footprint))
+            {
+                fail_ready_actions(plan,"Native dispatch budget identity became unresolved");
+                break;
+            }
         }
-        else if (action->state() == PlanState::READY)
+        if (action->state()==PlanState::TIMEOUT)
         {
-            break; // Explicit nonmutating group-busy deferral.
+            fail_ready_actions(plan,"Native API outcome is unresolved; no later action is admitted");
+            break;
         }
+        if (!accepted && (action->state()==PlanState::READY || action->state()==PlanState::APPLYING))
+            break;
     }
 
     plan.check_completed();
@@ -1317,7 +1392,35 @@ void PlanManager::execute_plans()
     // driver. Later passes retry storage failures or a stalled admission queue.
     if (!nd.get_lcm()->recover_checked_migrations(new_epoch, term)) return;
     recovered_term = term;
-    auto plans = plan_pool->get_active_plans();
+    vector<int> plans;
+    if (plan_pool->get_active_plans(plans) != 0)
+    {
+        NebulaLog::error("PLM","Unable to read the complete native active-plan budget");
+        return;
+    }
+
+    one_drs_dispatch::Budget budget;
+    for (int id : plans)
+    {
+        auto plan=plan_pool->get_ro(id);
+        if (!plan)
+        {
+            NebulaLog::error("PLM","Native active-plan identity changed during budget observation");
+            return;
+        }
+        // A callback may have completed the plan since the list read.
+        if (!plan->execution_pending()) continue;
+        for (const auto& action : plan->actions())
+        {
+            if (action.state()!=PlanState::APPLYING && action.state()!=PlanState::TIMEOUT) continue;
+            one_drs_dispatch::Footprint footprint;
+            if (!dispatch_footprint(*plan,action,footprint,nullptr,true) || !budget.include(footprint))
+            {
+                NebulaLog::error("PLM","Unresolved original native action footprint; new dispatch held");
+                return;
+            }
+        }
+    }
 
     NebulaLog::info("PLM", "Found " + to_string(plans.size()) + " active plans");
 
@@ -1330,7 +1433,8 @@ void PlanManager::execute_plans()
             continue;
         }
 
-        execute_plan(*plan);
+        if (!plan->execution_pending()) continue;
+        execute_plan(*plan,budget);
 
         if (plan_pool->update(plan.get()) != 0)
         {

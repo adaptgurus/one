@@ -20,6 +20,7 @@
 #include "Listener.h"
 #include "Plan.h"
 #include "OneDB.h"
+#include "OneDRSDispatchBudget.h"
 
 #include <vector>
 #include <atomic>
@@ -125,12 +126,12 @@ private:
      */
     void timer_action();
 
-    bool start_action(Plan& plan, PlanAction& action);
+    bool start_action(Plan& plan, PlanAction& action, const one_drs_dispatch::Footprint& footprint);
 
     void action_finished(int plan_id, int action_id, PlanState state,
                          const std::string& generation = "");
 
-    void execute_plan(Plan& plan);
+    void execute_plan(Plan& plan, one_drs_dispatch::Budget& budget);
 
     void execute_plans();
 };

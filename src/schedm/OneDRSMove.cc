@@ -224,7 +224,7 @@ bool collect(int vid,int target,bool live,const RequestAttributes& att,Pending& 
     {error="Native source, policy, datastore or plan custody is unavailable";return false;}
     out.policy=cluster->template_sha256();out.base_plan=plan->sha256();
     out.caller_uid=att.uid;out.caller_gid=att.gid;
-    if(plan->generating()||plan->state()==PlanState::APPLYING)
+    if(plan->generating()||plan->execution_pending())
         block(s,"NATIVE_PLAN_BUSY","A native plan already owns this cluster");
     {
         Journal journal(vid);const auto previous=journal.unresolved();
@@ -697,7 +697,7 @@ bool checked(int vid,const std::string& expected,const std::string& raw,
 bool publish_authority(const Record& record,const std::string& token,const std::string& base,
                        Plan& current,const Plan& proposed,std::string& error)
 {
-    if(current.sha256()!=base||current.state()==PlanState::APPLYING||current.generating()||
+    if(current.sha256()!=base||current.execution_pending()||current.generating()||
        proposed.generation()!=record.generation||proposed.actions().size()!=1)
     {error="Native plan changed before move authorization";return false;}
     auto vm=Nebula::instance().get_vmpool()->get_ro(record.snapshot.vm_id);

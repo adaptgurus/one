@@ -95,21 +95,21 @@ std::unique_ptr<Plan> PlanPool::get_ro(int id)
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-vector<int> PlanPool::get_active_plans() const
+int PlanPool::get_active_plans(vector<int>& plans) const
 {
     ostringstream   sql;
 
     vector_cb<int>   cb;
-    std::vector<int> plans;
+    plans.clear();
 
     cb.set_callback(&plans);
 
     sql << "SELECT cid FROM " <<  one_db::plan_table
-        << " WHERE STATE = 1";
+        << " WHERE STATE IN (1,3,4) ORDER BY cid";
 
-    db->exec_rd(sql, &cb);
+    const int rc = db->exec_rd(sql, &cb);
 
     cb.unset_callback();
 
-    return plans;
+    return rc;
 }

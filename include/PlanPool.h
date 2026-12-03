@@ -88,10 +88,10 @@ public:
     }
 
     /**
-     * Get id of plans ready to be executed
-     * @return a vector with the active plan IDs
+     * Get applying plans and historical failed/expired plans for custody review
+     * @return 0 on complete read, nonzero on storage failure
      */
-    std::vector<int> get_active_plans() const;
+    int get_active_plans(std::vector<int>& plans) const;
 
 
 private:
