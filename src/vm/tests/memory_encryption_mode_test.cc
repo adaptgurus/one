@@ -41,4 +41,17 @@ int main()
     assert(!memory_encryption_allows_memory_transfer(Mode::SEV));
     assert(!memory_encryption_allows_memory_transfer(Mode::SEV_ES));
     assert(!memory_encryption_allows_memory_transfer(Mode::INVALID));
+
+    assert(memory_encryption_host_eligible(Mode::NONE, "", "", "", "", 0, 0));
+    assert(memory_encryption_host_eligible(Mode::SEV, "OK", "YES", "NO", "1000", 1200, 600));
+    assert(memory_encryption_host_eligible(Mode::SEV_ES, "OK", "NO", "YES", "1000", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "OK", "NO", "YES", "1000", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV_ES, "OK", "YES", "NO", "1000", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "UNKNOWN", "YES", "YES", "1000", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "OK", "YES", "NO", "1000", 1601, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "OK", "YES", "NO", "1201", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "OK", "YES", "NO", "1000x", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "OK", "YES", "NO", "0", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::SEV, "OK", "YES", "NO", "", 1200, 600));
+    assert(!memory_encryption_host_eligible(Mode::INVALID, "OK", "YES", "YES", "1000", 1200, 600));
 }

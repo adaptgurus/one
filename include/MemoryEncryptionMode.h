@@ -16,7 +16,9 @@
 #ifndef MEMORY_ENCRYPTION_MODE_H_
 #define MEMORY_ENCRYPTION_MODE_H_
 
+#include <charconv>
 #include <cstddef>
+#include <system_error>
 #include <string>
 
 // Only modes with an explicit native KVM launch implementation are admitted.
@@ -58,6 +60,39 @@ inline MemoryEncryptionMode memory_encryption_mode(std::size_t vectors,
 inline bool memory_encryption_allows_memory_transfer(MemoryEncryptionMode mode)
 {
     return mode == MemoryEncryptionMode::NONE;
+}
+
+// Explicit host capability is necessary but is not hardware attestation or
+// capacity reservation. Never infer a legacy mode from a highest-mode label.
+inline bool memory_encryption_host_eligible(MemoryEncryptionMode mode,
+        const std::string& status, const std::string& sev,
+        const std::string& sev_es, const std::string& observed_at,
+        long long now, long long max_age)
+{
+    if (mode == MemoryEncryptionMode::NONE)
+    {
+        return true;
+    }
+
+    if (mode == MemoryEncryptionMode::INVALID || status != "OK" ||
+            max_age <= 0 || observed_at.empty())
+    {
+        return false;
+    }
+
+    long long observed = 0;
+    const auto result = std::from_chars(observed_at.data(),
+                        observed_at.data() + observed_at.size(), observed);
+
+    if (result.ec != std::errc() ||
+            result.ptr != observed_at.data() + observed_at.size() ||
+            observed <= 0 || now < observed || now - observed > max_age)
+    {
+        return false;
+    }
+
+    return mode == MemoryEncryptionMode::SEV ? sev == "YES" :
+           mode == MemoryEncryptionMode::SEV_ES && sev_es == "YES";
 }
 
 #endif /* MEMORY_ENCRYPTION_MODE_H_ */

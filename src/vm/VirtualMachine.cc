@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 #include "VirtualMachine.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -1817,31 +1818,26 @@ int VirtualMachine::automatic_requirements(set<int>& cluster_ids,
         }
     }
 
-    const VectorAttribute * memory_encryption = obj_template->get("MEMORY_ENCRYPTION");
+    const auto encryption_mode = native_vm_memory_mode(this);
 
-    if (memory_encryption != nullptr)
+    if (encryption_mode == MemoryEncryptionMode::INVALID)
     {
-        std::string type = memory_encryption->vector_value("TYPE");
+        error_str = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
+    }
 
-        if (!type.empty())
+    if (encryption_mode == MemoryEncryptionMode::SEV ||
+            encryption_mode == MemoryEncryptionMode::SEV_ES)
+    {
+        const char* attribute = encryption_mode == MemoryEncryptionMode::SEV ?
+                                "MEMORY_ENCRYPTION_SEV" : "MEMORY_ENCRYPTION_SEV_ES";
+        if (!oss.str().empty())
         {
-            std::string requirement;
-
-            if (type == "SEV")
-            {
-                requirement = "SEV*";
-            }
-            else if (type == "SEV-ES")
-            {
-                requirement = "SEV-*";
-            }
-            else // SEV-SNP, TDX
-            {
-                requirement = type;
-            }
-
-            oss << " & (MEMORY_ENCRYPTION = \"" << requirement << "\")";
+            oss << " & ";
         }
+
+        oss << "(MEMORY_ENCRYPTION_PROBE_STATUS = \"OK\") & ("
+            << attribute << " = \"YES\")";
     }
 
     obj_template->add("AUTOMATIC_REQUIREMENTS", oss.str());
