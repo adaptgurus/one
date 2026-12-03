@@ -25,10 +25,16 @@
 
 namespace kvm_raw_memory_boundary
 {
-inline bool safe_nodes(const xmlNode* node, bool protected_vm)
+inline bool safe_nodes(const xmlNode* node, bool protected_vm,
+                       const xmlNode* permitted_launch = nullptr)
 {
     for (; node != nullptr; node = node->next)
     {
+        if (node == permitted_launch)
+        {
+            continue;
+        }
+
         if (node->type == XML_ELEMENT_NODE)
         {
             // RAW cannot supply an alternate launch policy or arbitrary QEMU
@@ -62,6 +68,38 @@ inline bool safe_nodes(const xmlNode* node, bool protected_vm)
 
     return true;
 }
+
+using DomainDocument = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
+
+inline DomainDocument parse_domain(const std::string& xml)
+{
+    if (xml.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    {
+        return DomainDocument(nullptr, xmlFreeDoc);
+    }
+
+    std::unique_ptr<xmlParserCtxt, decltype(&xmlFreeParserCtxt)>
+        ctxt(xmlNewParserCtxt(), xmlFreeParserCtxt);
+
+    if (!ctxt)
+    {
+        return DomainDocument(nullptr, xmlFreeDoc);
+    }
+
+    DomainDocument doc(
+        xmlCtxtReadMemory(ctxt.get(), xml.data(), static_cast<int>(xml.size()),
+                          nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR |
+                          XML_PARSE_NOWARNING), xmlFreeDoc);
+
+    if (!doc || !ctxt->wellFormed || !ctxt->nsWellFormed ||
+            doc->intSubset || doc->extSubset)
+    {
+        return DomainDocument(nullptr, xmlFreeDoc);
+    }
+
+    return doc;
+}
+
 }
 
 // The native typed mode is the only managed source of launch security.
@@ -82,26 +120,8 @@ inline bool kvm_raw_memory_safe(const std::string& raw, MemoryEncryptionMode mod
     const std::string xml = "<domain xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>" +
                             raw + "</domain>";
 
-    if (xml.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-    {
-        return false;
-    }
-
-    std::unique_ptr<xmlParserCtxt, decltype(&xmlFreeParserCtxt)>
-        ctxt(xmlNewParserCtxt(), xmlFreeParserCtxt);
-
-    if (!ctxt)
-    {
-        return false;
-    }
-
-    std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
-        xmlCtxtReadMemory(ctxt.get(), xml.data(), static_cast<int>(xml.size()),
-                          nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR |
-                          XML_PARSE_NOWARNING), xmlFreeDoc);
-
-    if (!doc || !ctxt->wellFormed || !ctxt->nsWellFormed ||
-            doc->intSubset || doc->extSubset)
+    auto doc = kvm_raw_memory_boundary::parse_domain(xml);
+    if (!doc)
     {
         return false;
     }
@@ -115,6 +135,101 @@ inline bool kvm_raw_memory_safe(const std::string& raw, MemoryEncryptionMode mod
 
     return kvm_raw_memory_boundary::safe_nodes(root->children,
             mode != MemoryEncryptionMode::NONE);
+}
+
+// Verify actual generated XML before the native deploy callback is dispatched.
+inline bool kvm_generated_memory_safe(const std::string& xml, MemoryEncryptionMode mode)
+{
+    if (mode == MemoryEncryptionMode::INVALID)
+    {
+        return false;
+    }
+
+    auto doc = kvm_raw_memory_boundary::parse_domain(xml);
+    if (!doc)
+    {
+        return false;
+    }
+
+    const auto* root = xmlDocGetRootElement(doc.get());
+    if (!root || root->ns || !xmlStrEqual(root->name, BAD_CAST "domain"))
+    {
+        return false;
+    }
+
+    const xmlNode* launch = nullptr;
+    for (const auto* node = root->children; node; node = node->next)
+    {
+        if (node->type == XML_ELEMENT_NODE &&
+                xmlStrEqual(node->name, BAD_CAST "launchSecurity"))
+        {
+            if (launch || node->ns)
+            {
+                return false;
+            }
+            launch = node;
+        }
+    }
+
+    if (mode == MemoryEncryptionMode::NONE)
+    {
+        return !launch && kvm_raw_memory_boundary::safe_nodes(root->children, false);
+    }
+
+    if (!launch)
+    {
+        return false;
+    }
+
+    // Exactly the generated native SEV launch type, no extra controls or
+    // alternate security payload. The native generator supplies only policy.
+    const auto* attribute = launch->properties;
+    if (!attribute || attribute->next || attribute->ns ||
+            !xmlStrEqual(attribute->name, BAD_CAST "type"))
+    {
+        return false;
+    }
+
+    xmlChar* type = xmlGetProp(launch, BAD_CAST "type");
+    const bool type_ok = xmlStrEqual(type, BAD_CAST "sev");
+    xmlFree(type);
+    if (!type_ok)
+    {
+        return false;
+    }
+
+    const xmlNode* policy = nullptr;
+    for (const auto* child = launch->children; child; child = child->next)
+    {
+        if (child->type == XML_TEXT_NODE &&
+                xmlIsBlankNode(const_cast<xmlNode*>(child)))
+        {
+            continue;
+        }
+
+        if (policy || child->type != XML_ELEMENT_NODE || child->ns ||
+                child->properties || !xmlStrEqual(child->name, BAD_CAST "policy"))
+        {
+            return false;
+        }
+
+        policy = child;
+    }
+
+    if (!policy || !policy->children || policy->children->next ||
+            policy->children->type != XML_TEXT_NODE)
+    {
+        return false;
+    }
+
+    xmlChar* value = xmlNodeGetContent(policy);
+    const bool policy_ok = xmlStrEqual(value, BAD_CAST
+                           (mode == MemoryEncryptionMode::SEV_ES ?
+                            "0x00000007" : "0x00000003"));
+    xmlFree(value);
+
+    return policy_ok && kvm_raw_memory_boundary::safe_nodes(root->children,
+                        false, launch);
 }
 
 #endif /* KVM_RAW_MEMORY_BOUNDARY_H_ */

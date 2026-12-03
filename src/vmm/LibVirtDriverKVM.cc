@@ -32,6 +32,7 @@
 #include <libgen.h>
 #include <math.h>
 #include <iomanip>
+#include <iterator>
 
 using namespace std;
 
@@ -2907,6 +2908,30 @@ int LibVirtDriver::deployment_description_kvm(
          << "\t</metadata>\n";
 
     file << "</domain>" << endl;
+    file.close();
+
+    if (file.fail())
+    {
+        vm->log("VMM", Log::ERROR, "Could not complete KVM deployment file.");
+        return -1;
+    }
+
+    // Re-read the actual file, not a template or expected value. Refuse
+    // dispatch if serialization lost or changed the admitted launch policy.
+    ifstream generated(file_name.c_str(), ios::in | ios::binary);
+    if (!generated)
+    {
+        vm->log("VMM", Log::ERROR, "Could not read generated KVM deployment file.");
+        return -1;
+    }
+
+    const string domain_xml((istreambuf_iterator<char>(generated)),
+                            istreambuf_iterator<char>());
+    if (generated.bad() || !kvm_generated_memory_safe(domain_xml, encryption_mode))
+    {
+        vm->log("VMM", Log::ERROR, "Generated KVM launch security does not match admission.");
+        return -1;
+    }
 
     return 0;
 }
