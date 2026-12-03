@@ -16,6 +16,7 @@
 
 #include "LibVirtDriver.h"
 #include "MemoryEncryptionMode.h"
+#include "KVMRawMemoryBoundary.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -787,6 +788,28 @@ int LibVirtDriver::deployment_description_kvm(
     {
         vm->log("VMM", Log::ERROR,
                 "Unsupported or ambiguous MEMORY_ENCRYPTION; refusing deployment.");
+        return -1;
+    }
+
+    // Validate every effective RAW fragment, including administrator defaults.
+    // This security check is independent of RAW/VALIDATE schema opt-out.
+    vm->get_template_attribute("RAW", raw);
+
+    for (const auto* fragment : raw)
+    {
+        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM") &&
+                !kvm_raw_memory_safe(fragment->vector_value("DATA"), encryption_mode))
+        {
+            vm->log("VMM", Log::ERROR, "RAW XML conflicts with managed launch security.");
+            return -1;
+        }
+    }
+
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+
+    if (!kvm_raw_memory_safe(default_raw, encryption_mode))
+    {
+        vm->log("VMM", Log::ERROR, "Host/cluster RAW XML conflicts with managed launch security.");
         return -1;
     }
 
@@ -2786,20 +2809,13 @@ int LibVirtDriver::deployment_description_kvm(
     // ------------------------------------------------------------------------
     // Raw KVM attributes
     // ------------------------------------------------------------------------
-    num = vm->get_template_attribute("RAW", raw);
-
-    for (int i=0; i<num; i++)
+    for (const auto* fragment : raw)
     {
-        type = raw[i]->vector_value("TYPE");
-
-        if ( one_util::icasecmp(type, "KVM") )
+        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM"))
         {
-            data = raw[i]->vector_value("DATA");
-            file << "\t" << data << endl;
+            file << "\t" << fragment->vector_value("DATA") << endl;
         }
     }
-
-    get_attribute(nullptr, host, cluster, "RAW", default_raw);
 
     if ( !default_raw.empty() )
     {

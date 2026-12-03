@@ -19,6 +19,7 @@
 #include "XenDriver.h"
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
+#include "KVMRawMemoryBoundary.h"
 #include "NebulaUtil.h"
 #include "TransferManager.h"
 #include "LifeCycleManager.h"
@@ -159,6 +160,20 @@ int VirtualMachineManager::start()
 
 int VirtualMachineManager::validate_raw(const Template * vmt, string& error_str)
 {
+    vector<const VectorAttribute *> raw_fragments;
+    vmt->get("RAW", raw_fragments);
+
+    for (const auto* fragment : raw_fragments)
+    {
+        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM") &&
+                !kvm_raw_memory_safe(fragment->vector_value("DATA"),
+                                     MemoryEncryptionMode::NONE))
+        {
+            error_str = "RAW XML conflicts with managed launch security";
+            return -1;
+        }
+    }
+
     const VectorAttribute * raw = vmt->get("RAW");
 
     if (raw == nullptr)
