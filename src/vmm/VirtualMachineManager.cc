@@ -19,7 +19,7 @@
 #include "XenDriver.h"
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
-#include "KVMRawMemoryBoundary.h"
+#include "NativeVMMemoryPolicy.h"
 #include "NebulaUtil.h"
 #include "TransferManager.h"
 #include "LifeCycleManager.h"
@@ -525,6 +525,12 @@ void VirtualMachineManager::trigger_save(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "save_action, unqualified VM encryption configuration";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -1193,6 +1199,12 @@ void VirtualMachineManager::trigger_migrate(int vid)
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "migrate_action, unqualified VM encryption configuration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1292,6 +1304,12 @@ void VirtualMachineManager::trigger_restore(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "restore_action, unqualified VM encryption configuration";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -1674,6 +1692,12 @@ void VirtualMachineManager::trigger_snapshot_create(int vid)
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "snapshot_create_action, unqualified VM encryption configuration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1745,6 +1769,12 @@ void VirtualMachineManager::trigger_snapshot_revert(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "snapshot_revert_action, unqualified VM encryption configuration";
+            goto error_common;
         }
 
         if (!vm->hasHistory())

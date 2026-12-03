@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "VirtualMachineAPI.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
 #include "ClusterPool.h"
@@ -601,6 +602,13 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    if (vm->get_state() == VirtualMachine::STOPPED &&
+            !native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Checkpoint deployment is not qualified for this VM encryption configuration";
+        return Request::ACTION;
+    }
+
     if ( !check_host(hid, enforce || vm->is_pinned(), vm.get(), att.resp_msg) )
     {
         return Request::ACTION;
@@ -759,6 +767,20 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()) &&
+            (action == VMActions::STOP_ACTION ||
+             action == VMActions::SUSPEND_ACTION ||
+             action == VMActions::RESCHED_ACTION ||
+             (action == VMActions::RESUME_ACTION &&
+              (vm->get_state() == VirtualMachine::STOPPED ||
+               vm->get_state() == VirtualMachine::SUSPENDED ||
+               (vm->get_state() == VirtualMachine::ACTIVE &&
+                vm->get_lcm_state() == VirtualMachine::UNKNOWN)))))
+    {
+        att.resp_msg = "Memory checkpoint or movement is not qualified for this VM encryption configuration";
+        return Request::ACTION;
     }
 
     switch (action)
@@ -949,6 +971,13 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    // Cold relocation is a separately qualified profile as well.
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Migration is not qualified for this VM encryption configuration";
+        return Request::ACTION;
     }
 
     if (vm->is_previous_history_open() ||
@@ -2809,6 +2838,12 @@ Request::ErrorCode VirtualMachineAPI::snapshot_create(int vid,
     // Check if the action is supported for imported VMs
     if (auto vm = vmpool->get_ro(vid))
     {
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            att.resp_msg = "Full VM snapshot is not qualified for this VM encryption configuration";
+            return Request::ACTION;
+        }
+
         auto vm_bck = vm->backups();
 
         if ( vm_bck.configured() && vm_bck.mode() == Backups::INCREMENT )
@@ -2917,6 +2952,12 @@ Request::ErrorCode VirtualMachineAPI::snapshot_revert(int vid,
     if ( auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS )
     {
         return ec;
+    }
+
+    if (auto vm = vmpool->get_ro(vid); vm && !native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Full VM snapshot revert is not qualified for this VM encryption configuration";
+        return Request::ACTION;
     }
 
     auto dm = Nebula::instance().get_dm();
