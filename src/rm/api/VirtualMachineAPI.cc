@@ -602,6 +602,12 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
     if (vm->get_state() == VirtualMachine::STOPPED &&
             !native_vm_allows_memory_transfer(vm.get()))
     {
@@ -767,6 +773,12 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
     }
 
     if (!native_vm_allows_memory_transfer(vm.get()) &&
@@ -971,6 +983,12 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
     }
 
     // Cold relocation is a separately qualified profile as well.
@@ -3308,6 +3326,12 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
     }
 
     auto dm = Nebula::instance().get_dm();

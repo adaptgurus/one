@@ -68,6 +68,11 @@ class VmmAction
 
         @data = {}
 
+        if @main_action == :deploy
+            @data[:protected_launch_attempt] =
+                @xml_data.elements['VM/TEMPLATE/LS_NATIVE_LAUNCH_ATTEMPT']&.text
+        end
+
         # Check if SSH Forward Agent should be activated
         forward = @vmm.options[:delegate_actions].key?(action.to_s.upcase)
 
@@ -152,6 +157,10 @@ class VmmAction
 
         if DriverExecHelper.failed?(result)
             info << (@data[:failed_info] || '-')
+        elsif @main_action == :deploy && @data[:protected_launch_attempt]
+            # The final receipt is sent only after the original native
+            # network post-boot step has also completed successfully.
+            info << (@data[:protected_launch_receipt] || '-')
         elsif !@data["#{@main_action}_info".to_sym].nil?
             info << @data["#{@main_action}_info".to_sym]
         end
@@ -273,6 +282,25 @@ class VmmAction
             else
                 result = DriverExecHelper.const_get(:RESULT)[:failure]
                 info   = "No driver in #{step[:action]}"
+            end
+
+            # Keep the protected receipt distinct from the deploy UUID
+            # passed to the existing network driver. An old host script
+            # returning only a UUID cannot acknowledge a protected launch.
+            if @main_action == :deploy && step[:action] == :deploy &&
+               @data[:protected_launch_attempt] && !DriverExecHelper.failed?(result)
+                fields = info.strip.split
+                uuid_pattern = /\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/
+                if fields.length != 3 || !uuid_pattern.match?(fields[0]) ||
+                   fields[1] != 'LS_NATIVE_LAUNCH_VERIFIED' ||
+                   fields[2] != @data[:protected_launch_attempt] ||
+                   !uuid_pattern.match?(fields[2])
+                    result = DriverExecHelper::RESULT[:failure]
+                    info = 'NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected launch receipt mismatch.'
+                else
+                    @data[:protected_launch_receipt] = fields.join(' ')
+                    info = fields[0]
+                end
             end
 
             # Save the step info

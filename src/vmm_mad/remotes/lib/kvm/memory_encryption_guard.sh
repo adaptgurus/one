@@ -60,6 +60,20 @@ kvm_memory_intent()
     printf '%s %s\n' "one-$identity" "$encryption"
 }
 
+kvm_memory_attempt()
+{
+    local xml=$1 mode=$2 count value
+    count=$(kvm_memory_xpath "$xml" 'count(/VM/TEMPLATE/LS_NATIVE_LAUNCH_ATTEMPT)') || return 1
+    if [[ "$mode" == NONE ]]; then
+        [[ "$count" == 0 ]]
+        return
+    fi
+    [[ "$count" == 1 && $(kvm_memory_xpath "$xml" 'count(/VM/TEMPLATE/LS_NATIVE_LAUNCH_ATTEMPT/*)') == 0 ]] || return 1
+    value=$(kvm_memory_xpath "$xml" 'string(/VM/TEMPLATE/LS_NATIVE_LAUNCH_ATTEMPT)') || return 1
+    kvm_memory_uuid_valid "$value" || return 1
+    printf '%s' "$value"
+}
+
 kvm_memory_uuid_valid()
 {
     [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
@@ -67,7 +81,14 @@ kvm_memory_uuid_valid()
 
 kvm_memory_domain_matches()
 {
-    local xml=$1 name=$2 mode=$3 uuid=$4 policy expected actual_uuid uuid_count
+    local xml=$1 name=$2 mode=$3 uuid=$4 attempt=${5:-} policy expected actual_uuid uuid_count
+    local metadata_path='/domain/metadata/*[local-name()="vm" and namespace-uri()="http://opennebula.org/xmlns/libvirt/1.0"]/*[local-name()="launch_attempt" and namespace-uri()="http://opennebula.org/xmlns/libvirt/1.0"]'
+    if [[ -n "$attempt" ]]; then
+        kvm_memory_uuid_valid "$attempt" || return 1
+        [[ $(kvm_memory_xpath "$xml" "count($metadata_path)") == 1 &&
+           $(kvm_memory_xpath "$xml" "count($metadata_path/*)") == 0 &&
+           $(kvm_memory_xpath "$xml" "string($metadata_path)") == "$attempt" ]] || return 1
+    fi
     [[ $(kvm_memory_xpath "$xml" 'count(/domain/name) = 1 and count(/domain/name/*) = 0') == true ]] || return 1
     [[ $(kvm_memory_xpath "$xml" 'string(/domain/name)') == "$name" ]] || return 1
     [[ $(kvm_memory_xpath "$xml" 'count(//*[namespace-uri()="http://libvirt.org/schemas/domain/qemu/1.0"]) = 0') == true ]] || return 1
@@ -109,7 +130,7 @@ kvm_memory_domain_matches()
 # and paused state are observed. No blind destroy or retry on ambiguity.
 kvm_memory_create()
 {
-    local deployment=$1 name=$2 mode=$3 expected_uuid=$4 uuid observed state
+    local deployment=$1 name=$2 mode=$3 expected_uuid=$4 attempt=${5:-} uuid observed state
     case "$mode" in
         NONE)
             virsh --connect "$LIBVIRT_URI" create "$deployment" >/dev/null || {
@@ -145,12 +166,24 @@ kvm_memory_create()
             error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected domain state unavailable; not resumed."
             return 1
         }
-        if [[ "$state" != paused ]] || ! kvm_memory_domain_matches "$observed" "$name" "$mode" "$uuid"; then
+        if [[ "$state" != paused ]] || ! kvm_memory_domain_matches "$observed" "$name" "$mode" "$uuid" "$attempt"; then
             error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected launch readback mismatch; not resumed."
             return 1
         fi
         if ! virsh --connect "$LIBVIRT_URI" resume "$uuid" >/dev/null; then
             error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected resume outcome unverified."
+            return 1
+        fi
+        observed=$(virsh --connect "$LIBVIRT_URI" dumpxml "$uuid") || {
+            error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: post-resume domain XML unavailable."
+            return 1
+        }
+        state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" domstate "$uuid") || {
+            error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: post-resume domain state unavailable."
+            return 1
+        }
+        if [[ "$state" != running ]] || ! kvm_memory_domain_matches "$observed" "$name" "$mode" "$uuid" "$attempt"; then
+            error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: post-resume launch verification mismatch."
             return 1
         fi
     fi

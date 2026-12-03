@@ -34,17 +34,32 @@ MEMORY_INTENT=$(kvm_memory_intent "$VM_XML") || {
     exit 1
 }
 read -r DOMAIN_ID MEMORY_MODE <<< "$MEMORY_INTENT"
+MEMORY_ATTEMPT=$(kvm_memory_attempt "$VM_XML" "$MEMORY_MODE") || {
+    error_message "Native launch attempt identity is missing or ambiguous."
+    exit 1
+}
 DEPLOY_XML=$(cat "$DEP_FILE") || exit 1
 EXPECTED_UUID=$(kvm_memory_xpath "$DEPLOY_XML" 'string(/domain/uuid)') || exit 1
 if [[ -n "$EXPECTED_UUID" ]] && ! kvm_memory_uuid_valid "$EXPECTED_UUID"; then
     error_message "Native deployment UUID is invalid."
     exit 1
 fi
-if ! kvm_memory_domain_matches "$DEPLOY_XML" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID"; then
+if ! kvm_memory_domain_matches "$DEPLOY_XML" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT"; then
     error_message "Native deployment does not match memory encryption intent."
     exit 1
 fi
 unset VM_XML DEPLOY_XML
+
+# Reserve this exact attempt once on the original host. A generic driver
+# retry must not repeat a create after an ambiguous effect. The original
+# native VM directory owns this marker; no independent cleanup is invented.
+if [[ "$MEMORY_MODE" != NONE ]]; then
+    if ! mkdir "$DEP_FILE_LOCATION/.ls-native-launch-$MEMORY_ATTEMPT"; then
+        error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected attempt already dispatched or cannot reserve."
+        exit 1
+    fi
+fi
+
 
 #-------------------------------------------------------------------------------
 # Resolve disk.<disk_id> links for file-based disks
@@ -108,7 +123,9 @@ fi
 # Create vGPU following NVIDIA official guide:
 #     https://docs.nvidia.com/grid/latest/pdf/grid-vgpu-user-guide.pdf
 #-------------------------------------------------------------------------------
-(sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "CREATE" "$DEP_FILE_LOCATION/vm.xml"
+if [[ "$MEMORY_MODE" == NONE ]]; then
+    (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "CREATE" "$DEP_FILE_LOCATION/vm.xml"
+fi
 
 #---------------------------------------------------------------------------
 # Recover vTPM directory
@@ -130,13 +147,20 @@ fi
 
 # Recheck after native disk-path transformations, immediately before create.
 DEPLOY_XML=$(cat "$DEP_FILE") || exit 1
-if ! kvm_memory_domain_matches "$DEPLOY_XML" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID"; then
+if ! kvm_memory_domain_matches "$DEPLOY_XML" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT"; then
     error_message "Final native deployment does not match memory encryption intent."
     exit 1
 fi
 unset DEPLOY_XML
 
-UUID=$(kvm_memory_create "$DEP_FILE" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID") || exit 1
+UUID=$(kvm_memory_create "$DEP_FILE" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT") || exit 1
+
+if [[ "$MEMORY_MODE" != NONE ]]; then
+    # Full memory snapshots are not qualified for this profile. Do not
+    # redefine historical snapshot XML or mix its stdout into the receipt.
+    printf '%s LS_NATIVE_LAUNCH_VERIFIED %s\n' "$UUID" "$MEMORY_ATTEMPT"
+    exit 0
+fi
 
 echo "$UUID"
 

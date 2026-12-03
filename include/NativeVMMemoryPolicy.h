@@ -17,6 +17,7 @@
 #define NATIVE_VM_MEMORY_POLICY_H_
 
 #include "KVMRawMemoryBoundary.h"
+#include "NativeLaunchReceipt.h"
 #include "VirtualMachine.h"
 #include "NebulaUtil.h"
 
@@ -71,6 +72,33 @@ inline MemoryEncryptionMode native_vm_memory_mode(const VirtualMachine* vm)
 inline bool native_vm_allows_memory_transfer(const VirtualMachine* vm)
 {
     return memory_encryption_allows_memory_transfer(native_vm_memory_mode(vm));
+}
+
+// An outstanding native attempt persists in TEMPLATE across controller
+// restarts. Even malformed records block replay; USER_TEMPLATE is irrelevant.
+inline bool native_launch_pending(const VirtualMachine* vm)
+{
+    std::vector<const VectorAttribute*> vectors;
+    std::vector<const SingleAttribute*> scalars;
+    vm->get_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", vectors);
+    vm->get_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", scalars);
+    return !vectors.empty() || !scalars.empty();
+}
+
+inline std::string native_launch_pending_token(const VirtualMachine* vm)
+{
+    std::vector<const VectorAttribute*> vectors;
+    std::vector<const SingleAttribute*> scalars;
+    vm->get_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", vectors);
+    vm->get_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", scalars);
+    std::string token;
+    if (!vectors.empty() || scalars.size() != 1 ||
+        !vm->get_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", token) ||
+        !native_launch_uuid(token))
+    {
+        return {};
+    }
+    return token;
 }
 
 #endif /* NATIVE_VM_MEMORY_POLICY_H_ */
