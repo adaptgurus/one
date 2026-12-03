@@ -893,13 +893,16 @@ SCHEDULER_DRIVER_ONEDRS_SCRIPTS="src/schedm_mad/remotes/one_drs/place \
             src/schedm_mad/remotes/one_drs/native_automation_context.py \
             src/schedm_mad/remotes/one_drs/native_automation_startup.py"
 
-SCHEDULER_DRIVER_ONEDRS_VENDOR="src/schedm_mad/remotes/one_drs/vendor/lib/PuLP-2.9.0.dist-info/ \
+SCHEDULER_DRIVER_ONEDRS_VENDOR="src/schedm_mad/remotes/one_drs/vendor/lib/pulp-3.3.2.dist-info/ \
             src/schedm_mad/remotes/one_drs/vendor/lib/bin/ \
             src/schedm_mad/remotes/one_drs/vendor/lib/pulp/ \
-            src/schedm_mad/remotes/one_drs/vendor/lib/typing_extensions-4.12.2.dist-info/ \
+            src/schedm_mad/remotes/one_drs/vendor/lib/typing_extensions-4.15.0.dist-info/ \
             src/schedm_mad/remotes/one_drs/vendor/lib/typing_extensions.py \
             src/schedm_mad/remotes/one_drs/vendor/lib/xsdata/ \
-            src/schedm_mad/remotes/one_drs/vendor/lib/xsdata-24.12.dist-info/"
+            src/schedm_mad/remotes/one_drs/vendor/lib/xsdata-26.2.dist-info/ \
+            src/schedm_mad/remotes/one_drs/vendor/lib/yaml/ \
+            src/schedm_mad/remotes/one_drs/vendor/lib/_yaml/ \
+            src/schedm_mad/remotes/one_drs/vendor/lib/PyYAML-6.0.1.dist-info/"
 
 #-------------------------------------------------------------------------------
 # OneBEX files, to be installed under $REMOTES_LOCATION/onebex (except config)
@@ -1323,8 +1326,18 @@ for i in $INSTALL_SET; do
         mkdir -p "$DESTDIR$DST"
     fi
 
+    if [ "$SRC" = "SCHEDULER_DRIVER_ONEDRS_VENDOR" ] && [ "$UNINSTALL" = "no" ]; then
+        for f in $SRC_FILES; do
+            if [ ! -e "$SRC_DIR/$f" ]; then
+                echo "Missing pinned OneDRS vendor payload: $f" >&2
+                exit 1
+            fi
+        done
+    fi
     for f in $SRC_FILES; do
-        if [ "$SRC" = "ONEDRS_SHARED_SECURITY_FILES" ]; then
+        if [ "$SRC" = "SCHEDULER_DRIVER_ONEDRS_VENDOR" ] && [ "$UNINSTALL" = "no" ]; then
+            do_file "$f" "$DST" || exit 1
+        elif [ "$SRC" = "ONEDRS_SHARED_SECURITY_FILES" ]; then
             OLD_LINK=$LINK
             LINK="no"
             do_file "$f" "$DST"

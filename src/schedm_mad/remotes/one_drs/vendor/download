@@ -15,6 +15,12 @@
 # limitations under the License.                                             #
 # -------------------------------------------------------------------------- #
 
+# A failed download must fail the source build, not publish a partial vendor tree.
+set -euo pipefail
+# The qualified EL9 scheduler is Python 3.12; other build profiles may supply
+# their explicit interpreter, without changing runtime qualification policy.
+readonly PYTHON_BIN="${ONEDRS_VENDOR_PYTHON:-python3.12}"
+
 # Prepare target directory
 readonly SELF=$(realpath "$0" | xargs dirname) && cd "$SELF/"
 
@@ -27,13 +33,16 @@ declare -A PACKAGES=(
     ["pulp"]="3.3.2"
     ["xsdata"]="26.2"
     ["typing-extensions"]="4.15.0"
+    ["PyYAML"]="6.0.1"
 )
 
+requirements=()
 for package in "${!PACKAGES[@]}"; do
     version="${PACKAGES[$package]}"
-    echo "Installing $package==$version..."
-    pip install --no-deps --target=lib "$package==$version"
+    requirements+=("$package==$version")
 done
+"$PYTHON_BIN" -m pip install --disable-pip-version-check --no-deps --no-compile \
+    --only-binary=:all: --target=lib "${requirements[@]}"
 
 # Remove precompiled bytecode
 find "$SELF/lib/" -type d -name "__pycache__" -exec rm -rf {} +

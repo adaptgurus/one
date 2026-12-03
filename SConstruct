@@ -246,7 +246,12 @@ if download == 'yes':
     for t in tools:
         tool = t.rstrip().decode()
         print("Executing: {}".format(tool))
-        Popen(tool)
+        if tool.endswith('/one_drs/vendor/download'):
+            # The pinned scheduler metadata must be complete before packaging.
+            if Popen([tool]).wait() != 0:
+                raise RuntimeError('OneDRS vendor dependency build failed')
+        else:
+            Popen(tool)
 
 # Rubygem generation
 main_env.Append(rubygems=ARGUMENTS.get('rubygems', 'no'))

@@ -240,7 +240,10 @@ class SolverBindingTests(unittest.TestCase):
 class SyntheticFileCustodyTests(unittest.TestCase):
     """Mutate private test files only; no captured or installed binary is edited."""
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="synthetic-solver-")
+        # The real custody guard rejects writable ancestors, including /tmp.
+        # Keep these synthetic files below the protected source-test tree.
+        self.directory = tempfile.TemporaryDirectory(
+            prefix="synthetic-solver-", dir=Path(__file__).resolve().parent)
         self.root = Path(self.directory.name)
         self.path = self.root / "cbc"
         self.path.write_bytes(b"SYNTHETIC_TEST_ONLY_NEVER_EXECUTED\n")
