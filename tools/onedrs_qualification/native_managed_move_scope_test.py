@@ -28,6 +28,7 @@ PREAMBLE = r"""
 #include <vector>
 #include <algorithm>
 #include <cctype>
+#include <climits>
 
 struct VectorAttribute {
     std::map<std::string,std::string> values;
@@ -46,12 +47,13 @@ public:
     LCM lcm=RUNNING;
     bool history=true, history_open=true, pending=false, driver=false, cleanup=false, previous_open=false,
          pinned=false;
-    int hid=1,cid=7,ds=2,id=42;
+    int hid=1,cid=7,ds=2,id=42,sequence=0;
     HostShareCapacity capacity;
     VectorAttribute os{{{"FIRMWARE","UEFI"}}};
     std::vector<VectorAttribute*> raw;
     std::map<std::string,std::string> user;
     bool hasHistory() const {return history;}
+    int history_sequence() const {return history ? sequence : -1;}
     bool is_history_open() const {return history && history_open;}
     bool hasPreviousHistory() const {return true;}
     State get_state() const {return state;}
@@ -222,6 +224,11 @@ int main(){
         vm.previous_open=true;check(!move(),"previous open history held");vm.previous_open=false;
         vm.history=false;check(!move(),"missing source history held");vm.history=true;
         vm.history_open=false;check(!move(),"closed current source history held");vm.history_open=true;
+        vm.sequence=-1;check(!move(),"negative History sequence held");
+        vm.sequence=INT_MAX;check(!move(),"exhausted History sequence held");
+        vm.sequence=INT_MAX-1;check(!move(),"no remaining rollback sequence held");
+        vm.sequence=INT_MAX-2;check(move(),"last pair of History sequences can be used");
+        vm.sequence=0;
         vm.pinned=true;check(!move(),"pinned VM held");vm.pinned=false;
         vm.capacity.pci.push_back(1);check(!move(),"PCI VM held");vm.capacity.pci.clear();
         vm.capacity.nodes.push_back(1);check(!move(),"NUMA VM held");vm.capacity.nodes.clear();
@@ -251,6 +258,21 @@ def main():
     api=read("src/rm/api/VirtualMachineAPI.cc")
     plan=read("src/schedm/PlanManager.cc")
     vmm=read("src/vmm/VirtualMachineManager.cc")
+    lcm=read("src/lcm/LifeCycleActions.cc")
+    states=read("src/lcm/LifeCycleStates.cc")
+    api_migrate=function(api,"Request::ErrorCode VirtualMachineAPI::migrate(")
+    assert api_migrate.index("vm->history_sequence() > INT_MAX - 2") < api_migrate.index("vm->get_ds_id()")
+    add_history=function(api,"int VirtualMachineAPI::add_history(")
+    assert add_history.index("vm->history_sequence() == INT_MAX") < add_history.index("vm->add_history(")
+    cancel=function(lcm,"bool LifeCycleManager::cancel_checked_migration(")
+    assert cancel.index("vm->history_sequence() == INT_MAX") < cancel.index("hpool->del_checked_capacity")
+    assert cancel.index("!vm->driver_request().token.empty()") < cancel.index("hpool->del_checked_capacity")
+    rollback=function(states,"bool LifeCycleManager::revert_migrate_after_failure(")
+    assert rollback.index("vm->history_sequence() == INT_MAX") < rollback.index("LifecycleContext")
+    for signature in ("void LifeCycleManager::recover(", "void LifeCycleManager::retry("):
+        recovery=function(lcm,signature)
+        assert "vm->checked_capacity_pending()" in recovery.split("switch",1)[0]
+        assert "VirtualMachine::CHECKED_MIGRATE_PENDING" in recovery.split("switch",1)[0]
     # Bind all twelve security refusal branches to their original native LCM
     # failure callback.  These are source assertions, not live driver calls.
     refusal_routes={

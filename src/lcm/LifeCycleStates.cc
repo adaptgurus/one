@@ -102,6 +102,12 @@ void LifeCycleManager::start_prolog_migrate(VirtualMachine* vm)
 
 bool LifeCycleManager::revert_migrate_after_failure(VirtualMachine* vm, bool live)
 {
+    if (!vm->hasHistory() || !vm->hasPreviousHistory() ||
+        vm->history_sequence() <= 0 || vm->history_sequence() == INT_MAX)
+    {
+        vm->log("LCM", Log::ERROR, "Migration rollback requires a valid next native History sequence");
+        return false;
+    }
     one_drs_admission::LifecycleContext admission(*vm, one_drs_admission::Transition::CLEANUP, true);
     std::unique_ptr<VMGroup> placement_group;
     std::string group_error;

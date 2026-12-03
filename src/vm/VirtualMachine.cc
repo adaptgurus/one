@@ -36,6 +36,7 @@
 
 #include <sys/stat.h>
 #include <regex>
+#include <climits>
 
 using namespace std;
 
@@ -2217,6 +2218,13 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
         is_previous_history_open() || get_cid() != target_cid)
     {
         error = "Checked migration requires a stable RUNNING VM in the approved cluster";
+        return false;
+    }
+    // A move publishes a target history and may need one more sequence to
+    // restore the original source. Never admit a move that cannot be rolled back.
+    if (history_sequence() < 0 || history_sequence() > INT_MAX - 2)
+    {
+        error = "Checked migration has insufficient native History sequence space";
         return false;
     }
     if (get_hid() == target_hid || (target_ds != -1 && target_ds != get_ds_id()))

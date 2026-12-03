@@ -35,6 +35,7 @@
 #include "VirtualMachineManager.h"
 #include "ScopeGuard.h"
 #include <functional>
+#include <climits>
 
 using namespace std;
 
@@ -995,6 +996,15 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    // History is dereferenced by the migration/custody checks below. Keep two
+    // available sequence numbers for the new target and possible source rollback.
+    if (!vm->hasHistory() || vm->history_sequence() < 0 ||
+        vm->history_sequence() > INT_MAX - 2)
+    {
+        att.resp_msg = "Migration requires valid native History and rollback sequence space";
+        return Request::ACTION;
     }
 
     const bool same_shared_ds = ds_id == -1 || ds_id == vm->get_ds_id();
@@ -4913,6 +4923,12 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
     if (one_drs_admission::require_demand_proof(cid, vm->get_oid(), hid,
             enforce, true, att.resp_msg) != one_drs_admission::OK)
     {
+        publication.finish(0);
+        return -1;
+    }
+    if (vm->hasHistory() && (vm->history_sequence() < 0 || vm->history_sequence() == INT_MAX))
+    {
+        att.resp_msg = "Native History sequence cannot be advanced";
         publication.finish(0);
         return -1;
     }

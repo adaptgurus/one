@@ -566,7 +566,9 @@ bool LifeCycleManager::cancel_checked_migration(
     const auto generation = vm->checked_plan_generation();
     const int plan_id = vm->plan_id(), action_id = vm->action_id();
     if (!vm->checked_capacity_pending() || generation.empty() ||
-        !vm->hasPreviousHistory() || plan_id < 0 || action_id < 0 ||
+        !vm->hasPreviousHistory() || vm->history_sequence() <= 0 ||
+        vm->history_sequence() == INT_MAX || vm->driver_request_pending() ||
+        !vm->driver_request().token.empty() || plan_id < 0 || action_id < 0 ||
         vm->get_cid() != plan_id || vm->get_previous_cid() != plan_id)
     {
         vm->log("LCM", Log::ERROR, "Invalid checked pending migration history; refusing automatic recovery");
@@ -2082,9 +2084,11 @@ void LifeCycleManager::clean_up_vm(VirtualMachine * vm, bool dispose,
 void LifeCycleManager::recover(VirtualMachine * vm, bool success,
                                const RequestAttributes& ra)
 {
-    if (vm->driver_request_pending() || vm->cleanup_pending())
+    if (vm->driver_request_pending() || vm->cleanup_pending() ||
+        vm->checked_capacity_pending() ||
+        vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
     {
-        vm->log("LCM", Log::WARNING, "Recovery cannot supersede an unresolved native driver request");
+        vm->log("LCM", Log::WARNING, "Recovery cannot supersede unresolved native admission or driver custody");
         return;
     }
 
@@ -2098,6 +2102,7 @@ void LifeCycleManager::recover(VirtualMachine * vm, bool success,
         //----------------------------------------------------------------------
         case VirtualMachine::LCM_INIT:
         case VirtualMachine::RUNNING:
+        case VirtualMachine::CHECKED_MIGRATE_PENDING:
             return;
 
         case VirtualMachine::CLEANUP_DELETE:
@@ -2385,9 +2390,10 @@ void LifeCycleManager::recover(VirtualMachine * vm, bool success,
 
 void LifeCycleManager::retry(VirtualMachine * vm)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() || vm->checked_capacity_pending() ||
+        vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
     {
-        vm->log("LCM", Log::WARNING, "Recovery cannot supersede an unresolved native driver request");
+        vm->log("LCM", Log::WARNING, "Retry cannot supersede unresolved native admission or driver custody");
         return;
     }
 
@@ -2642,6 +2648,7 @@ void LifeCycleManager::retry(VirtualMachine * vm)
             break;
 
         case VirtualMachine::LCM_INIT:
+        case VirtualMachine::CHECKED_MIGRATE_PENDING:
         case VirtualMachine::CLEANUP_RESUBMIT:
         case VirtualMachine::CLEANUP_DELETE:
         case VirtualMachine::HOTPLUG:
