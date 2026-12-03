@@ -55,6 +55,15 @@ bool canonical_uuid(const string& value)
     }
     return true;
 }
+// The scoped maintenance contract is live-only. Keep vendor ordinary
+// rescheduling configuration independent; do not silently convert a
+// reviewed live evacuation to cold migration.
+bool live_maintenance_configured()
+{
+    int live = 0;
+    Nebula::instance().get_configuration_attribute("LIVE_RESCHEDS",live);
+    return live == 1;
+}
 bool configured_adoption_realm(string& value)
 {
     value.clear();
@@ -402,8 +411,9 @@ public:
                     string realm;
                     string extra = tag("OPERATOR_SHA256", one_util::sha256_digest(material)) +
                         "<OPERATOR_CAS>NATIVE_VM_MATERIAL_CAS_V1</OPERATOR_CAS>"
-                        "<OPERATOR_RESCHED_CAS>NATIVE_DISABLED_SOURCE_VM_MATERIAL_CAS_V1</OPERATOR_RESCHED_CAS>"
                         "<OPERATOR_ADOPT_CAS>NATIVE_UNOWNED_VM_MATERIAL_CAS_V1</OPERATOR_ADOPT_CAS>";
+                    if (live_maintenance_configured())
+                        extra += "<OPERATOR_RESCHED_CAS>NATIVE_DISABLED_SOURCE_VM_MATERIAL_CAS_V1</OPERATOR_RESCHED_CAS>";
                     if (configured_adoption_realm(realm)) extra += tag("OPERATOR_ADOPT_REALM_UUID", realm);
                     string before, after, custody, current_digest;
                     const bool coherent = one_drs_admission::read_only_snapshot_token(before);
@@ -528,6 +538,8 @@ public:
         }
         if (action == VMAction::RESCHED)
         {
+            if (!live_maintenance_configured())
+            { att.resp_msg = "Checked maintenance requires native LIVE_RESCHEDS=1"; response(Request::ACTION, vid, att); return; }
             const int source_hid = params.getInt(3), source_cid = params.getInt(4);
             const int dsid = params.getInt(5), sequence = params.getInt(6);
             if (source_hid < 0 || source_cid < 0 || dsid < 0 || sequence < 0)

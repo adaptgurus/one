@@ -94,7 +94,8 @@ int preflight_protected_shape(const Plan& plan, string& error, bool checked = fa
             // managed-move gate for RUNNING guests. UNKNOWN recovery retains
             // its separate native signed fencing and security-state checks.
             if (!recovery && !vm->checked_migration_supported(action.host_id(),
-                    host->get_cluster_id(), action.ds_id(), error))
+                    host->get_cluster_id(), action.ds_id(), error,
+                    plan.cid() == -1 && !checked))
                 return -1;
         }
         else if (protected_plan && action.operation() == "deploy")
@@ -895,6 +896,25 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     SchedulerDispatchGuard guard(dispatch_guard);
     std::string authorized;
     const bool degraded = plan.admission_proof().protection == "DEGRADED_RECOVERY";
+    if (vm_action == VMActions::MIGRATE_ACTION && !degraded)
+    {
+        auto vm=vm_pool->get_ro(action.vm_id());
+        auto source=vm && vm->hasHistory() ? Nebula::instance().get_hpool()->get_ro(vm->get_hid()) : nullptr;
+        if (source && source->get_state()==Host::DISABLED)
+        {
+            auto target=Nebula::instance().get_hpool()->get_ro(action.host_id());
+            std::string reason;
+            if (plan_id!=-1 || !action_live || !target ||
+                !vm->checked_migration_supported(action.host_id(),target->get_cluster_id(),
+                    action.ds_id(),reason,true))
+            {
+                action.state(PlanState::ERROR);
+                plan_pool->update(&plan);
+                NebulaLog::error("PLM","Disabled source requires exact native live maintenance reschedule");
+                return false;
+            }
+        }
+    }
     if (!dispatch_guard && action_requires_enrollment_guard(action))
     {
         action.state(PlanState::ERROR);

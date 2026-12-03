@@ -2211,7 +2211,8 @@ bool VirtualMachine::capacity_admission_state() const
 }
 
 bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
-                                                 int target_ds, std::string& error) const
+                                                 int target_ds, std::string& error,
+                                                 bool maintenance_reschedule) const
 {
     if (!hasHistory() || !is_history_open() || get_state() != ACTIVE || get_lcm_state() != RUNNING ||
         capacity_admission_pending() || driver_request_pending() || cleanup_pending() ||
@@ -2252,7 +2253,7 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
     // A stale native RUNNING state alone cannot prove a managed source.
     // Read immutable pool snapshots; do not take mutable host locks under
     // the caller's VM/plan lock. Both histories/accounting must still belong
-    // to the exact monitored hosts before the checked action is accepted.
+    // to the exact source and monitored target before the checked action is accepted.
     auto pool = Nebula::instance().get_hpool();
     if (!pool)
     {
@@ -2261,14 +2262,19 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
     }
     const auto source = pool->get_ro(get_hid());
     const auto destination = pool->get_ro(target_hid);
-    if (!source || !destination || source->get_state() != Host::MONITORED ||
+    // An intentionally disabled host is a valid SOURCE of a native
+    // live maintenance reschedule, never a destination or crash-recovery
+    // proof. The internal global PLACE caller owns this exception.
+    if (!source || !destination ||
+        (source->get_state() != Host::MONITORED &&
+         !(maintenance_reschedule && is_resched() && source->get_state() == Host::DISABLED)) ||
         destination->get_state() != Host::MONITORED ||
         source->get_cluster_id() != target_cid ||
         destination->get_cluster_id() != target_cid ||
         !source->get_vm_ids().count(get_oid()) ||
         destination->get_vm_ids().count(get_oid()))
     {
-        error = "Checked migration requires exact monitored source and target accounting";
+        error = "Checked migration requires exact eligible source and monitored target accounting";
         return false;
     }
     error.clear();

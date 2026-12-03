@@ -1339,7 +1339,7 @@ public:
     void get_capacity(HostShareCapacity &sr) const;
 
     bool checked_migration_supported(int target_hid, int target_cid, int target_ds,
-                                     std::string& error) const;
+                                     std::string& error, bool maintenance_reschedule = false) const;
 
     /**
      *  Get the VM physical capacity from the previous history

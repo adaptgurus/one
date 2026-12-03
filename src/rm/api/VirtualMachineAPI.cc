@@ -1053,7 +1053,8 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
     // is deliberately excluded here and must consume its own fence proof.
     if (att.checked_plan_generation.empty() && !att.plan_action.generation.empty() &&
         vm->get_state() == VirtualMachine::ACTIVE && vm->get_lcm_state() == VirtualMachine::RUNNING &&
-        !vm->checked_migration_supported(hid, cluster_id, ds_id, att.resp_msg))
+        !vm->checked_migration_supported(hid, cluster_id, ds_id, att.resp_msg,
+            att.plan_action.plan_id == -1 && live))
         return Request::ACTION;
 
     if (vm->is_previous_history_open() ||

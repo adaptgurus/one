@@ -46,13 +46,14 @@ public:
     State state=ACTIVE;
     LCM lcm=RUNNING;
     bool history=true, history_open=true, pending=false, driver=false, cleanup=false, previous_open=false,
-         pinned=false;
+         pinned=false,resched=false;
     int hid=1,cid=7,ds=2,id=42,sequence=0;
     HostShareCapacity capacity;
     VectorAttribute os{{{"FIRMWARE","UEFI"}}};
     std::vector<VectorAttribute*> raw;
     std::map<std::string,std::string> user;
     bool hasHistory() const {return history;}
+    bool is_resched() const {return resched;}
     int history_sequence() const {return history ? sequence : -1;}
     bool is_history_open() const {return history && history_open;}
     bool hasPreviousHistory() const {return true;}
@@ -77,7 +78,7 @@ public:
     void get_user_template_attribute(const std::string& field,std::string& out) const {
         auto i=user.find(field);out=i==user.end()?"":i->second;
     }
-    bool checked_migration_supported(int,int,int,std::string&) const;
+    bool checked_migration_supported(int,int,int,std::string&,bool=false) const;
 };
 class Host {
 public:
@@ -199,6 +200,20 @@ int main(){
         vm.lcm=VirtualMachine::RUNNING;
         reset();Nebula::instance().pool.rows[1].state=Host::ERROR;
         check(!move(),"stale RUNNING state on failed source cannot move as healthy");
+        reset();Nebula::instance().pool.rows[1].state=Host::DISABLED;
+        check(!move(),"disabled source cannot enter ordinary optimization or explicit move");
+        check(!vm.checked_migration_supported(2,7,2,error,true),"disabled source without native resched flag held");
+        vm.resched=true;
+        check(vm.checked_migration_supported(2,7,2,error,true),"disabled native live maintenance source may evacuate");
+        check(!move(),"resched flag alone cannot change ordinary move scope");
+        Nebula::instance().pool.rows[2].state=Host::DISABLED;
+        check(!vm.checked_migration_supported(2,7,2,error,true),"disabled maintenance destination held");
+        reset();Nebula::instance().pool.rows[1].state=Host::ERROR;
+        check(!vm.checked_migration_supported(2,7,2,error,true),"maintenance does not substitute for failed-source fencing");
+        reset();Nebula::instance().pool.rows[1].state=Host::DISABLED;
+        Nebula::instance().pool.rows[1].vms.clear();
+        check(!vm.checked_migration_supported(2,7,2,error,true),"maintenance requires original accounting");
+        vm.resched=false;
         reset();Nebula::instance().pool.rows[1].state=Host::OFFLINE;
         check(!move(),"offline source held");
         reset();Nebula::instance().pool.rows[2].state=Host::ERROR;
