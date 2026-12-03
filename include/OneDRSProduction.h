@@ -56,17 +56,25 @@ inline bool host_ready(const Host& host, bool require_explicit)
     return affirmative || !require_explicit;
 }
 
-inline std::string environment(const VirtualMachine& vm)
+// The native template is a multimap. Reading only its first scalar would
+// disagree with the optimizer and inventory on duplicate or vector tags.
+inline bool environment(const VirtualMachine& vm, std::string& value)
 {
-    std::string value;
-    vm.get_user_template_attribute("LAYERSENTRY_ENVIRONMENT", value);
-    return value;
+    value.clear();
+    std::vector<const SingleAttribute*> values;
+    std::vector<const VectorAttribute*> malformed;
+    vm.get_user_template_attribute("LAYERSENTRY_ENVIRONMENT", values);
+    vm.get_user_template_attribute("LAYERSENTRY_ENVIRONMENT", malformed);
+    if (!malformed.empty() || values.size() > 1) return false;
+    if (!values.empty()) value = values.front()->value();
+    return true;
 }
 
 inline bool selected(const VirtualMachine& vm)
 {
+    std::string value;
     // No missing-tag default and no substring/case folding of an authority tag.
-    return environment(vm) == "production";
+    return environment(vm,value) && value == "production";
 }
 
 inline bool eligible(const VirtualMachine& vm, const Cluster& cluster, std::string& error)
@@ -74,7 +82,30 @@ inline bool eligible(const VirtualMachine& vm, const Cluster& cluster, std::stri
     bool only = false;
     if (!policy(cluster, only, error)) return false;
     if (only && !selected(vm))
-    { error = "Native production policy requires LAYERSENTRY_ENVIRONMENT=production"; return false; }
+    { error = "Native production policy requires one exact LAYERSENTRY_ENVIRONMENT=production scalar"; return false; }
+    return true;
+}
+
+// Reuse the matching policy for final scheduler dispatch. Production-only
+// selection applies to optimization and failed-source recovery, not a new
+// deployment or an ordinary global live maintenance reschedule.
+inline bool scheduled_target(const VirtualMachine& vm, const Host& host,
+                             const Cluster& cluster, bool selective,
+                             std::string& error)
+{
+    bool production = false;
+    if (!policy(cluster, production, error)) return false;
+    if (host.get_cluster_id() != cluster.get_oid() ||
+        host.get_state() != Host::MONITORED || !host_ready(host, production))
+    {
+        error = "Native destination is not DRS-ready under the current cluster policy";
+        return false;
+    }
+    if (selective && production && !selected(vm))
+    {
+        error = "Native production dispatch requires one exact production tag";
+        return false;
+    }
     return true;
 }
 

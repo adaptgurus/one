@@ -1580,11 +1580,11 @@ class OptimizerParser:
     def _production_vm(vm):
         if vm.user_template is None:
             return False
-        values = [item.text for item in vm.user_template.any_element
-                  if item.qname == "LAYERSENTRY_ENVIRONMENT"]
-        if len(values) > 1:
-            raise ValueError("Ambiguous production tag on native VM")
-        return values == ["production"]
+        tags = [item for item in vm.user_template.any_element
+                if item.qname == "LAYERSENTRY_ENVIRONMENT"]
+        if len(tags) > 1 or any(item.children or item.attributes for item in tags):
+            raise ValueError("Ambiguous or nonscalar production tag on native VM")
+        return len(tags) == 1 and tags[0].text == "production"
 
     @staticmethod
     def _vm_resilience_exempt(vm):

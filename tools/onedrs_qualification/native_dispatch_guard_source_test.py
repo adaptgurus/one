@@ -12,8 +12,8 @@ class DispatchGuard(unittest.TestCase):
         self.assertLess(a.index("guard.admit(authorized)"),a.index("action.state(PlanState::APPLYING)"))
         self.assertLess(a.index("guard.admit(authorized)"),a.index("one_drs_move::action_dispatch"))
         self.assertIn("!action_requires_enrollment_guard(action, &vm)",a)
-        self.assertIn("one_drs_production::host_ready(*target, false)",a)
-        self.assertIn("target->get_state()!=Host::MONITORED",a)
+        self.assertIn("one_drs_production::scheduled_target(vm,*target,*cluster,",a)
+        self.assertIn("plan_id>=0 || degraded,policy_error",a)
     def test_actual_vm_lock_precedes_guard_recheck_and_history(self):
         s=read("src/rm/api/VirtualMachineAPI.cc")
         for name,next_name in (("deploy","action"),("migrate","disk_save_as")):

@@ -70,6 +70,14 @@ int preflight_protected_shape(const Plan& plan, string& error, bool checked = fa
             error = "Protected native plan has an unavailable target, unresolved datastore or repeated VM";
             return -1;
         }
+        auto cluster = nd.get_clpool()->get_ro(host->get_cluster_id());
+        const bool selective = plan.cid() >= 0 ||
+            plan.admission_proof().protection == "DEGRADED_RECOVERY";
+        if (!cluster || !one_drs_production::scheduled_target(*vm,*host,*cluster,selective,error))
+        {
+            if (error.empty()) error = "Native destination policy unavailable";
+            return -1;
+        }
         HostShareCapacity capacity;
         vm->get_capacity(capacity);
         if (protected_plan && (vm->is_pinned() || !capacity.nodes.empty() || !capacity.pci.empty() ||
@@ -1004,8 +1012,11 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action, const one_drs_dis
             one_drs_dispatch::Footprint current;
             if (!dispatch_footprint(plan,action,current,&vm) || !(current==footprint)) return false;
             auto target=Nebula::instance().get_hpool()->get_ro(action.host_id());
-            if (!target || target->get_state()!=Host::MONITORED ||
-                !one_drs_production::host_ready(*target, false)) return false;
+            auto cluster=target ? Nebula::instance().get_clpool()->get_ro(target->get_cluster_id()) : nullptr;
+            std::string policy_error;
+            if (!target || !cluster ||
+                !one_drs_production::scheduled_target(vm,*target,*cluster,
+                    plan_id>=0 || degraded,policy_error)) return false;
             return dispatch_guard ? (!degraded || verified_guarded_fenced_source(plan,action,&vm)) &&
                 dispatch_action(plan_id, action, &vm, plan.generation(),degraded) == authorized :
                 !action_requires_enrollment_guard(action, &vm);
