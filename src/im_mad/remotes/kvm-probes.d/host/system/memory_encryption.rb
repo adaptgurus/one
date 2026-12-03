@@ -15,55 +15,116 @@
 # See the License for the specific language governing permissions and        #
 # limitations under the License.                                             #
 #--------------------------------------------------------------------------- #
-ONE_LOCATION = ENV['ONE_LOCATION'] unless defined?(ONE_LOCATION)
+if $PROGRAM_NAME == __FILE__
+    ONE_LOCATION = ENV['ONE_LOCATION'] unless defined?(ONE_LOCATION)
 
-if !ONE_LOCATION
-    LIB_LOCATION      ||= '/usr/lib/one'
-    RUBY_LIB_LOCATION ||= '/usr/lib/one/ruby'
-    GEMS_LOCATION     ||= '/usr/share/one/gems'
-else
-    LIB_LOCATION      ||= ONE_LOCATION + '/lib'
-    RUBY_LIB_LOCATION ||= ONE_LOCATION + '/lib/ruby'
-    GEMS_LOCATION     ||= ONE_LOCATION + '/share/gems'
-end
+    if !ONE_LOCATION
+        LIB_LOCATION      ||= '/usr/lib/one'
+        RUBY_LIB_LOCATION ||= '/usr/lib/one/ruby'
+        GEMS_LOCATION     ||= '/usr/share/one/gems'
+    else
+        LIB_LOCATION      ||= ONE_LOCATION + '/lib'
+        RUBY_LIB_LOCATION ||= ONE_LOCATION + '/lib/ruby'
+        GEMS_LOCATION     ||= ONE_LOCATION + '/share/gems'
+    end
 
 # %%RUBYGEMS_SETUP_BEGIN%%
 require 'load_opennebula_paths'
 # %%RUBYGEMS_SETUP_END%%
 
-$LOAD_PATH << RUBY_LIB_LOCATION
+    $LOAD_PATH << RUBY_LIB_LOCATION
+end
 
 require 'open3'
 require 'rexml/document'
 
-cmd = 'virsh -c qemu:///system domcapabilities'
-domcapabilities, _e, s = Open3.capture3(cmd)
+# The legacy highest-mode label is informational, not a per-mode admission
+# contract. Always emit explicit mode support and replace stale data on error.
+module MemoryEncryptionProbe
+    def self.unknown
+        {
+            'MEMORY_ENCRYPTION' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_PROBE_STATUS' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_SEV' => 'NO',
+            'MEMORY_ENCRYPTION_SEV_ES' => 'NO',
+            'MEMORY_ENCRYPTION_OBSERVED_AT' => '0'
+        }
+    end
 
-exit 0 unless s.success?
+    def self.positive_count?(element)
+        value = element&.text.to_s.strip
+        value.match?(/\A[0-9]+\z/) && value.to_i > 0
+    end
 
-begin
-    domcap_xml = REXML::Document.new(domcapabilities)
-    domcap_xml = domcap_xml.root
+    def self.parse(xml, observed_at)
+        document = REXML::Document.new(xml)
+        root = document.root
+        return unknown unless root&.name == 'domainCapabilities' &&
+                              root.elements.to_a('features').size == 1
 
-    features = REXML::XPath.first(domcap_xml, '/domainCapabilities/features')
+        features = root.elements['features']
+        return unknown unless %w[sev tdx launchSecurity].all? do |name|
+            features.elements.to_a(name).size <= 1
+        end
 
-    memory_encryption = 'NONE'
-
-    if (sev = features.elements['sev'])
-        if sev['supported'] == 'yes'
-            if (snp = sev.elements['sevsnp']) && snp['supported'] == 'yes'
-                memory_encryption = 'SEV-SNP'
-            else
-                es_guests = sev.elements['maxESGuests'].text
-                memory_encryption = es_guests == '0' ? 'SEV' : 'SEV-ES'
+        sev = features.elements['sev']
+        if sev
+            return unknown unless %w[maxGuests maxESGuests sevsnp].all? do |name|
+                sev.elements.to_a(name).size <= 1
             end
         end
-    elsif (tdx = features.elements['tdx'])
-        memory_encryption = 'TDX' if tdx['supported'] == 'yes'
+
+        launch = features.elements['launchSecurity']
+        return unknown if launch && launch.elements.to_a("enum[@name='sectype']").size > 1
+        types = launch ? launch.elements.to_a("enum[@name='sectype']/value").map(&:text) : []
+        # Older libvirt exposes the SEV feature without the launchSecurity enum.
+        # If the enum is present it must explicitly admit the requested type.
+        legacy_launch = !launch || (launch['supported'] == 'yes' && types.include?('sev'))
+        legacy_sev = sev && sev['supported'] == 'yes' && legacy_launch &&
+                     positive_count?(sev.elements['maxGuests'])
+        legacy_es = sev && sev['supported'] == 'yes' && legacy_launch &&
+                    positive_count?(sev.elements['maxESGuests'])
+
+        snp = sev&.elements&.[]('sevsnp')
+        snp_supported = (snp && snp['supported'] == 'yes') ||
+                        (launch && launch['supported'] == 'yes' && types.include?('sev-snp'))
+        tdx = features.elements['tdx']
+        tdx_supported = (tdx && tdx['supported'] == 'yes') ||
+                        (launch && launch['supported'] == 'yes' && types.include?('tdx'))
+
+        label = if snp_supported
+                    'SEV-SNP'
+                elsif legacy_es
+                    'SEV-ES'
+                elsif legacy_sev
+                    'SEV'
+                elsif tdx_supported
+                    'TDX'
+                else
+                    'NONE'
+                end
+
+        {
+            'MEMORY_ENCRYPTION' => label,
+            'MEMORY_ENCRYPTION_PROBE_STATUS' => 'OK',
+            'MEMORY_ENCRYPTION_SEV' => legacy_sev ? 'YES' : 'NO',
+            'MEMORY_ENCRYPTION_SEV_ES' => legacy_es ? 'YES' : 'NO',
+            'MEMORY_ENCRYPTION_OBSERVED_AT' => observed_at.to_i.to_s
+        }
+    rescue StandardError
+        unknown
     end
-rescue StandardError
-    puts 'MEMORY_ENCRYPTION=NONE'
-    exit 0
 end
 
-puts "MEMORY_ENCRYPTION=#{memory_encryption}"
+if $PROGRAM_NAME == __FILE__
+    begin
+        xml, _error, status = Open3.capture3('virsh', '-c', 'qemu:///system',
+                                             'domcapabilities', '--virttype', 'kvm')
+        attributes = status.success? ? MemoryEncryptionProbe.parse(xml, Time.now.to_i) :
+                                       MemoryEncryptionProbe.unknown
+    rescue StandardError
+        attributes = MemoryEncryptionProbe.unknown
+    end
+
+    attributes.each {|key, value| puts "#{key}=#{value}" }
+end

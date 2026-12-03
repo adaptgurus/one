@@ -26,6 +26,7 @@
 #include "DatastorePool.h"
 #include "NebulaUtil.h"
 
+#include <ctime>
 #include <sstream>
 #include <fstream>
 #include <libgen.h>
@@ -513,6 +514,32 @@ int LibVirtDriver::validate_raw(const string& raw_section, string& error) const
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+// Current native per-mode discovery is required at both admission and effect.
+static bool kvm_host_memory_eligible(const Host* host, MemoryEncryptionMode mode,
+                                    long long max_age)
+{
+    if (mode == MemoryEncryptionMode::NONE)
+    {
+        return true;
+    }
+
+    if (!host || (host->get_state() != Host::MONITORED &&
+                  host->get_state() != Host::DISABLED))
+    {
+        return false;
+    }
+
+    string status, sev, sev_es, observed;
+
+    host->get_template_attribute("MEMORY_ENCRYPTION_PROBE_STATUS", status);
+    host->get_template_attribute("MEMORY_ENCRYPTION_SEV", sev);
+    host->get_template_attribute("MEMORY_ENCRYPTION_SEV_ES", sev_es);
+    host->get_template_attribute("MEMORY_ENCRYPTION_OBSERVED_AT", observed);
+
+    return memory_encryption_host_eligible(mode, status, sev, sev_es,
+                   observed, std::time(nullptr), max_age);
+}
+
 int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
                                      int cluster_id, std::string& error) const
 {
@@ -531,6 +558,21 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
     if (!kvm_raw_memory_safe(raw_defaults, encryption_mode))
     {
         error = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
+    }
+
+    // Default is twice the native 600-second SYSTEM_HOST probe period.
+    long long probe_age = 1200;
+    long long configured_probe_age = 0;
+    if (get_attribute(nullptr, nullptr, nullptr, "MEMORY_ENCRYPTION_MAX_PROBE_AGE",
+                      configured_probe_age))
+    {
+        probe_age = configured_probe_age;
+    }
+
+    if (!kvm_host_memory_eligible(host, encryption_mode, probe_age))
+    {
+        error = "Host lacks fresh native support for requested MEMORY_ENCRYPTION";
         return -1;
     }
 
@@ -787,6 +829,20 @@ int LibVirtDriver::deployment_description_kvm(
     {
         vm->log("VMM", Log::ERROR,
                 "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW; refusing deployment.");
+        return -1;
+    }
+
+    long long probe_age = 1200;
+    long long configured_probe_age = 0;
+    if (get_attribute(nullptr, nullptr, nullptr, "MEMORY_ENCRYPTION_MAX_PROBE_AGE",
+                      configured_probe_age))
+    {
+        probe_age = configured_probe_age;
+    }
+
+    if (!kvm_host_memory_eligible(host, encryption_mode, probe_age))
+    {
+        vm->log("VMM", Log::ERROR, "Host lacks fresh native support for requested MEMORY_ENCRYPTION");
         return -1;
     }
 
