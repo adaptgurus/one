@@ -399,44 +399,51 @@ public:
         const int vid = params.getInt(1);
         if (action == VMAction::INFO)
         {
-            string xml;
-            auto ec = info(vid, false, xml, att);
-            if (ec == Request::SUCCESS)
+            // The same selected VM owns authorization, response and the
+            // exact conditional digest. The standard extended info XML
+            // includes all History and expanded scheduled actions; hashing
+            // that instead of vm_digest() rejects valid operations after
+            // the first migration even when native material has not changed.
+            string xml, before, after, custody, material_sha;
+            const bool coherent = one_drs_admission::read_only_snapshot_token(before);
+            auto current = vmpool->get_ro(vid);
+            if (!current)
             {
-                string material;
-                const auto end = xml.rfind("</VM>");
-                if (end == string::npos || !one_drs_material::project("vm_pool", xml, material, att.resp_msg)) ec = Request::INTERNAL;
-                else
+                att.resp_id = vid;
+                response(Request::NO_EXISTS, vid, att);
+                return;
+            }
+            auto ec = current_authorization(*current, att.auth_op, att);
+            if (ec != Request::SUCCESS)
+            {
+                response(ec, vid, att);
+                return;
+            }
+            current->to_xml_operator(xml);
+            const auto end = xml.rfind("</VM>");
+            if (end == string::npos || !vm_digest(*current, material_sha, att.resp_msg))
+                ec = Request::INTERNAL;
+            else
+            {
+                string realm;
+                string extra = tag("OPERATOR_SHA256", material_sha) +
+                    "<OPERATOR_CAS>NATIVE_VM_MATERIAL_CAS_V1</OPERATOR_CAS>"
+                    "<OPERATOR_ADOPT_CAS>NATIVE_UNOWNED_VM_MATERIAL_CAS_V1</OPERATOR_ADOPT_CAS>";
+                if (live_maintenance_configured())
+                    extra += "<OPERATOR_RESCHED_CAS>NATIVE_DISABLED_SOURCE_VM_MATERIAL_CAS_V1</OPERATOR_RESCHED_CAS>";
+                if (configured_adoption_realm(realm)) extra += tag("OPERATOR_ADOPT_REALM_UUID", realm);
+                const auto shared = one_drs_shared_security::fence_projection(*current, custody, att.resp_msg);
+                if (shared == one_drs_shared_security::INVALID) ec = Request::ACTION;
+                else if (shared == one_drs_shared_security::PRESENT)
                 {
-                    string realm;
-                    string extra = tag("OPERATOR_SHA256", one_util::sha256_digest(material)) +
-                        "<OPERATOR_CAS>NATIVE_VM_MATERIAL_CAS_V1</OPERATOR_CAS>"
-                        "<OPERATOR_ADOPT_CAS>NATIVE_UNOWNED_VM_MATERIAL_CAS_V1</OPERATOR_ADOPT_CAS>";
-                    if (live_maintenance_configured())
-                        extra += "<OPERATOR_RESCHED_CAS>NATIVE_DISABLED_SOURCE_VM_MATERIAL_CAS_V1</OPERATOR_RESCHED_CAS>";
-                    if (configured_adoption_realm(realm)) extra += tag("OPERATOR_ADOPT_REALM_UUID", realm);
-                    string before, after, custody, current_digest;
-                    const bool coherent = one_drs_admission::read_only_snapshot_token(before);
-                    auto current = vmpool->get_ro(vid);
-                    if (!current) ec = Request::NO_EXISTS;
-                    else
+                    if (!coherent || !one_drs_admission::read_only_snapshot_token(after) || before != after)
                     {
-                        const auto shared = one_drs_shared_security::fence_projection(*current, custody, att.resp_msg);
-                        if (shared == one_drs_shared_security::INVALID) ec = Request::ACTION;
-                        else if (shared == one_drs_shared_security::PRESENT)
-                        {
-                            if (!coherent || !vm_digest(*current, current_digest, att.resp_msg) ||
-                                current_digest != one_util::sha256_digest(material) ||
-                                !one_drs_admission::read_only_snapshot_token(after) || before != after)
-                            {
-                                att.resp_msg = "Shared-state writer custody changed during native operator inventory";
-                                ec = Request::ACTION;
-                            }
-                            else extra += custody;
-                        }
+                        att.resp_msg = "Shared-state writer custody changed during native operator inventory";
+                        ec = Request::ACTION;
                     }
-                    if (ec == Request::SUCCESS) xml.insert(end, extra);
+                    else extra += custody;
                 }
+                if (ec == Request::SUCCESS) xml.insert(end, extra);
             }
             response(ec, xml, att);
             return;

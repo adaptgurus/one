@@ -2738,9 +2738,9 @@ string& VirtualMachine::to_xml_extended(string& xml, int n_history, bool sa) con
     {
         string history_xml;
 
-        if ( n_history == 2 )
+        if ( n_history == 2 || n_history == 3 )
         {
-            if (history && history->seq > 1)
+            if (n_history == 2 && history && history->seq > 1)
             {
                 // Dump the full history record
                 auto vmpool = Nebula::instance().get_vmpool();

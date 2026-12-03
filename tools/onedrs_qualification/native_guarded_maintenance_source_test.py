@@ -8,7 +8,7 @@ class Maintenance(unittest.TestCase):
         s=(R/"src/rm/xml-rpc/OneDRSOperatorXRPC.cc").read_text()
         self.assertIn('get_configuration_attribute("LIVE_RESCHEDS",live)',s)
         self.assertIn('return live == 1;',s)
-        self.assertIn('if (live_maintenance_configured())\n                        extra += "<OPERATOR_RESCHED_CAS>',s)
+        self.assertRegex(s,r'if \(live_maintenance_configured\(\)\)\s+extra \+= "<OPERATOR_RESCHED_CAS>')
         op=s[s.index("        if (action == VMAction::RESCHED)\n        {"):]
         self.assertLess(op.index("if (!live_maintenance_configured())"),op.index("stamp_vm(*vm"))
         self.assertLess(op.index("if (!live_maintenance_configured())"),op.index("vm->set_resched(true)"))

@@ -1229,6 +1229,15 @@ public:
         return to_xml_extended(xml, 2, true);
     }
 
+    // Conditional operators use the current VM material for CAS and the
+    // exact current/previous History from the same selected object for
+    // readback. Do not fetch a later full history or scheduled-action
+    // snapshot while serializing this conditional observation.
+    std::string& to_xml_operator(std::string& xml) const
+    {
+        return to_xml_extended(xml, 3, false);
+    }
+
     /**
      *  Rebuilds the object from an xml formatted string
      *    @param xml_str The xml-formatted string
