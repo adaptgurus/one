@@ -18,6 +18,7 @@
 #define VIRTUAL_MACHINE_API_H
 
 #include "Request.h"
+#include <functional>
 #include "SharedAPI.h"
 #include "Nebula.h"
 #include "VirtualMachinePool.h"
@@ -44,7 +45,8 @@ public:
                               bool enforce,
                               int ds_id,
                               const std::string& str_tmpl,
-                              RequestAttributes& att);
+                              RequestAttributes& att,
+                              const std::function<bool(const VirtualMachine&)>& scheduler_validate = {});
 
     Request::ErrorCode action(int oid,
                               const std::string& action_str,
@@ -56,7 +58,8 @@ public:
                                bool enforce,
                                int ds_id,
                                int poweroff,
-                               RequestAttributes& att);
+                               RequestAttributes& att,
+                              const std::function<bool(const VirtualMachine&)>& scheduler_validate = {});
 
     Request::ErrorCode disk_snapshot_create(int vid,
                                             int disk_id,

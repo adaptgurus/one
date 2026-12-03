@@ -1280,8 +1280,10 @@ void Nebula::start(bool bootstrap_only)
         nebula_configuration->get("ACTION_TIMEOUT", timeout);
         nebula_configuration->get("DRS_INTERVAL", drs_interval);
 
+        std::string dispatch_guard;
+        nebula_configuration->get("LAYERSENTRY_SCHED_DISPATCH_GUARD", dispatch_guard);
         planm = new PlanManager(timer_period, max_actions_per_host, max_actions_per_cluster,
-                                live_rescheds, cold_migrate_mode, timeout, drs_interval);
+                                live_rescheds, cold_migrate_mode, timeout, drs_interval, dispatch_guard);
     }
 
     // -----------------------------------------------------------

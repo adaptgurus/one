@@ -44,7 +44,8 @@ public:
                 int     _live_resched,
                 int     _cold_migrate_mode,
                 int     _timeout,
-                int     _drs_interval);
+                int     _drs_interval,
+                const std::string& _dispatch_guard = "");
 
     void finalize();
 
@@ -99,6 +100,7 @@ private:
     void recover_generating_requests();
     unsigned int recovered_term = std::numeric_limits<unsigned int>::max();
     Timer timer_thread;
+    bool dispatch_guard = false;
 
     ClusterPool        *cluster_pool;
     PlanPool           *plan_pool;

@@ -145,6 +145,9 @@ public:
     NativePlanAction plan_action;
     // True only for a group-busy refusal before history or admission mutation.
     bool group_placement_busy = false;
+    // Internal scheduler custody only. Once History publication is
+    // attempted, an API error cannot attest that no native work exists.
+    bool scheduler_history_attempted = false;
     int capacity_admission_sequence = -1;
 
     // Internal native plan context; never populated from RPC/user templates.

@@ -397,7 +397,8 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
                                              bool enforce,
                                              int ds_id,
                                              const std::string& str_tmpl,
-                                             RequestAttributes& att)
+                                             RequestAttributes& att,
+                                             const std::function<bool(const VirtualMachine&)>& scheduler_validate)
 {
     Nebula&             nd = Nebula::instance();
     DatastorePool * dspool = nd.get_dspool();
@@ -604,6 +605,12 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (scheduler_validate && !scheduler_validate(*vm))
+    {
+        att.resp_msg = "Native VM/source/placement changed after original scheduler admission";
+        return Request::ACTION;
     }
 
     if (vm->driver_request_pending() || vm->capacity_admission_pending())
@@ -912,7 +919,8 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
                                               bool enforce,
                                               int ds_id,
                                               int poweroff,
-                                              RequestAttributes& att)
+                                              RequestAttributes& att,
+                                             const std::function<bool(const VirtualMachine&)>& scheduler_validate)
 {
     Nebula& nd = Nebula::instance();
 
@@ -996,6 +1004,12 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (scheduler_validate && !scheduler_validate(*vm))
+    {
+        att.resp_msg = "Native VM/source/placement changed after original scheduler admission";
+        return Request::ACTION;
     }
 
     // History is dereferenced by the migration/custody checks below. Keep two
@@ -4913,6 +4927,7 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
                                    bool             enforce,
                                    RequestAttributes& att)
 {
+    att.scheduler_history_attempted = true;
     one_drs_admission::MutationScope publication;
     if (!publication.ready() && enforce)
     {

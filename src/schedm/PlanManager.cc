@@ -33,7 +33,13 @@
 #include "OneDRSAdmission.h"
 #include "OneDRSMove.h"
 #include "OneDRSSharedSecurity.h"
+#include "OneDRSFencedRecovery.h"
+#include "OneDRSProduction.h"
 #include <algorithm>
+#include <stdexcept>
+#include "SchedulerDispatchGuard.h"
+#include "DatastorePool.h"
+#include "VirtualNetworkPool.h"
 
 using namespace std;
 
@@ -182,9 +188,9 @@ PlanManager::PlanManager(time_t timer,
                          int    _live_resched,
                          int    _cold_migrate_mode,
                          int    _timeout,
-                         int    _drs_interval)
-    : timer_thread(timer, [this]() {timer_action();})
-    , max_actions_per_host(_max_actions_per_host)
+                         int    _drs_interval,
+                         const std::string& _dispatch_guard)
+    : max_actions_per_host(_max_actions_per_host)
     , max_actions_per_cluster(_max_actions_per_cluster)
     , live_resched(_live_resched == 1)
     , cold_migrate_mode(_cold_migrate_mode)
@@ -192,6 +198,11 @@ PlanManager::PlanManager(time_t timer,
     , drs_interval(_drs_interval)
     , drs_last(time(0))
 {
+    if (!_dispatch_guard.empty() && _dispatch_guard != "v1")
+        throw std::runtime_error("Unsupported LAYERSENTRY_SCHED_DISPATCH_GUARD");
+    dispatch_guard = _dispatch_guard == "v1";
+    NebulaLog::info("PLM", dispatch_guard ? "LayerSentry dispatch guard required" :
+                    "LayerSentry dispatch guard not configured; marked enrollment hosts held");
     NebulaLog::info("PLM", "Staring Plan Manager...");
     Plan identity;
     if (identity.renew_generation()) planning_instance = identity.generation();
@@ -216,6 +227,8 @@ PlanManager::PlanManager(time_t timer,
     {
         cold_migrate_mode = 0;
     }
+    // No timer can observe partially initialized dispatch configuration.
+    timer_thread.start(timer, [this]() {timer_action();});
 }
 
 /* -------------------------------------------------------------------------- */
@@ -665,6 +678,185 @@ void PlanManager::timer_action()
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+namespace {
+std::string dispatch_host(int id)
+{
+    if (id < 0) return "null";
+    auto host = Nebula::instance().get_hpool()->get_ro(id);
+    if (!host) throw std::runtime_error("dispatch host disappeared");
+    std::string templ;
+    host->template_to_xml(templ);
+    auto q = SchedulerDispatchGuard::quote;
+    return "{\"id\":"+std::to_string(id)+",\"name\":"+q(host->get_name())+
+        ",\"cluster_id\":"+std::to_string(host->get_cluster_id())+
+        ",\"state\":"+std::to_string(host->get_state())+
+        ",\"im_mad\":"+q(host->get_im_mad())+",\"vm_mad\":"+q(host->get_vmm_mad())+
+        ",\"template_xml\":"+q(templ)+",\"native_incarnation\":"+q(host->get_fence_incarnation())+"}";
+}
+
+std::string dispatch_resources(const std::set<int>& datastore_ids,const std::set<int>& network_ids)
+{
+    auto q=SchedulerDispatchGuard::quote;
+    std::ostringstream out;out<<"{\"datastores\":[";
+    bool comma=false;
+    for(int id:datastore_ids)
+    {
+        auto ds=Nebula::instance().get_dspool()->get_ro(id);
+        if(!ds) throw std::runtime_error("selected datastore disappeared");
+        std::string xml,templ;ds->to_xml(xml);ds->template_to_xml(templ);
+        ObjectXML object(xml);int state=-1;object.xpath(state,"/DATASTORE/STATE",-1);
+        if(state<0) throw std::runtime_error("datastore state is absent");
+        if(comma) out<<",";
+        comma=true;
+        out<<"{\"id\":"<<id<<",\"name\":"<<q(ds->get_name())<<",\"owner_id\":"<<ds->get_uid()
+           <<",\"group_id\":"<<ds->get_gid()<<",\"state\":"<<state<<",\"type\":"<<ds->get_type()
+           <<",\"ds_mad\":"<<q(ds->get_ds_mad())<<",\"tm_mad\":"<<q(ds->get_tm_mad())
+           <<",\"base_path\":"<<q(ds->get_base_path())<<",\"template_xml\":"<<q(templ)<<",\"clusters\":[";
+        bool sep=false;for(int cid:ds->get_cluster_ids()){if(sep)out<<",";sep=true;out<<cid;}
+        out<<"]}";
+    }
+    out<<"],\"vnets\":[";comma=false;
+    for(int id:network_ids)
+    {
+        auto net=Nebula::instance().get_vnpool()->get_ro(id);
+        if(!net) throw std::runtime_error("selected network disappeared");
+        std::string xml,templ,driver,bridge,bridge_type;
+        net->to_xml(xml);net->template_to_xml(templ);ObjectXML object(xml);
+        object.xpath(driver,"/VNET/VN_MAD",std::string(""));
+        object.xpath(bridge,"/VNET/BRIDGE",std::string(""));
+        object.xpath(bridge_type,"/VNET/BRIDGE_TYPE",std::string(""));
+        if(comma) out<<",";
+        comma=true;
+        out<<"{\"id\":"<<id<<",\"name\":"<<q(net->get_name())<<",\"owner_id\":"<<net->get_uid()
+           <<",\"group_id\":"<<net->get_gid()<<",\"state\":"<<net->get_state()
+           <<",\"parent\":"<<net->get_parent()<<",\"driver\":"<<q(driver)<<",\"bridge\":"<<q(bridge)
+           <<",\"bridge_type\":"<<q(bridge_type)<<",\"template_xml\":"<<q(templ)<<",\"clusters\":[";
+        bool sep=false;for(int cid:net->get_cluster_ids()){if(sep)out<<",";sep=true;out<<cid;}
+        out<<"]}";
+    }
+    out<<"]}";return out.str();
+}
+std::string dispatch_action(int plan_id,const PlanAction& action,const VirtualMachine* locked=nullptr, const std::string& generation="", bool fenced_source=false)
+{
+    std::unique_ptr<VirtualMachine> snapshot;
+    if (!locked) {snapshot=Nebula::instance().get_vmpool()->get_ro(action.vm_id());locked=snapshot.get();}
+    const auto* vm=locked;
+    if (!vm) throw std::runtime_error("dispatch VM disappeared");
+    auto q = SchedulerDispatchGuard::quote;
+    int source = vm->hasHistory() ? vm->get_hid() : -1;
+    int source_ds = vm->hasHistory() ? vm->get_ds_id() : -1;
+    std::set<int> datastore_ids,network_ids;
+    if(action.ds_id()>=0)datastore_ids.insert(action.ds_id());
+    if(source_ds>=0)datastore_ids.insert(source_ds);
+    for(const auto& nic:action.nics())if(nic.second>=0)network_ids.insert(nic.second);
+    std::ostringstream out;
+    out<<"{\"plan_id\":"<<plan_id<<",\"action_id\":"<<action.id()<<",\"operation\":"<<q(action.operation())
+       <<",\"generation\":"<<q(generation)<<",\"fenced_source\":"<<(fenced_source?"true":"false")<<",\"vm_id\":"<<action.vm_id()<<",\"datastore_id\":"<<action.ds_id()<<",\"nics\":[";
+    bool comma=false;
+    for (const auto& n:action.nics()) { if(comma) out<<",";
+        comma=true;out<<"["<<n.first<<","<<n.second<<"]"; }
+    out<<"],\"vm\":{\"name\":"<<q(vm->get_name())<<",\"state\":"<<vm->get_state()
+       <<",\"lcm_state\":"<<vm->get_lcm_state()<<",\"source_host_id\":"<<source
+       <<",\"source_datastore_id\":"<<source_ds<<",\"history_sequence\":"<<vm->history_sequence()
+       <<",\"deploy_id\":"<<q(vm->get_deploy_id())<<",\"networks\":[";
+    std::vector<const VectorAttribute*> networks;
+    vm->get_template_attribute("NIC", networks);
+    // Native aliases own distinct NIC_IDs and can reference additional
+    // networks; include them (and PCI NICs) in the complete read set.
+    std::vector<const VectorAttribute*> aliases, pci;
+    vm->get_template_attribute("NIC_ALIAS", aliases);
+    networks.insert(networks.end(), aliases.begin(), aliases.end());
+    vm->get_template_attribute("PCI", pci);
+    for (const auto* item : pci)
+    {
+        std::string type;
+        if (item->vector_value("TYPE",type)==0 && type=="NIC") networks.push_back(item);
+    }
+    comma=false;
+    for (const auto* nic:networks)
+    {
+        int id=-1, network=-1;
+        if(nic->vector_value("NIC_ID",id) != 0) id=-1;
+        if(nic->vector_value("NETWORK_ID",network) != 0) network=-1;
+        if(network>=0)network_ids.insert(network);
+        if(comma) out<<",";
+        comma=true;
+        out<<"["<<id<<","<<network<<"]";
+    }
+    out<<"],\"disks\":[";
+    std::vector<const VectorAttribute*> disks;
+    vm->get_template_attribute("DISK", disks);
+    comma=false;
+    for (const auto* disk:disks)
+    {
+        int image=-1, datastore=-1;std::string type,source_path;
+        if(disk->vector_value("IMAGE_ID",image) != 0) image=-1;
+        if(disk->vector_value("DATASTORE_ID",datastore) != 0) datastore=-1;
+        if(datastore>=0)datastore_ids.insert(datastore);
+        disk->vector_value("TYPE",type);
+        bool source_present=disk->vector_value("SOURCE",source_path) == 0;
+        if(comma) out<<",";
+        comma=true;
+        out<<"{\"image_id\":"<<image<<",\"datastore_id\":"<<datastore
+           <<",\"type\":"<<q(type)<<",\"source_present\":"<<(source_present?"true":"false")<<"}";
+    }
+    out<<"]},\"source_host\":"<<dispatch_host(source)
+       <<",\"target_host\":"<<dispatch_host(action.host_id())
+       <<",\"resources\":"<<dispatch_resources(datastore_ids,network_ids)<<"}";
+    return out.str();
+}
+}
+
+namespace {
+bool host_requires_enrollment_guard(int id)
+{
+    if (id < 0) return false;
+    auto h = Nebula::instance().get_hpool()->get_ro(id);
+    if (!h) return true;
+    for (const auto* name : {"LAYERSENTRY_ENROLLMENT_ID", "LAYERSENTRY_SITE",
+         "LAYERSENTRY_MACHINE_ID", "LAYERSENTRY_CONFIG_SHA256",
+         "LAYERSENTRY_PROMOTION_STATE", "LAYERSENTRY_PROMOTED_CLUSTER_ID",
+         "LAYERSENTRY_NETWORK_MODE"})
+    {
+        std::vector<const SingleAttribute*> scalar;
+        std::vector<const VectorAttribute*> vector;
+        h->get_template_attribute(name, scalar);
+        h->get_template_attribute(name, vector);
+        if (!scalar.empty() || !vector.empty()) return true;
+    }
+    return false;
+}
+bool verified_guarded_fenced_source(const Plan& plan, const PlanAction& a,
+                                    const VirtualMachine* locked=nullptr)
+{
+    if (plan.admission_proof().protection != "DEGRADED_RECOVERY" ||
+        a.operation() != "migrate") return false;
+    std::unique_ptr<VirtualMachine> snapshot;
+    if (!locked) { snapshot=Nebula::instance().get_vmpool()->get_ro(a.vm_id()); locked=snapshot.get(); }
+    if (!locked || !locked->hasHistory() || locked->get_state()!=VirtualMachine::ACTIVE ||
+        locked->get_lcm_state()!=VirtualMachine::UNKNOWN || locked->get_hid()==a.host_id() ||
+        locked->get_ds_id()!=a.ds_id() || !one_drs_production::selected(*locked)) return false;
+    auto host=Nebula::instance().get_hpool()->get_ro(locked->get_hid());
+    if (!host || host->get_state()!=Host::ERROR) return false;
+    auto cluster=Nebula::instance().get_clpool()->get_ro(host->get_cluster_id());
+    bool production=false;
+    int source=-1;std::string error;
+    one_drs_fence_proof::Proof proof;
+    return cluster && one_drs_production::policy(*cluster,production,error) && production &&
+        one_drs_fenced_recovery::security_supported(*locked,a.host_id(),error) &&
+        one_drs_fenced_recovery::known_source(*locked,source,error,a.host_id(),&proof)==one_drs_fenced_recovery::KNOWN &&
+        source==locked->get_hid() && proof.survivor_scope && !proof.physical_evidence_sha256.empty();
+}
+bool action_requires_enrollment_guard(const PlanAction& a, const VirtualMachine* locked=nullptr)
+{
+    std::unique_ptr<VirtualMachine> snapshot;
+    if (!locked) { snapshot=Nebula::instance().get_vmpool()->get_ro(a.vm_id()); locked=snapshot.get(); }
+    if (!locked) return true;
+    return host_requires_enrollment_guard(a.host_id()) ||
+        (locked->hasHistory() && host_requires_enrollment_guard(locked->get_hid()));
+}
+}
+
 bool PlanManager::start_action(Plan& plan, PlanAction& action)
 {
     const int plan_id = plan.cid();
@@ -696,6 +888,50 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     const string& aname = action.operation();
     VMActions::Action vm_action = VMActions::NONE_ACTION;
     VMActions::action_from_str(aname, vm_action);
+
+    // Join the original Add Node authority BEFORE publishing any native
+    // dispatch action. Denial leaves READY and the existing loop breaks.
+    // With no configured guardian, only legacy unmarked hosts may proceed.
+    SchedulerDispatchGuard guard(dispatch_guard);
+    std::string authorized;
+    const bool degraded = plan.admission_proof().protection == "DEGRADED_RECOVERY";
+    if (!dispatch_guard && action_requires_enrollment_guard(action))
+    {
+        action.state(PlanState::ERROR);
+        plan_pool->update(&plan);
+        NebulaLog::error("PLM", "Enrollment host requires configured original dispatch guardian");
+        return false;
+    }
+    if (dispatch_guard)
+    {
+        if (vm_action != VMActions::DEPLOY_ACTION && vm_action != VMActions::MIGRATE_ACTION)
+        {
+            action.state(PlanState::ERROR);
+            plan_pool->update(&plan);
+            NebulaLog::error("PLM", "No qualified original dispatch adapter for action");
+            return false;
+        }
+        try
+        {
+            if (!one_drs_eligibility::valid_sha256(plan.generation()) ||
+                (degraded && !verified_guarded_fenced_source(plan,action))) return false;
+            authorized = dispatch_action(plan_id, action, nullptr, plan.generation(),degraded);
+            if (!guard.admit(authorized)) return false;
+        }
+        catch (...) { return false; }
+    }
+    auto validate = [&](const VirtualMachine& vm) {
+        try
+        {
+            auto target=Nebula::instance().get_hpool()->get_ro(action.host_id());
+            if (!target || target->get_state()!=Host::MONITORED ||
+                !one_drs_production::host_ready(*target, false)) return false;
+            return dispatch_guard ? (!degraded || verified_guarded_fenced_source(plan,action,&vm)) &&
+                dispatch_action(plan_id, action, &vm, plan.generation(),degraded) == authorized :
+                !action_requires_enrollment_guard(action, &vm);
+        }
+        catch (...) { return false; }
+    };
 
     Request::ErrorCode rc = Request::SUCCESS;
 
@@ -777,6 +1013,9 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     if (admission == one_drs_admission::OK)
         owner.reset(new one_drs_admission::ContextScope(context));
 
+    // Early native admission failures above cancel the accepted guardian
+    // receipt via RAII. After API entry, only an actual return is reported.
+    guard.begin_api();
     if (vm_action == VMActions::DEPLOY_ACTION)
     {
         ostringstream extra;
@@ -795,7 +1034,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
                         true,
                         action.ds_id(),
                         extra.str(),
-                        ra);
+                        ra, validate);
     }
     else if (vm_action == VMActions::MIGRATE_ACTION)
     {
@@ -805,7 +1044,7 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
                          true,
                          action.ds_id(),
                          cold_migrate_mode,
-                         ra);
+                         ra, validate);
     }
     else
     {
@@ -813,6 +1052,12 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action)
     }
 
     owner.reset(); // End identity before later planner/error writes.
+    // The native API may fail after a History write. Only the explicit
+    // pre-History boundary attests that no asynchronous dispatch began.
+    const bool no_dispatch = rc != Request::SUCCESS &&
+        (vm_action == VMActions::DEPLOY_ACTION || vm_action == VMActions::MIGRATE_ACTION) &&
+        !ra.scheduler_history_attempted;
+    guard.complete(static_cast<int>(no_dispatch ? Request::ONEDRS_NO_DISPATCH : rc));
     one_drs_move::action_result(plan,action,rc==Request::SUCCESS,true);
     action.timestamp(time(nullptr));
 

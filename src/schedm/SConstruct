@@ -37,6 +37,7 @@ source_files=[
     'SchedulerManagerDriver.cc',
     'Plan.cc',
     'PlanManager.cc',
+    'SchedulerDispatchGuard.cc',
     'PlanPool.cc'
 ]
 
