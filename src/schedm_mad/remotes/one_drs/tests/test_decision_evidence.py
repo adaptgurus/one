@@ -228,7 +228,8 @@ class NativeDecisionEvidenceTests(unittest.TestCase):
     def test_mutated_wire_cannot_borrow_native_input(self):
         data, record, _ = self.prepare()
         for mutation in (data + b"\n", data.replace(b"<ID>7</ID>", b"<ID>8</ID>"),
-                         data.replace(b"<EPOCH>" + b"2"*64, b"<EPOCH>" + b"3"*64)):
+                         data.replace(b"<EPOCH><![CDATA[" + b"2"*64, b"<EPOCH><![CDATA[" + b"3"*64)):
+            self.assertNotEqual(mutation, data, "each mutation must change the received wire")
             with self.subTest(digest=digest(mutation)), self.assertRaises(evidence.EvidenceError):
                 self.open(mutation)
         self.assertFalse((record / "optimizer.claim").exists())
