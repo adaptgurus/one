@@ -20,10 +20,31 @@ source $(dirname $0)/../../etc/vmm/kvm/kvmrc
 source $(dirname $0)/../../scripts_common.sh
 
 DEP_FILE=$1
-DEP_FILE_LOCATION=$(dirname $DEP_FILE)
+DEP_FILE_LOCATION=$(dirname "$DEP_FILE")
 
-mkdir -p $DEP_FILE_LOCATION
-cat > $DEP_FILE
+source "$(dirname "$0")/memory_encryption_guard.sh" || exit 1
+
+mkdir -p "$DEP_FILE_LOCATION" || exit 1
+cat > "$DEP_FILE" || exit 1
+
+# Original VM XML and the received deployment must agree before effects.
+VM_XML=$(cat "$DEP_FILE_LOCATION/vm.xml") || exit 1
+MEMORY_INTENT=$(kvm_memory_intent "$VM_XML") || {
+    error_message "Native memory encryption intent is missing or unsupported."
+    exit 1
+}
+read -r DOMAIN_ID MEMORY_MODE <<< "$MEMORY_INTENT"
+DEPLOY_XML=$(cat "$DEP_FILE") || exit 1
+EXPECTED_UUID=$(kvm_memory_xpath "$DEPLOY_XML" 'string(/domain/uuid)') || exit 1
+if [[ -n "$EXPECTED_UUID" ]] && ! kvm_memory_uuid_valid "$EXPECTED_UUID"; then
+    error_message "Native deployment UUID is invalid."
+    exit 1
+fi
+if ! kvm_memory_domain_matches "$DEPLOY_XML" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID"; then
+    error_message "Native deployment does not match memory encryption intent."
+    exit 1
+fi
+unset VM_XML DEPLOY_XML
 
 #-------------------------------------------------------------------------------
 # Resolve disk.<disk_id> links for file-based disks
@@ -107,17 +128,17 @@ if [ -d "$DEP_FILE_LOCATION/tpm" ]; then
     (sudo -l | grep -q vtpm_setup) && sudo /var/tmp/one/vtpm_setup recover "$DOM_UUID" "$DEP_FILE_LOCATION"
 fi
 
-DATA=`virsh --connect $LIBVIRT_URI create $DEP_FILE`
-
-if [ "x$?" != "x0" ]; then
-    error_message "Could not create domain from $DEP_FILE"
-    exit -1
+# Recheck after native disk-path transformations, immediately before create.
+DEPLOY_XML=$(cat "$DEP_FILE") || exit 1
+if ! kvm_memory_domain_matches "$DEPLOY_XML" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID"; then
+    error_message "Final native deployment does not match memory encryption intent."
+    exit 1
 fi
+unset DEPLOY_XML
 
-DOMAIN_ID=$(xmllint --xpath '/domain/name/text()' "$DEP_FILE")
-UUID=$(virsh --connect $LIBVIRT_URI dominfo $DOMAIN_ID | awk '/UUID:/ {print $2}')
+UUID=$(kvm_memory_create "$DEP_FILE" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID") || exit 1
 
-echo $UUID
+echo "$UUID"
 
 #---------------------------------------------------------------------------
 # redefine potential snapshots

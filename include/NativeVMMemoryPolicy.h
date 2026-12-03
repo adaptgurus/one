@@ -29,8 +29,23 @@ inline MemoryEncryptionMode native_vm_memory_mode(const VirtualMachine* vm)
     vm->get_template_attribute("MEMORY_ENCRYPTION", modes);
     vm->get_template_attribute("MEMORY_ENCRYPTION", scalars);
 
-    const auto mode = memory_encryption_mode(modes.size(), scalars.size(),
-                      modes.empty() ? "" : modes.front()->vector_value("TYPE"));
+    const auto requested = memory_encryption_mode(modes.size(), scalars.size(),
+                           modes.empty() ? "" : modes.front()->vector_value("TYPE"));
+    std::vector<const VectorAttribute*> imported_vectors, pci_vectors;
+    std::vector<const SingleAttribute*> imported_scalars, pci_scalars;
+    vm->get_template_attribute("IMPORTED", imported_vectors);
+    vm->get_template_attribute("IMPORTED", imported_scalars);
+    vm->get_template_attribute("PCI", pci_vectors);
+    vm->get_template_attribute("PCI", pci_scalars);
+
+    std::string imported_value;
+    const bool imported = !imported_vectors.empty() ||
+                          imported_scalars.size() > 1 ||
+                          (!imported_scalars.empty() &&
+                           (!vm->get_template_attribute("IMPORTED", imported_value) ||
+                            imported_value != "NO"));
+    const auto mode = memory_encryption_configuration_mode(requested, imported,
+                      !pci_vectors.empty() || !pci_scalars.empty());
 
     if (mode == MemoryEncryptionMode::INVALID)
     {

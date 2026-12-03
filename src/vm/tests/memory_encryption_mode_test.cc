@@ -37,6 +37,13 @@ int main()
     assert(memory_encryption_mode(1, 1, "SEV") == Mode::INVALID);
     assert(memory_encryption_mode(0, 0, "SEV") == Mode::INVALID);
 
+    assert(memory_encryption_configuration_mode(Mode::NONE, false, true) == Mode::NONE);
+    assert(memory_encryption_configuration_mode(Mode::SEV, false, false) == Mode::SEV);
+    assert(memory_encryption_configuration_mode(Mode::SEV_ES, false, true) == Mode::INVALID);
+    assert(memory_encryption_configuration_mode(Mode::SEV, false, true) == Mode::INVALID);
+    assert(memory_encryption_configuration_mode(Mode::NONE, true, false) == Mode::INVALID);
+    assert(memory_encryption_configuration_mode(Mode::SEV, true, false) == Mode::INVALID);
+
     assert(memory_encryption_allows_memory_transfer(Mode::NONE));
     assert(!memory_encryption_allows_memory_transfer(Mode::SEV));
     assert(!memory_encryption_allows_memory_transfer(Mode::SEV_ES));
