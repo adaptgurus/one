@@ -49,4 +49,28 @@ int main()
     assert(!kvm_raw_memory_safe("<devices><rng model='virtio'/></devices>", Mode::SEV));
     assert(!kvm_raw_memory_safe("<devices><rng model='virtio'/></devices>", Mode::SEV_ES));
     assert(!kvm_raw_memory_safe("", Mode::INVALID));
+
+    const std::string ordinary = "<domain type='kvm'><name>one-1</name></domain>";
+    const std::string sev = "<launchSecurity type='sev'><policy>0x00000003</policy></launchSecurity>";
+    const std::string es = "<launchSecurity type='sev'><policy>0x00000007</policy></launchSecurity>";
+    const auto domain = [](const std::string& raw) {
+        return "<domain xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>" + raw + "</domain>";
+    };
+
+    assert(kvm_generated_memory_safe(ordinary, Mode::NONE));
+    assert(kvm_generated_memory_safe(domain(sev), Mode::SEV));
+    assert(kvm_generated_memory_safe(domain(es), Mode::SEV_ES));
+    assert(!kvm_generated_memory_safe(ordinary, Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain(sev), Mode::NONE));
+    assert(!kvm_generated_memory_safe(domain(sev), Mode::SEV_ES));
+    assert(!kvm_generated_memory_safe(domain(es), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain(sev + es), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain(sev + "<qemu:override/>"), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain("<metadata>" + sev + "</metadata>"), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain("<launchSecurity type='sev-snp'><policy>0x00000003</policy></launchSecurity>"), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain("<launchSecurity type='sev'><policy>0x00000000</policy></launchSecurity>"), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain("<launchSecurity type='sev'><policy>0x00000003</policy><extra/></launchSecurity>"), Mode::SEV));
+    assert(!kvm_generated_memory_safe(domain("<launchSecurity type='sev' extra='yes'><policy>0x00000003</policy></launchSecurity>"), Mode::SEV));
+    assert(!kvm_generated_memory_safe("<domain>", Mode::NONE));
+    assert(!kvm_generated_memory_safe(ordinary, Mode::INVALID));
 }
