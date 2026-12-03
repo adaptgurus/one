@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "LibVirtDriver.h"
+#include "MemoryEncryptionMode.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -770,6 +771,24 @@ int LibVirtDriver::deployment_description_kvm(
     auto cluster = cluster_ptr.get();
 
     // ------------------------------------------------------------------------
+
+    // Recheck persisted native attributes before writing a deployment file.
+    // Older/imported VMs may not have passed the current allocation parser.
+    vector<const SingleAttribute *> encryption_scalars;
+    vm->get_template_attribute("MEMORY_ENCRYPTION", memory_encryption);
+    vm->get_template_attribute("MEMORY_ENCRYPTION", encryption_scalars);
+
+    const string encryption_type = memory_encryption.empty() ? "" :
+                                   memory_encryption.front()->vector_value("TYPE");
+    const auto encryption_mode = memory_encryption_mode(memory_encryption.size(),
+                                 encryption_scalars.size(), encryption_type);
+
+    if (encryption_mode == MemoryEncryptionMode::INVALID)
+    {
+        vm->log("VMM", Log::ERROR,
+                "Unsupported or ambiguous MEMORY_ENCRYPTION; refusing deployment.");
+        return -1;
+    }
 
     file.open(file_name.c_str(), ios::out);
 
@@ -2734,46 +2753,34 @@ int LibVirtDriver::deployment_description_kvm(
     // Memory encryption
     // ------------------------------------------------------------------------
 
-    num = vm->get_template_attribute("MEMORY_ENCRYPTION", memory_encryption);
-
-    for (int i = 0; i < num; i++)
+    if (encryption_mode == MemoryEncryptionMode::SEV ||
+            encryption_mode == MemoryEncryptionMode::SEV_ES)
     {
-        type = memory_encryption[i]->vector_value("TYPE");
+        // https://libvirt.org/formatdomain.html#launch-security.
+        // Setup policy bitmask, debug disallowed, key_sharing_disallowed
+        uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
 
-        // AMD SEV/SEV-ES
-        if (type.find("SEV") != string::npos && !one_util::icasecmp(type, "SEV-SNP"))
+        if (encryption_mode == MemoryEncryptionMode::SEV_ES)
         {
-            // https://libvirt.org/formatdomain.html#launch-security.
-            // Setup policy bitmask, debug disallowed, key_sharing_disallowed
-            uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
-
-            if (one_util::icasecmp(type, "SEV-ES"))
-            {
-                policy |= POLICY_SEV_ES_REQUIRED;
-            }
-
-            file << "\t<launchSecurity type='sev'>" << endl
-                 << "\t\t<policy>0x"
-                 << hex << setw(8) << setfill('0') << policy
-                 << "</policy>" << endl
-                 << "\t</launchSecurity>" << endl;
-
-            // Prevent qemu failing to allocate memory
-            int mem_tune_offset = 256;
-
-            get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", mem_tune_offset);
-
-            file << "\t<memtune>\n"
-                 << "\t\t<hard_limit unit='MiB'>"
-                 << (memory + mem_tune_offset)
-                 << "</hard_limit>\n"
-                 << "\t</memtune>\n";
+            policy |= POLICY_SEV_ES_REQUIRED;
         }
-        else  // SEV-SNP, Intel TDX...
-        {
-            vm->log("VMM", Log::WARNING,
-                "Memory encryption " + type + " is not supported or undefined, ignored.");
-        }
+
+        file << "\t<launchSecurity type='sev'>" << endl
+             << "\t\t<policy>0x"
+             << hex << setw(8) << setfill('0') << policy
+             << "</policy>" << dec << setfill(' ') << endl
+             << "\t</launchSecurity>" << endl;
+
+        // Prevent qemu failing to allocate memory
+        int mem_tune_offset = 256;
+
+        get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", mem_tune_offset);
+
+        file << "\t<memtune>\n"
+             << "\t\t<hard_limit unit='MiB'>"
+             << (memory + mem_tune_offset)
+             << "</hard_limit>\n"
+             << "\t</memtune>\n";
     }
 
     // ------------------------------------------------------------------------

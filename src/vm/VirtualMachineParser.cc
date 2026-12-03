@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 #include "VirtualMachine.h"
+#include "MemoryEncryptionMode.h"
 #include "VirtualMachineManager.h"
 #include "LibVirtDriver.h"
 #include "VirtualNetworkPool.h"
@@ -1036,6 +1037,21 @@ int VirtualMachine::parse_tpm(std::string& error)
 
 int VirtualMachine::parse_memory_encryption(std::string& error)
 {
+    vector<const VectorAttribute *> modes;
+    vector<const SingleAttribute *> scalars;
+
+    user_obj_template->get("MEMORY_ENCRYPTION", modes);
+    user_obj_template->get("MEMORY_ENCRYPTION", scalars);
+
+    const string type = modes.empty() ? "" : modes.front()->vector_value("TYPE");
+
+    if (memory_encryption_mode(modes.size(), scalars.size(), type) ==
+            MemoryEncryptionMode::INVALID)
+    {
+        error = "MEMORY_ENCRYPTION requires one vector with TYPE=SEV or SEV-ES";
+        return -1;
+    }
+
     return parse_vector_attribute("MEMORY_ENCRYPTION", {"TYPE"}, error);
 }
 
