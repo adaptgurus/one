@@ -2212,7 +2212,7 @@ bool VirtualMachine::capacity_admission_state() const
 bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
                                                  int target_ds, std::string& error) const
 {
-    if (!hasHistory() || get_state() != ACTIVE || get_lcm_state() != RUNNING ||
+    if (!hasHistory() || !is_history_open() || get_state() != ACTIVE || get_lcm_state() != RUNNING ||
         capacity_admission_pending() || driver_request_pending() || cleanup_pending() ||
         is_previous_history_open() || get_cid() != target_cid)
     {

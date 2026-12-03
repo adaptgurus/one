@@ -44,7 +44,7 @@ public:
                PROLOG_MIGRATE_POWEROFF=30, EPILOG=11, CLEANUP_DELETE=24 };
     State state=ACTIVE;
     LCM lcm=RUNNING;
-    bool history=true, pending=false, driver=false, cleanup=false, previous_open=false,
+    bool history=true, history_open=true, pending=false, driver=false, cleanup=false, previous_open=false,
          pinned=false;
     int hid=1,cid=7,ds=2,id=42;
     HostShareCapacity capacity;
@@ -52,6 +52,7 @@ public:
     std::vector<VectorAttribute*> raw;
     std::map<std::string,std::string> user;
     bool hasHistory() const {return history;}
+    bool is_history_open() const {return history && history_open;}
     bool hasPreviousHistory() const {return true;}
     State get_state() const {return state;}
     LCM get_lcm_state() const {return lcm;}
@@ -220,6 +221,7 @@ int main(){
         vm.cleanup=true;check(!move(),"pending cleanup held");vm.cleanup=false;
         vm.previous_open=true;check(!move(),"previous open history held");vm.previous_open=false;
         vm.history=false;check(!move(),"missing source history held");vm.history=true;
+        vm.history_open=false;check(!move(),"closed current source history held");vm.history_open=true;
         vm.pinned=true;check(!move(),"pinned VM held");vm.pinned=false;
         vm.capacity.pci.push_back(1);check(!move(),"PCI VM held");vm.capacity.pci.clear();
         vm.capacity.nodes.push_back(1);check(!move(),"NUMA VM held");vm.capacity.nodes.clear();
@@ -248,6 +250,32 @@ def main():
     driver=read("src/vmm/VirtualMachineManagerDriver.cc")
     api=read("src/rm/api/VirtualMachineAPI.cc")
     plan=read("src/schedm/PlanManager.cc")
+    vmm=read("src/vmm/VirtualMachineManager.cc")
+    # Bind all twelve security refusal branches to their original native LCM
+    # failure callback.  These are source assertions, not live driver calls.
+    refusal_routes={
+        "attach":("ATTACH","attach"), "detach":("DETACH","detach"),
+        "snapshot_create":("SNAPSHOT_CREATE","snapshot_create"),
+        "snapshot_revert":("SNAPSHOT_REVERT","snapshot_revert"),
+        "snapshot_delete":("SNAPSHOT_DELETE","snapshot_delete"),
+        "disk_snapshot_create":("DISK_SNAPSHOT_CREATE","disk_snapshot"),
+        "disk_resize":("DISK_RESIZE","disk_resize"),
+        "update_conf":("UPDATE_CONF","update_conf"),
+        "attach_nic":("ATTACH_NIC","attach_nic"),
+        "detach_nic":("DETACH_NIC","detach_nic"),
+        "resize":("RESIZE","resize"), "backup":("BACKUP","backup"),
+    }
+    for method,(action,callback) in refusal_routes.items():
+        body=function(vmm,"void VirtualMachineManager::trigger_"+method+"(")
+        gate='if (!one_drs_shared_security::action_allowed(*vm, "'+action+'", shared_state_error))'
+        refusal=body[body.index(gate):].split("}",1)[0]
+        assert "Nebula::instance().get_lcm()->trigger_"+callback+"_failure(vid);" in refusal, method
+        assert "return;" in refusal, method
+    disk_resize=function(vmm,"void VirtualMachineManager::trigger_disk_resize(")
+    assert "lcm->trigger_disk_resize_failure(vid);" in disk_resize.split("error_common:",1)[1]
+    assert "trigger_disk_snapshot_failure" not in disk_resize
+    resize=function(vmm,"void VirtualMachineManager::trigger_resize(")
+    assert "Nebula::instance().get_lcm()->trigger_resize_failure(vid);" in resize.split("error_common:",1)[1]
     # Source binding checks: actual callers must use the common managed
     # boundary, and the distinct UNKNOWN route must retain its native checks.
     assert "one_drs_fenced_recovery::security_supported" not in move
@@ -273,6 +301,7 @@ def main():
     assert count==int(r.stdout.split("CHECKS ")[1].strip())
     receipt={"scope":"EXACT_PRODUCTION_FUNCTION_BODIES_WITH_EXPLICIT_NATIVE_POOL_AND_CUSTODY_FIXTURES",
              "checks_passed":count,"callsite_assertions_passed":6,
+             "lifecycle_refusal_route_assertions_passed":12,"resize_failure_route_assertions_passed":2,
              "body_sha256":[hashlib.sha256(x.encode()).hexdigest() for x in bodies],
              "log_sha256":hashlib.sha256((out/"checks.log").read_bytes()).hexdigest(),
              "live_migration":False,"physical_fencing":False,"native_daemon":False}

@@ -1454,7 +1454,7 @@ void VirtualMachineManager::trigger_attach(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "ATTACH", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_attach_failure(vid);
+            Nebula::instance().get_lcm()->trigger_attach_failure(vid);
             return;
         }
 
@@ -1598,7 +1598,7 @@ void VirtualMachineManager::trigger_detach(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "DETACH", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_detach_failure(vid);
+            Nebula::instance().get_lcm()->trigger_detach_failure(vid);
             return;
         }
 
@@ -1706,7 +1706,7 @@ void VirtualMachineManager::trigger_snapshot_create(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "SNAPSHOT_CREATE", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_snapshot_create_failure(vid);
+            Nebula::instance().get_lcm()->trigger_snapshot_create_failure(vid);
             return;
         }
 
@@ -1787,7 +1787,7 @@ void VirtualMachineManager::trigger_snapshot_revert(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "SNAPSHOT_REVERT", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_snapshot_revert_failure(vid);
+            Nebula::instance().get_lcm()->trigger_snapshot_revert_failure(vid);
             return;
         }
 
@@ -1868,7 +1868,7 @@ void VirtualMachineManager::trigger_snapshot_delete(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "SNAPSHOT_DELETE", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_snapshot_delete_failure(vid);
+            Nebula::instance().get_lcm()->trigger_snapshot_delete_failure(vid);
             return;
         }
 
@@ -1960,7 +1960,7 @@ void VirtualMachineManager::trigger_disk_snapshot_create(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "DISK_SNAPSHOT_CREATE", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_disk_snapshot_failure(vid);
+            Nebula::instance().get_lcm()->trigger_disk_snapshot_failure(vid);
             return;
         }
 
@@ -2074,7 +2074,7 @@ void VirtualMachineManager::trigger_disk_resize(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "DISK_RESIZE", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_disk_resize_failure(vid);
+            Nebula::instance().get_lcm()->trigger_disk_resize_failure(vid);
             return;
         }
 
@@ -2132,25 +2132,25 @@ void VirtualMachineManager::trigger_disk_resize(int vid)
         return;
 
 error_disk:
-        os << "disk_snapshot_create, could not find disk to take snapshot";
+        os << "disk_resize, could not find disk to resize";
         goto error_common;
 
 error_history:
-        os << "disk_snapshot_create, VM has no history";
+        os << "disk_resize, VM has no history";
         goto error_common;
 
 error_driver:
-        os << "disk_snapshot_create, error getting driver " << vm->get_vmm_mad();
+        os << "disk_resize, error getting driver " << vm->get_vmm_mad();
         goto error_common;
 
 error_no_tm_command:
-        os << "Cannot set disk for snapshot.";
+        os << "Cannot set disk for resize.";
         goto error_common;
 
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_disk_snapshot_failure(vid);
+        lcm->trigger_disk_resize_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -2188,7 +2188,7 @@ void VirtualMachineManager::trigger_update_conf(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "UPDATE_CONF", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_update_conf_failure(vid);
+            Nebula::instance().get_lcm()->trigger_update_conf_failure(vid);
             return;
         }
 
@@ -2290,7 +2290,7 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "ATTACH_NIC", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_attach_nic_failure(vid);
+            Nebula::instance().get_lcm()->trigger_attach_nic_failure(vid);
             return;
         }
 
@@ -2402,7 +2402,7 @@ void VirtualMachineManager::trigger_detach_nic(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "DETACH_NIC", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_detach_nic_failure(vid);
+            Nebula::instance().get_lcm()->trigger_detach_nic_failure(vid);
             return;
         }
 
@@ -2576,7 +2576,7 @@ void VirtualMachineManager::trigger_resize(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "RESIZE", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_resize_failure(vid);
+            Nebula::instance().get_lcm()->trigger_resize_failure(vid);
             return;
         }
 
@@ -2620,6 +2620,7 @@ error_driver:
         os << "trigger_resize, error getting driver " << vm->get_vmm_mad();
 
 error_common:
+        Nebula::instance().get_lcm()->trigger_resize_failure(vid);
         vm->log("VMM", Log::ERROR, os);
         return;
     });
@@ -2655,7 +2656,7 @@ void VirtualMachineManager::trigger_backup(int vid)
         if (!one_drs_shared_security::action_allowed(*vm, "BACKUP", shared_state_error))
         {
             vm->log("VMM", Log::ERROR, shared_state_error);
-            lcm->trigger_backup_failure(vid);
+            Nebula::instance().get_lcm()->trigger_backup_failure(vid);
             return;
         }
 
