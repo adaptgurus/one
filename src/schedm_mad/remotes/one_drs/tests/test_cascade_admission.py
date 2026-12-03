@@ -159,27 +159,23 @@ class CascadingPlacementAdmissionTests(unittest.TestCase):
         class NoSolver:
             def available(self):
                 return None
-        hosts = [
-            host(1, 10, "rack-a"), host(2, 10, "rack-b"),
-            host(3, 3, "rack-c"), host(4, 3, "rack-d"),
-        ]
+        hosts = [host(1, 10, "rack-a"), host(2, 10, "rack-b")]
         with patch("lib.recovery_fit.PULP_CBC_CMD", return_value=NoSolver()):
             with self.assertRaisesRegex(ValueError, "solver unavailable"):
                 validate_resilience(
                     hosts, [vm(721, 6), vm(722, 6)],
-                    ResiliencePolicy(enabled=True, host_failure_tolerance=1),
+                    ResiliencePolicy(enabled=True),
+                    vm_groups=[VMGroup(id=1, affined=False, vm_ids={721, 722})],
                 )
 
     def test_solver_indeterminate_refuses_without_a_false_ha_pass(self):
-        hosts = [
-            host(1, 10, "rack-a"), host(2, 10, "rack-b"),
-            host(3, 3, "rack-c"), host(4, 3, "rack-d"),
-        ]
+        hosts = [host(1, 10, "rack-a"), host(2, 10, "rack-b")]
         with patch("lib.recovery_fit.LpProblem.solve", return_value=0):
             with self.assertRaisesRegex(ValueError, "no verified simultaneous"):
                 validate_resilience(
                     hosts, [vm(731, 6), vm(732, 6)],
-                    ResiliencePolicy(enabled=True, host_failure_tolerance=1),
+                    ResiliencePolicy(enabled=True),
+                    vm_groups=[VMGroup(id=1, affined=False, vm_ids={731, 732})],
                 )
 
     def test_duplicate_host_id_does_not_double_count_survivor_capacity(self):
