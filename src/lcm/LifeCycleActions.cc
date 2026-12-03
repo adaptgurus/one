@@ -23,6 +23,7 @@
 #include "ImagePool.h"
 #include "SecurityGroupPool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "Request.h"
 
@@ -1340,6 +1341,12 @@ void LifeCycleManager::clean_up_vm(VirtualMachine * vm, bool dispose,
 void LifeCycleManager::recover(VirtualMachine * vm, bool success,
                                const RequestAttributes& ra)
 {
+    if (native_launch_pending(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Protected launch outcome unresolved; recovery/retry blocked.");
+        return;
+    }
+
     string action;
     int vim = vm->get_oid();
 
@@ -1637,6 +1644,12 @@ void LifeCycleManager::recover(VirtualMachine * vm, bool success,
 
 void LifeCycleManager::retry(VirtualMachine * vm)
 {
+    if (native_launch_pending(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Protected launch outcome unresolved; recovery/retry blocked.");
+        return;
+    }
+
     int vid = vm->get_oid();
 
     if ( vm->get_state() != VirtualMachine::ACTIVE )

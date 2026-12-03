@@ -30,6 +30,7 @@
 #include "ImagePool.h"
 #include "DatastorePool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "SchedulerManager.h"
 #include "PlanManager.h"
 
@@ -303,6 +304,11 @@ void LifeCycleManager::trigger_deploy_success(int vid)
         {
             return;
         }
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic VM status does not prove protected launch policy.
+            return;
+        }
 
         Template quota_tmpl;
 
@@ -405,6 +411,16 @@ void LifeCycleManager::trigger_deploy_failure(int vid)
 
         if ( vm == nullptr )
         {
+            return;
+        }
+        if (native_launch_pending(vm.get()))
+        {
+            // Keep VM resources and history in custody, not POWEROFF/FAILED
+            // where a retry could create a second unverified native effect.
+            vm->set_resched(false);
+            vm->set_state(VirtualMachine::UNKNOWN);
+            vm->log("LCM", Log::ERROR, "Protected launch outcome UNKNOWN; original attempt retained.");
+            vmpool->update(vm.get());
             return;
         }
 
@@ -1106,6 +1122,11 @@ void LifeCycleManager::trigger_monitor_suspend(int vid)
         {
             return;
         }
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic VM status does not prove protected launch policy.
+            return;
+        }
 
         Template quota_tmpl;
         int uid = vm->get_uid();
@@ -1198,6 +1219,11 @@ void LifeCycleManager::trigger_monitor_poweroff(int vid)
         {
             return;
         }
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic VM status does not prove protected launch policy.
+            return;
+        }
 
         Template quota_tmpl;
         int uid = vm->get_uid();
@@ -1261,6 +1287,18 @@ void LifeCycleManager::trigger_monitor_poweron(int vid)
 
         if ( vm == nullptr )
         {
+            return;
+        }
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic RUNNING observations cannot settle a missing receipt.
+            if (vm->get_state() == VirtualMachine::ACTIVE &&
+                vm->get_lcm_state() != VirtualMachine::UNKNOWN)
+            {
+                vm->set_resched(false);
+                vm->set_state(VirtualMachine::UNKNOWN);
+                vmpool->update(vm.get());
+            }
             return;
         }
 

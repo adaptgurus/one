@@ -29,6 +29,7 @@
 #include "ClusterPool.h"
 #include "HostPool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "VirtualRouterPool.h"
 #include "SecurityGroupPool.h"
@@ -307,6 +308,12 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     oss << "Terminating VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -453,6 +460,12 @@ int DispatchManager::poweroff(int vid, bool hard, const RequestAttributes& ra,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
     }
 
     oss << "Powering off VM " << vid;
@@ -713,6 +726,12 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     oss << "Resuming VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -910,6 +929,12 @@ error_state:
 int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
                              const RequestAttributes& ra, string& error_str)
 {
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     int rc = 0;
     int vid = vm->get_oid();
 
@@ -951,6 +976,12 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
                            const RequestAttributes& ra,
                            string& error_str)
 {
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     int rc = 0;
 
     switch (vm->get_state())
@@ -980,6 +1011,12 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
                                const RequestAttributes& ra,
                                string& error)
 {
+    if (native_launch_pending(vm.get()))
+    {
+        error = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     ostringstream oss;
 
     HostShareCapacity sr;
@@ -1051,6 +1088,12 @@ int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
 int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error)
 {
+    if (native_launch_pending(vm.get()))
+    {
+        error = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     int rc = 0;
 
     Template vm_quotas_snp;
@@ -1142,6 +1185,12 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
 int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
                                   const RequestAttributes& ra, string& error_str)
 {
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     HostShareCapacity sr;
 
     ostringstream oss;

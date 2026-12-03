@@ -16,6 +16,7 @@
 
 #include "VirtualMachineManager.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "SecurityGroupPool.h"
 #include "LifeCycleManager.h"
@@ -141,7 +142,57 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
 
             is >> deploy_id;
 
-            if (!deploy_id.empty())
+            if (native_launch_pending(vm.get()))
+            {
+                const auto attempt = native_launch_pending_token(vm.get());
+                std::string verified;
+                if (!native_launch_receipt(msg->payload(), attempt, verified) ||
+                    vm->get_state() != VirtualMachine::ACTIVE ||
+                    (vm->get_lcm_state() != VirtualMachine::BOOT &&
+                     vm->get_lcm_state() != VirtualMachine::BOOT_POWEROFF &&
+                     vm->get_lcm_state() != VirtualMachine::BOOT_UNKNOWN &&
+                     vm->get_lcm_state() != VirtualMachine::BOOT_UNDEPLOY &&
+                     vm->get_lcm_state() != VirtualMachine::UNKNOWN))
+                {
+                    action = &LifeCycleManager::trigger_deploy_failure;
+                    log_error(vm.get(), "", "Unverified protected launch response; holding native attempt");
+                }
+                else
+                {
+                    const std::string previous_id = vm->get_deploy_id();
+                    const auto previous_state = vm->get_lcm_state();
+                    vm->set_deploy_id(verified);
+                    vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+                    if (previous_state == VirtualMachine::UNKNOWN)
+                    {
+                        vm->set_state(VirtualMachine::BOOT);
+                    }
+                    if (vmpool->update(vm.get()) != 0)
+                    {
+                        vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", attempt);
+                        vm->set_deploy_id(previous_id);
+                        vm->set_state(previous_state);
+                        action = &LifeCycleManager::trigger_deploy_failure;
+                        log_error(vm.get(), "", "Protected launch verification persistence failed");
+                    }
+                    else
+                    {
+                        // Do not replay the ordinary UUID-only update below.
+                        vm.reset();
+                        Nebula::instance().get_lcm()->trigger_deploy_success(id);
+                        return;
+                    }
+                }
+            }
+            else if (const auto mode = native_vm_memory_mode(vm.get());
+                     mode == MemoryEncryptionMode::SEV || mode == MemoryEncryptionMode::SEV_ES)
+            {
+                // Duplicate or legacy receipt without an outstanding attempt
+                // cannot promote a protected VM or overwrite its deploy ID.
+                vm->log("VMM", Log::WARNING, "Ignoring unbound protected launch acknowledgment.");
+                return;
+            }
+            else if (!deploy_id.empty())
             {
                 vm->set_deploy_id(deploy_id);
             }
@@ -156,6 +207,15 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
     }
     else
     {
+        if (auto vm = vmpool->get_ro(id); vm && !native_launch_pending(vm.get()))
+        {
+            const auto mode = native_vm_memory_mode(vm.get());
+            if (mode == MemoryEncryptionMode::SEV || mode == MemoryEncryptionMode::SEV_ES)
+            {
+                return; // no outstanding protected dispatch; stale failure
+            }
+        }
+
         action = &LifeCycleManager::trigger_deploy_failure;
         log_error(id, msg->payload(), vm_msg_t::type_str(VMManagerMessages::DEPLOY));
     }

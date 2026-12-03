@@ -404,6 +404,8 @@ void VirtualMachineManager::trigger_deploy(int vid)
 
         int uid;
         int owner_id;
+        std::string launch_attempt;
+        bool attempt_persistence_started = false;
 
         if ( auto vm = vmpool->get(vid) )
         {
@@ -424,6 +426,12 @@ void VirtualMachineManager::trigger_deploy(int vid)
             return;
         }
 
+        if (native_launch_pending(vm.get()))
+        {
+            vm->log("VMM", Log::ERROR, "Protected launch outcome unresolved; refusing redispatch.");
+            return;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -435,6 +443,20 @@ void VirtualMachineManager::trigger_deploy(int vid)
         if ( vmd == nullptr )
         {
             goto error_driver;
+        }
+
+        // Reserve an exact attempt for protected native launch. The marker
+        // must be durable before any remote driver effect is dispatched.
+        if (const auto mode = native_vm_memory_mode(vm.get());
+                mode == MemoryEncryptionMode::SEV || mode == MemoryEncryptionMode::SEV_ES)
+        {
+            launch_attempt = one_util::uuid();
+            if (!native_launch_uuid(launch_attempt))
+            {
+                os << "Could not allocate protected launch attempt";
+                goto error_common;
+            }
+            vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", launch_attempt);
         }
 
         //Generate VM description file
@@ -456,6 +478,16 @@ void VirtualMachineManager::trigger_deploy(int vid)
             goto error_no_tm_command;
         }
 
+        if (!launch_attempt.empty())
+        {
+            attempt_persistence_started = true;
+            if (vmpool->update(vm.get()) != 0)
+            {
+                os << "Protected launch attempt persistence failed; no remote dispatch";
+                goto error_common;
+            }
+        }
+
         // Invoke driver method
         drv_msg = format_message(
                 vm->get_hostname(),
@@ -473,7 +505,10 @@ void VirtualMachineManager::trigger_deploy(int vid)
 
         vmd->deploy(vid, drv_msg);
 
-        vmpool->update(vm.get());
+        if (launch_attempt.empty())
+        {
+            vmpool->update(vm.get());
+        }
 
         return;
 
@@ -494,6 +529,10 @@ error_no_tm_command:
         os << "Cannot set context disk to update it for VM " << vm->get_oid();
 
 error_common:
+        if (!launch_attempt.empty() && !attempt_persistence_started)
+        {
+            vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+        }
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
         lcm->trigger_deploy_failure(vid);

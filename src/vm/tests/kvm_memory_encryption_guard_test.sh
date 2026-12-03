@@ -55,7 +55,15 @@ virsh() {
                 wrong_uuid) printf '<domain><name>one-1</name><uuid>%s</uuid>%s</domain>' "$foreign" "$es" ;;
                 *) domain "$es" ;;
             esac ;;
-        domstate) if [[ "$fixture" == not_paused ]]; then echo running; else echo paused; fi ;;
+        domstate)
+            if [[ "$fixture" == not_paused ]]; then
+                echo running
+            elif grep -q '^resume' "$calls" && [[ "$fixture" != post_resume_paused ]]; then
+                echo running
+            else
+                echo paused
+            fi
+            ;;
         resume) [[ "$fixture" != resume_failure ]] ;;
         *) fail "unexpected native effect $1" ;;
     esac
@@ -79,4 +87,16 @@ fixture=resume_failure
 : > "$calls"
 reject kvm_memory_create fixture.xml one-1 SEV-ES "$fixture_uuid"
 [[ $(grep -c '^resume' "$calls") == 1 ]] || fail "unsafe repeat resume"
+fixture=post_resume_paused
+: > "$calls"
+reject kvm_memory_create fixture.xml one-1 SEV-ES "$fixture_uuid"
+[[ $(grep -c '^resume' "$calls") == 1 ]] || fail "post-resume failure"
+attempt=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+[[ $(kvm_memory_attempt "$(vm "<LS_NATIVE_LAUNCH_ATTEMPT>$attempt</LS_NATIVE_LAUNCH_ATTEMPT>")" SEV) == "$attempt" ]] || fail attempt
+reject kvm_memory_attempt "$(vm '')" SEV
+reject kvm_memory_attempt "$(vm "<LS_NATIVE_LAUNCH_ATTEMPT>$attempt</LS_NATIVE_LAUNCH_ATTEMPT>")" NONE
+protected_xml="<domain><name>one-1</name><uuid>$fixture_uuid</uuid>$es<metadata><one:vm xmlns:one='http://opennebula.org/xmlns/libvirt/1.0'><one:launch_attempt>$attempt</one:launch_attempt></one:vm></metadata></domain>"
+kvm_memory_domain_matches "$protected_xml" one-1 SEV-ES "$fixture_uuid" "$attempt"
+reject kvm_memory_domain_matches "$protected_xml" one-1 SEV-ES "$fixture_uuid" "$foreign"
+reject kvm_memory_domain_matches "$(domain "$es")" one-1 SEV-ES "$fixture_uuid" "$attempt"
 echo KVM_NATIVE_HOST_GUARD_FIXTURES_PASS

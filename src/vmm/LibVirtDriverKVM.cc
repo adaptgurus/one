@@ -2872,8 +2872,16 @@ int LibVirtDriver::deployment_description_kvm(
     // Metadata used by drivers
     // ------------------------------------------------------------------------
     file << "\t<metadata>\n"
-         << "\t\t<one:vm xmlns:one=\"http://opennebula.org/xmlns/libvirt/1.0\">\n"
-         << "\t\t\t<one:system_datastore>"
+         << "\t\t<one:vm xmlns:one=\"http://opennebula.org/xmlns/libvirt/1.0\">\n";
+
+    if (encryption_mode != MemoryEncryptionMode::NONE)
+    {
+        file << "\t\t\t<one:launch_attempt>"
+             << one_util::escape_xml(native_launch_pending_token(vm))
+             << "</one:launch_attempt>\n";
+    }
+
+    file << "\t\t\t<one:system_datastore>"
          << one_util::escape_xml(vm->get_system_dir())
          << "</one:system_datastore>\n"
          << "\t\t\t<one:name>"
