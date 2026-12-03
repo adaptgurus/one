@@ -53,4 +53,11 @@ inline MemoryEncryptionMode memory_encryption_mode(std::size_t vectors,
     return MemoryEncryptionMode::INVALID;
 }
 
+// No memory-bearing lifecycle operation is qualified for a confidential
+// or malformed encryption mode. Ordinary VMs keep native behavior.
+inline bool memory_encryption_allows_memory_transfer(MemoryEncryptionMode mode)
+{
+    return mode == MemoryEncryptionMode::NONE;
+}
+
 #endif /* MEMORY_ENCRYPTION_MODE_H_ */

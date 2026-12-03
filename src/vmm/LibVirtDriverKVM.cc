@@ -15,8 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "LibVirtDriver.h"
-#include "MemoryEncryptionMode.h"
-#include "KVMRawMemoryBoundary.h"
+#include "NativeVMMemoryPolicy.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -525,6 +524,16 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
     auto host    = host_ptr.get();
     auto cluster = cluster_ptr.get();
 
+    const auto encryption_mode = native_vm_memory_mode(vm);
+    string raw_defaults;
+    get_attribute(nullptr, host, cluster, "RAW", raw_defaults);
+
+    if (!kvm_raw_memory_safe(raw_defaults, encryption_mode))
+    {
+        error = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
+    }
+
     string firmware;
 
     get_attribute(vm, nullptr, nullptr, "OS", "FIRMWARE", firmware);
@@ -747,11 +756,8 @@ int LibVirtDriver::deployment_description_kvm(
     string virtio_scsi_queues;
     string hyperv_options;
 
-    vector<const VectorAttribute *> memory_encryption;
-
     vector<const VectorAttribute *> raw;
     string default_raw;
-    string data;
 
     const VectorAttribute * topology;
     vector<const VectorAttribute *> nodes;
@@ -775,35 +781,18 @@ int LibVirtDriver::deployment_description_kvm(
 
     // Recheck persisted native attributes before writing a deployment file.
     // Older/imported VMs may not have passed the current allocation parser.
-    vector<const SingleAttribute *> encryption_scalars;
-    vm->get_template_attribute("MEMORY_ENCRYPTION", memory_encryption);
-    vm->get_template_attribute("MEMORY_ENCRYPTION", encryption_scalars);
-
-    const string encryption_type = memory_encryption.empty() ? "" :
-                                   memory_encryption.front()->vector_value("TYPE");
-    const auto encryption_mode = memory_encryption_mode(memory_encryption.size(),
-                                 encryption_scalars.size(), encryption_type);
+    const auto encryption_mode = native_vm_memory_mode(vm);
 
     if (encryption_mode == MemoryEncryptionMode::INVALID)
     {
         vm->log("VMM", Log::ERROR,
-                "Unsupported or ambiguous MEMORY_ENCRYPTION; refusing deployment.");
+                "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW; refusing deployment.");
         return -1;
     }
 
     // Validate every effective RAW fragment, including administrator defaults.
     // This security check is independent of RAW/VALIDATE schema opt-out.
     vm->get_template_attribute("RAW", raw);
-
-    for (const auto* fragment : raw)
-    {
-        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM") &&
-                !kvm_raw_memory_safe(fragment->vector_value("DATA"), encryption_mode))
-        {
-            vm->log("VMM", Log::ERROR, "RAW XML conflicts with managed launch security.");
-            return -1;
-        }
-    }
 
     get_attribute(nullptr, host, cluster, "RAW", default_raw);
 
