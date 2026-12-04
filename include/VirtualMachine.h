@@ -980,6 +980,8 @@ public:
         if (history) history->checked_capacity_pending = value;
     }
 
+    void recovery_attempt_nonce(const std::string& nonce)
+    { if (history) history->recovery_attempt_nonce=nonce; }
     bool capacity_enforced() const { return history && history->enforce_capacity; }
     void capacity_enforced(bool value) { if (history) history->enforce_capacity = value; }
 

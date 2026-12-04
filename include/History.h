@@ -98,6 +98,9 @@ private:
     int          action_id = -1;
     std::string  plan_action_generation;
 
+    // Server-owned conditional autonomous recovery attempt on this exact History.
+    std::string recovery_attempt_nonce;
+
     // Native-owned identity, retained through completion and history copies.
     // User VM templates cannot set these fields. The pending phase is an LCM state.
     std::string  checked_plan_generation;

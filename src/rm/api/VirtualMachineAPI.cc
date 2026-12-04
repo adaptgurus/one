@@ -4961,6 +4961,7 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
     if (fenced_origin)
         vm->enforced_source_identity(source_sequence, source_history_stime, source_vm_stime,
                                      source_hid, source_cid, source_ds, source_deploy_id);
+    vm->recovery_attempt_nonce(att.recovery_attempt_nonce);
     vm->capacity_enforced(enforce);
     if (enforce) vm->enforced_admission_origin(origin_state, origin_lcm);
     att.capacity_admission_sequence = vm->history_sequence();

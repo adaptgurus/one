@@ -4,6 +4,7 @@
 #include "VirtualMachineAPI.h"
 #include "ClusterPool.h"
 #include "HostPool.h"
+#include "DatastorePool.h"
 #include "GroupPool.h"
 #include "HostShareCapacity.h"
 #include "SchedulerManager.h"
@@ -64,6 +65,12 @@ bool live_maintenance_configured()
     int live = 0;
     Nebula::instance().get_configuration_attribute("LIVE_RESCHEDS",live);
     return live == 1;
+}
+bool direct_recovery_configured()
+{
+    string guardian;
+    Nebula::instance().get_configuration_attribute("LAYERSENTRY_SCHED_DISPATCH_GUARD",guardian);
+    return guardian.empty();
 }
 bool configured_adoption_realm(string& value)
 {
@@ -165,7 +172,7 @@ bool vm_condition(VirtualMachine& vm, const string& expected, RequestAttributes&
 }
 
 enum class GroupAction { CAPABILITIES, INFO, CREATE, UPDATE, DELETE, ROLE_ADD, ROLE_UPDATE, ROLE_DELETE };
-enum class VMAction { INFO, MEMBER_ADD, MEMBER_REMOVE, RECONCILE, BLOCK, RESCHED, ADOPT };
+enum class VMAction { INFO, MEMBER_ADD, MEMBER_REMOVE, RECONCILE, BLOCK, RESCHED, ADOPT, RECOVER };
 
 class VMExplicitMove : public RequestXRPC, public VirtualMachineAPI
 {
@@ -430,6 +437,8 @@ public:
                 string extra = tag("OPERATOR_SHA256", material_sha) +
                     "<OPERATOR_CAS>NATIVE_VM_MATERIAL_CAS_V1</OPERATOR_CAS>"
                     "<OPERATOR_ADOPT_CAS>NATIVE_UNOWNED_VM_MATERIAL_CAS_V1</OPERATOR_ADOPT_CAS>";
+                if (direct_recovery_configured())
+                    extra += "<OPERATOR_RECOVERY_CAS>NATIVE_RECOVERY_HISTORY_CAS_V1</OPERATOR_RECOVERY_CAS>";
                 if (live_maintenance_configured())
                     extra += "<OPERATOR_RESCHED_CAS>NATIVE_DISABLED_SOURCE_VM_MATERIAL_CAS_V1</OPERATOR_RESCHED_CAS>";
                 if (configured_adoption_realm(realm)) extra += tag("OPERATOR_ADOPT_REALM_UUID", realm);
@@ -452,6 +461,71 @@ public:
         const string expected = params.getString(2);
         const string nonce = params.getString(arguments - 2), reason = params.getString(arguments - 1);
         if (!request_identity(nonce, reason, att)) { response(Request::RPC_API, vid, att); return; }
+        if (action == VMAction::RECOVER)
+        {
+            // This is the original administrative direct migration envelope,
+            // not a replacement for the protected scheduler/guardian route.
+            if (!att.is_admin())
+            { response(Request::AUTHORIZATION,vid,att); return; }
+            if (!direct_recovery_configured())
+            { att.resp_msg="Native protected scheduler owns recovery dispatch"; response(Request::ACTION,vid,att); return; }
+            const int source_id=params.getInt(3), target_id=params.getInt(4);
+            const int cid=params.getInt(5), dsid=params.getInt(6), seq=params.getInt(7);
+            const bool live=params.getBoolean(8);
+            if (source_id<0 || target_id<0 || source_id==target_id || cid<0 || dsid<0 ||
+                seq<0 || !digest(expected))
+            { response(Request::RPC_API,vid,att); return; }
+            auto validate=[&](const VirtualMachine& vm)
+            {
+                auto& nd=Nebula::instance();
+                if (current_authorization(const_cast<VirtualMachine&>(vm),AuthRequest::MANAGE,att)!=Request::SUCCESS ||
+                    !one_drs_move::idle(vid) || !vm.hasHistory() || !vm.is_history_open() ||
+                    vm.is_previous_history_open() || vm.driver_request_pending() ||
+                    vm.capacity_admission_pending() || vm.cleanup_pending() || vm.is_resched() ||
+                    vm.get_lock_state()!=PoolObjectSQL::ST_NONE ||
+                    vm.get_state()!=VirtualMachine::ACTIVE ||
+                    vm.get_lcm_state()!=(live?VirtualMachine::RUNNING:VirtualMachine::UNKNOWN) ||
+                    vm.get_hid()!=source_id || vm.get_cid()!=cid || vm.get_ds_id()!=dsid ||
+                    vm.history_sequence()!=seq || one_drs_production::migration_blocked(vm)) return false;
+                string material;
+                if (!vm_digest(vm,material,att.resp_msg) || material!=expected) return false;
+                one_drs_operator::Journal journal;
+                if (!journal.idle(vid,-1)) return false;
+                auto source=nd.get_hpool()->get_ro(source_id);
+                auto target=nd.get_hpool()->get_ro(target_id);
+                auto cluster=nd.get_clpool()->get_ro(cid);
+                auto ds=nd.get_dspool()->get_ro(dsid);
+                if (!source || !target || !cluster || !ds ||
+                    source->get_cluster_id()!=cid || target->get_cluster_id()!=cid ||
+                    source->get_state()!=(live?Host::DISABLED:Host::ERROR) ||
+                    !source->get_vm_ids().count(vid) || target->get_vm_ids().count(vid) ||
+                    ds->get_type()!=Datastore::SYSTEM_DS || !ds->is_shared() ||
+                    !one_drs_production::scheduled_target(vm,*target,*cluster,!live,att.resp_msg)) return false;
+                HostShareCapacity capacity;
+                vm.get_capacity(capacity);
+                if (vm.is_pinned() || !capacity.nodes.empty() || !capacity.pci.empty()) return false;
+                // The conditional legacy path is not a way around enrollment
+                // guardian policy. Enrolled hosts keep native scheduler custody.
+                for (const auto* host : {source.get(),target.get()})
+                    for (const auto* key : {"LAYERSENTRY_ENROLLMENT_ID","LAYERSENTRY_SITE",
+                         "LAYERSENTRY_MACHINE_ID","LAYERSENTRY_CONFIG_SHA256","LAYERSENTRY_PROMOTION_STATE",
+                         "LAYERSENTRY_PROMOTED_CLUSTER_ID","LAYERSENTRY_NETWORK_MODE"})
+                    {
+                        std::vector<const SingleAttribute*> scalar;
+                        std::vector<const VectorAttribute*> vector;
+                        host->get_template_attribute(key,scalar);
+                        host->get_template_attribute(key,vector);
+                        if (!scalar.empty() || !vector.empty()) return false;
+                    }
+                return true;
+            };
+            att.recovery_attempt_nonce=nonce;
+            // The original API holds the VM lock across validate and add_history.
+            // UNKNOWN recovery still consumes native fence/security evidence.
+            auto ec=migrate(vid,target_id,live,true,-1,live?0:2,att,validate);
+            response(ec,vid,att);
+            return;
+        }
         if (action == VMAction::RESCHED) att.set_auth_op(VMActions::RESCHED_ACTION);
         if (action == VMAction::MEMBER_ADD) att.set_auth_op(VMActions::VMGROUP_ADD_ACTION);
         if (action == VMAction::MEMBER_REMOVE) att.set_auth_op(VMActions::VMGROUP_DEL_ACTION);
@@ -783,6 +857,7 @@ void register_onedrs_operator_methods(const OneDRSMethodRegistrar& add_method)
     { add_method(name, xmlrpc_c::methodPtr(new VMOperator(name, signature, action, count))); };
     vm("one.vm.onedrsoperatorinfo", "A:si", VMAction::INFO, 2);
     vm("one.vm.reschedchecked", "A:sisiiiiss", VMAction::RESCHED, 9);
+    vm("one.vm.onedrsrecoverchecked", "A:sisiiiiibss", VMAction::RECOVER, 11);
     vm("one.vm.onedrsadoptchecked", "A:sisiissiiiisssssss", VMAction::ADOPT, 18);
     vm("one.vm.vmgroupaddchecked", "A:sisissss", VMAction::MEMBER_ADD, 8);
     vm("one.vm.vmgroupdelchecked", "A:sisisss", VMAction::MEMBER_REMOVE, 7);

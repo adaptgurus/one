@@ -312,6 +312,7 @@ string& History::to_xml(string& xml, bool database) const
         "<PLAN_ID>"    << plan_id       << "</PLAN_ID>" <<
         "<ACTION_ID>"  << action_id     << "</ACTION_ID>" <<
         "<PLAN_ACTION_GENERATION>" << plan_action_generation << "</PLAN_ACTION_GENERATION>" <<
+        (recovery_attempt_nonce.empty() ? "" : "<RECOVERY_ATTEMPT_NONCE>" + recovery_attempt_nonce + "</RECOVERY_ATTEMPT_NONCE>") <<
         "<CHECKED_PLAN_GENERATION>" << checked_plan_generation << "</CHECKED_PLAN_GENERATION>" <<
         "<CHECKED_ELIGIBILITY_SHA256>" << checked_eligibility_sha256 << "</CHECKED_ELIGIBILITY_SHA256>" <<
         "<CHECKED_PLAN_TERM>" << checked_plan_term << "</CHECKED_PLAN_TERM>" <<
@@ -449,6 +450,11 @@ int History::rebuild_attributes()
     {
         return -1;
     }
+    xpath(recovery_attempt_nonce, "/HISTORY/RECOVERY_ATTEMPT_NONCE", "");
+    if (count_nodes("/HISTORY/RECOVERY_ATTEMPT_NONCE") > 1 ||
+        (!recovery_attempt_nonce.empty() &&
+         (recovery_attempt_nonce.size()!=64 ||
+          recovery_attempt_nonce.find_first_not_of("0123456789abcdef")!=std::string::npos))) return -1;
     xpath(checked_plan_generation, "/HISTORY/CHECKED_PLAN_GENERATION", "");
     xpath(checked_eligibility_sha256, "/HISTORY/CHECKED_ELIGIBILITY_SHA256", "");
     if (!checked_eligibility_sha256.empty() &&

@@ -143,6 +143,8 @@ public:
         std::string generation;
     };
     NativePlanAction plan_action;
+    // Internal conditional recovery RPC only, never a VM template value.
+    std::string recovery_attempt_nonce;
     // True only for a group-busy refusal before history or admission mutation.
     bool group_placement_busy = false;
     // Internal scheduler custody only. Once History publication is

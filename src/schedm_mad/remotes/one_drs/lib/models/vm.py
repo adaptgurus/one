@@ -1029,6 +1029,10 @@ class Vm:
                 default=None,
                 metadata={"name": "PLAN_ACTION_GENERATION", "type": "Element"},
             )
+            recovery_attempt_nonce: Optional[str] = field(
+                default=None,
+                metadata={"name": "RECOVERY_ATTEMPT_NONCE", "type": "Element"},
+            )
             checked_plan_generation: Optional[str] = field(
                 default=None,
                 metadata={"name": "CHECKED_PLAN_GENERATION", "type": "Element"},
