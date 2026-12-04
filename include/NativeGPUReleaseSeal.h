@@ -33,6 +33,49 @@ inline bool native_gpu_hex(const std::string& value, std::size_t length)
     });
 }
 
+// Only an explicit, valid, non-accelerator PCI class can use the original
+// generic PCI lifecycle. Vendor/device/address-only selectors might select
+// a GPU, and mediated profiles need separate qualification. A managed GPU
+// allocation remains guarded even if its current PCI list is later missing.
+inline bool native_pci_requires_qualified_lifecycle(const NativeGPUSelector& selector)
+{
+    const auto get = [&selector](const char* key)
+    {
+        const auto it=selector.find(key);
+        return it==selector.end() ? std::string{} : it->second;
+    };
+    auto lower=[](std::string v)
+    {
+        std::transform(v.begin(),v.end(),v.begin(),[](unsigned char c)
+        {
+            return c>='A' && c<='Z' ? c+('a'-'A') : c;
+        });
+        return v;
+    };
+    const auto type=lower(get("TYPE"));
+    if (type=="gpu" || type=="vgpu" || type=="mdev" ||
+        !get("PROFILE").empty() || !get("MDEV_MODE").empty() ||
+        !get("UUID").empty())
+    {
+        return true;
+    }
+
+    auto cls=lower(get("CLASS"));
+    if (cls.compare(0,2,"0x")==0)
+    {
+        cls.erase(0,2);
+    }
+    if (!native_gpu_hex(cls,4))
+    {
+        return true;
+    }
+    const auto base=cls.substr(0,2);
+    // Display controllers and processing accelerators are not qualified
+    // for memory transfer, device reset or PCI replacement in V1.
+    // Unclassified and vendor-specific classes cannot prove non-GPU status.
+    return base=="03" || base=="12" || base=="00" || base=="ff";
+}
+
 inline void native_gpu_field(std::string& out, const std::string& value)
 {
     out += std::to_string(value.size()) + ":" + value;

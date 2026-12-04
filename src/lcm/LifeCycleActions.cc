@@ -42,6 +42,15 @@ void LifeCycleManager::trigger_deploy(int vid)
             return;
         }
 
+        if (native_launch_pending(vm.get()) ||
+            (vm->hasPreviousHistory() &&
+             vm->get_previous_action()==VMActions::STOP_ACTION &&
+             !native_vm_allows_memory_transfer(vm.get())))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified checkpoint deployment denied");
+            return;
+        }
+
         if ( vm->get_state() == VirtualMachine::ACTIVE )
         {
             HostShareCapacity sr;
@@ -126,6 +135,12 @@ void LifeCycleManager::trigger_suspend(int vid, const RequestAttributes& ra)
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
+            return;
+        }
+
         if (vm->get_state()     == VirtualMachine::ACTIVE &&
             vm->get_lcm_state() == VirtualMachine::RUNNING)
         {
@@ -169,6 +184,12 @@ void LifeCycleManager::trigger_stop(int vid, const RequestAttributes& ra)
 
         if ( vm == nullptr )
         {
+            return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             return;
         }
 
@@ -257,6 +278,12 @@ void LifeCycleManager::trigger_migrate(int vid, const RequestAttributes& ra,
 
         if ( vm == nullptr )
         {
+            return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             return;
         }
 
@@ -404,6 +431,12 @@ void LifeCycleManager::trigger_live_migrate(int vid, const RequestAttributes& ra
 
         if ( vm == nullptr )
         {
+            return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             return;
         }
 
@@ -790,6 +823,12 @@ void LifeCycleManager::trigger_restore(int vid, const RequestAttributes& ra)
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
+            return;
+        }
+
         if (vm->get_state() == VirtualMachine::SUSPENDED)
         {
             time_t the_time = time(0);
@@ -845,6 +884,15 @@ void LifeCycleManager::trigger_restart(int vid, const RequestAttributes& ra)
 
         if ( vm == nullptr )
         {
+            return;
+        }
+
+        if (native_launch_pending(vm.get()) ||
+            (vm->get_state() == VirtualMachine::ACTIVE &&
+             vm->get_lcm_state() == VirtualMachine::UNKNOWN &&
+             !native_vm_allows_memory_transfer(vm.get())))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             return;
         }
 
@@ -1348,6 +1396,12 @@ void LifeCycleManager::recover(VirtualMachine * vm, bool success,
     }
 
     string action;
+    if (native_vm_has_unqualified_memory_recovery(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Unqualified checkpoint or migration recovery denied");
+        return;
+    }
+
     int vim = vm->get_oid();
 
     switch (vm->get_lcm_state())
@@ -1649,6 +1703,12 @@ void LifeCycleManager::retry(VirtualMachine * vm)
         // Reconcile only the original attempt. The VMM callback independently
         // validates the current state and exact durable receipt.
         vmm->trigger_reconcile_launch(vm->get_oid());
+        return;
+    }
+
+    if (native_vm_has_unqualified_memory_recovery(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Unqualified checkpoint or migration recovery denied");
         return;
     }
 

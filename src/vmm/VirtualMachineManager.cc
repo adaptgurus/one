@@ -617,7 +617,7 @@ void VirtualMachineManager::trigger_save(int vid)
 
         if (!native_vm_allows_memory_transfer(vm.get()))
         {
-            os << "save_action, unqualified VM encryption configuration";
+            os << "save_action, unqualified VM encryption or accelerator configuration";
             goto error_common;
         }
 
@@ -821,6 +821,12 @@ void VirtualMachineManager::trigger_reboot(int vid)
             return;
         }
 
+        if (native_launch_pending(vm.get()))
+        {
+            os << "Unqualified encryption or accelerator reboot/reset";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -885,6 +891,12 @@ void VirtualMachineManager::trigger_reset(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "Unqualified encryption or accelerator reboot/reset";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -1289,7 +1301,7 @@ void VirtualMachineManager::trigger_migrate(int vid)
 
         if (!native_vm_allows_memory_transfer(vm.get()))
         {
-            os << "migrate_action, unqualified VM encryption configuration";
+            os << "migrate_action, unqualified VM encryption or accelerator configuration";
             goto error_common;
         }
 
@@ -1396,7 +1408,7 @@ void VirtualMachineManager::trigger_restore(int vid)
 
         if (!native_vm_allows_memory_transfer(vm.get()))
         {
-            os << "restore_action, unqualified VM encryption configuration";
+            os << "restore_action, unqualified VM encryption or accelerator configuration";
             goto error_common;
         }
 
@@ -1782,7 +1794,7 @@ void VirtualMachineManager::trigger_snapshot_create(int vid)
 
         if (!native_vm_allows_memory_transfer(vm.get()))
         {
-            os << "snapshot_create_action, unqualified VM encryption configuration";
+            os << "snapshot_create_action, unqualified VM encryption or accelerator configuration";
             goto error_common;
         }
 
@@ -1861,7 +1873,7 @@ void VirtualMachineManager::trigger_snapshot_revert(int vid)
 
         if (!native_vm_allows_memory_transfer(vm.get()))
         {
-            os << "snapshot_revert_action, unqualified VM encryption configuration";
+            os << "snapshot_revert_action, unqualified VM encryption or accelerator configuration";
             goto error_common;
         }
 

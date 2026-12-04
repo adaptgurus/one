@@ -4,6 +4,21 @@
 
 int main()
 {
+    // Managed graphics, mediated devices and ambiguous selectors require
+    // explicit operation qualification, not the ordinary PCI path.
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","0302"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","0x0300"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","1200"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","0200"},{"PROFILE","fixture"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","0200"},{"TYPE","vGPU"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"VENDOR","10de"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"SHORT_ADDRESS","fixture"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","bad"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","ff00"}}));
+    assert(native_pci_requires_qualified_lifecycle({{"CLASS","0000"}}));
+    assert(!native_pci_requires_qualified_lifecycle({{"CLASS","0x0200"},{"TYPE","NIC"}}));
+    assert(!native_pci_requires_qualified_lifecycle({{"CLASS","0108"}}));
+
     const std::string create = "0123456789abcdef0123456789abcdef";
     NativeGPUSelector pci{{"CLASS","0302"},{"VENDOR","10de"},{"DEVICE","26b9"},
                           {"PCI_ID","0"},{"VM_BUS","0x01"}};
