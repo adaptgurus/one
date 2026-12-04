@@ -52,6 +52,12 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
         return -1;
     }
 
+    if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
+        vm->get_state() == VirtualMachine::HOLD)
+    {
+        return -1;
+    }
+
     vid = vm->get_oid();
 
     oss << "Deploying VM " << vid;
@@ -578,6 +584,17 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
 
     if (vm->get_state() == VirtualMachine::HOLD)
     {
+        const bool guarded = native_gpu_guarded(vm.get()) && !vm->hasHistory();
+        // Recheck original native ownership under the same object lock as
+        // the release transition; the earlier API authorization is not a CAS.
+        if (guarded && (!native_gpu_release_matches(vm.get()) ||
+                        vm->get_uid() != ra.uid || vm->get_gid() != ra.gid ||
+                        vm->get_lcm_state() != VirtualMachine::LCM_INIT))
+        {
+            error_str = "Native GPU release does not match original held allocation";
+            return -2;
+        }
+
         set<int> cluster_ids;
         int rc = vm->automatic_requirements(cluster_ids, error_str);
 
@@ -588,9 +605,20 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
             goto error_requirements;
         }
 
+        if (guarded && !native_gpu_release_matches(vm.get()))
+        {
+            error_str = "Native GPU release configuration changed";
+            return -2;
+        }
+
         vm->set_state(VirtualMachine::PENDING);
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && guarded)
+        {
+            vm->set_state(VirtualMachine::HOLD);
+            error_str = "Native GPU release persistence outcome unknown";
+            return -2;
+        }
 
         Nebula::instance().get_sm()->trigger_place();
     }

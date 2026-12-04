@@ -18,6 +18,7 @@
 
 #include "KVMRawMemoryBoundary.h"
 #include "NativeLaunchReceipt.h"
+#include "NativeGPUReleaseSeal.h"
 #include "VirtualMachine.h"
 #include "NebulaUtil.h"
 
@@ -99,6 +100,68 @@ inline std::string native_launch_pending_token(const VirtualMachine* vm)
         return {};
     }
     return token;
+}
+
+inline bool native_vm_has_attribute(const VirtualMachine* vm, const std::string& name)
+{
+    std::vector<const VectorAttribute*> vectors;
+    std::vector<const SingleAttribute*> scalars;
+    vm->get_template_attribute(name, vectors);
+    vm->get_template_attribute(name, scalars);
+    return !vectors.empty() || !scalars.empty();
+}
+
+inline bool native_vm_exact_scalar(const VirtualMachine* vm,
+        const std::string& name, std::string& value)
+{
+    std::vector<const VectorAttribute*> vectors;
+    std::vector<const SingleAttribute*> scalars;
+    vm->get_template_attribute(name, vectors);
+    vm->get_template_attribute(name, scalars);
+    return vectors.empty() && scalars.size() == 1 &&
+           vm->get_template_attribute(name, value);
+}
+
+inline bool native_gpu_guarded(const VirtualMachine* vm)
+{
+    return native_vm_has_attribute(vm, "LS_V7_GPU_CREATE_ID") ||
+           native_vm_has_attribute(vm, "LS_V7_GPU_RELEASE_SEAL");
+}
+
+inline std::string native_gpu_current_seal(const VirtualMachine* vm)
+{
+    std::string create_id, template_id;
+    std::vector<const VectorAttribute*> pci;
+    std::vector<const SingleAttribute*> scalars;
+    if (!native_vm_exact_scalar(vm, "LS_V7_GPU_CREATE_ID", create_id) ||
+        !native_vm_exact_scalar(vm, "TEMPLATE_ID", template_id) ||
+        native_vm_memory_mode(vm) != MemoryEncryptionMode::NONE ||
+        native_vm_has_attribute(vm, "RAW") || native_vm_has_attribute(vm, "IMPORTED") ||
+        native_launch_pending(vm) || !vm->get_deploy_id().empty())
+    {
+        return {};
+    }
+    vm->get_template_attribute("PCI", pci);
+    vm->get_template_attribute("PCI", scalars);
+    if (!scalars.empty())
+    {
+        return {};
+    }
+    std::vector<NativeGPUSelector> selectors;
+    for (const auto* attr : pci)
+    {
+        selectors.push_back(attr->value());
+    }
+    const auto bytes = native_gpu_release_bytes(vm->get_oid(), vm->get_uid(),
+            vm->get_gid(), vm->get_name(), template_id, create_id, selectors);
+    return bytes.empty() ? std::string{} : one_util::sha256_digest(bytes);
+}
+
+inline bool native_gpu_release_matches(const VirtualMachine* vm)
+{
+    std::string expected;
+    return native_vm_exact_scalar(vm, "LS_V7_GPU_RELEASE_SEAL", expected) &&
+           native_gpu_hex(expected, 64) && expected == native_gpu_current_seal(vm);
 }
 
 #endif /* NATIVE_VM_MEMORY_POLICY_H_ */

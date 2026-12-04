@@ -888,6 +888,7 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     string prefix;
 
     string value;
+    string gpu_create_id;
     long int ivalue;
     long int memory;
     float fvalue;
@@ -939,6 +940,36 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     }
 
     this->name = name;
+
+    // These attributes are native-owned after allocation. The incoming
+    // create ID is a correlation request, not authorization. Do not copy a
+    // caller's claimed release seal into native TEMPLATE.
+    {
+        std::vector<const SingleAttribute*> ids, seals;
+        std::vector<const VectorAttribute*> id_vectors, seal_vectors;
+        const auto* user = static_cast<const Template*>(user_obj_template.get());
+        user->get("LS_V7_GPU_CREATE_ID", ids);
+        user->get("LS_V7_GPU_CREATE_ID", id_vectors);
+        user->get("LS_V7_GPU_RELEASE_SEAL", seals);
+        user->get("LS_V7_GPU_RELEASE_SEAL", seal_vectors);
+        if (!seals.empty() || !seal_vectors.empty() || !id_vectors.empty() ||
+            ids.size() > 1)
+        {
+            error_str = "Ambiguous native GPU creation metadata";
+            goto error_common;
+        }
+        if (!ids.empty())
+        {
+            gpu_create_id = ids.front()->value();
+            if (state != VirtualMachine::HOLD || !native_gpu_hex(gpu_create_id, 32))
+            {
+                error_str = "Native GPU creation requires an exact held allocation";
+                goto error_common;
+            }
+            user_obj_template->erase("LS_V7_GPU_CREATE_ID");
+            obj_template->add("LS_V7_GPU_CREATE_ID", gpu_create_id);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Move known attributes that doesn't need additional procesing to template
@@ -1253,6 +1284,17 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
             obj_template->add("IMPORTED", "YES");
             deploy_id = value;
         }
+    }
+
+    if (!gpu_create_id.empty())
+    {
+        const auto seal = native_gpu_current_seal(this);
+        if (seal.empty())
+        {
+            error_str = "Native GPU allocation has an unqualified portable PCI configuration";
+            goto error_rollback;
+        }
+        obj_template->add("LS_V7_GPU_RELEASE_SEAL", seal);
     }
 
     // ------------------------------------------------------------------------
