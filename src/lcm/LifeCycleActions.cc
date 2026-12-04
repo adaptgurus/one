@@ -1646,7 +1646,9 @@ void LifeCycleManager::retry(VirtualMachine * vm)
 {
     if (native_launch_pending(vm))
     {
-        vm->log("LCM", Log::ERROR, "Protected launch outcome unresolved; recovery/retry blocked.");
+        // Reconcile only the original attempt. The VMM callback independently
+        // validates the current state and exact durable receipt.
+        vmm->trigger_reconcile_launch(vm->get_oid());
         return;
     }
 

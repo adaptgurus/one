@@ -978,8 +978,15 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
 {
     if (native_launch_pending(vm.get()))
     {
-        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
-        return -2;
+        if (vm->get_state() != VirtualMachine::ACTIVE || !vm->hasHistory() ||
+            native_launch_pending_token(vm.get()).empty())
+        {
+            error_str = "Protected launch identity is unavailable";
+            return -2;
+        }
+        // The native retry route is read-only while an attempt is held.
+        lcm->retry(vm.get());
+        return 0;
     }
 
     int rc = 0;

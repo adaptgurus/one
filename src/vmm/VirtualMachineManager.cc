@@ -242,7 +242,7 @@ string VirtualMachineManager::format_message(
         const string& tmpl,
         int ds_id,
         int sgid,
-        int nicid)
+        int nicid, bool reconcile_launch)
 {
     ostringstream oss;
 
@@ -332,6 +332,11 @@ string VirtualMachineManager::format_message(
     if ( nicid != -1 )
     {
         oss << "<VIRTUAL_NETWORK_ID>" << nicid << "</VIRTUAL_NETWORK_ID>";
+    }
+
+    if (reconcile_launch)
+    {
+        oss << "<LS_RECONCILE_LAUNCH>YES</LS_RECONCILE_LAUNCH>";
     }
 
     oss << tmpl
@@ -539,6 +544,50 @@ error_common:
 
         vm->log("VMM", Log::ERROR, os);
         return;
+    });
+}
+
+/* -------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------- */
+
+void VirtualMachineManager::trigger_reconcile_launch(int vid)
+{
+    trigger([this, vid]
+    {
+        auto vm = vmpool->get(vid);
+
+        if (!vm || !vm->hasHistory() || vm->get_state() != VirtualMachine::ACTIVE ||
+            native_launch_pending_token(vm.get()).empty())
+        {
+            return;
+        }
+
+        const auto mode = native_vm_memory_mode(vm.get());
+        const auto state = vm->get_lcm_state();
+        if ((mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+            (state != VirtualMachine::UNKNOWN && state != VirtualMachine::BOOT &&
+             state != VirtualMachine::BOOT_POWEROFF && state != VirtualMachine::BOOT_UNKNOWN &&
+             state != VirtualMachine::BOOT_UNDEPLOY))
+        {
+            return;
+        }
+
+        const auto* vmd = get(vm->get_vmm_mad());
+        if (!vmd)
+        {
+            return;
+        }
+
+        // Reuse the authenticated original native driver and recorded host.
+        // No deployment-file generation, context update or lifecycle replay.
+        // An older MAD that does not recognize LS_RECONCILE_LAUNCH sees
+        // an empty /dev/null deployment file and rejects before any effect.
+        string vm_tmpl;
+        auto message = format_message(vm->get_hostname(), "", "",
+                "/dev/null", vm->get_remote_deployment_file(),
+                "", "", "", "", vm->to_xml(vm_tmpl), vm->get_ds_id(),
+                -1, -1, true);
+        vmd->deploy(vid, message);
     });
 }
 

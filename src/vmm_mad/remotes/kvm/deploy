@@ -54,7 +54,7 @@ unset VM_XML DEPLOY_XML
 # retry must not repeat a create after an ambiguous effect. The original
 # native VM directory owns this marker; no independent cleanup is invented.
 if [[ "$MEMORY_MODE" != NONE ]]; then
-    if ! mkdir "$DEP_FILE_LOCATION/.ls-native-launch-$MEMORY_ATTEMPT"; then
+    if ! mkdir -m 700 "$DEP_FILE_LOCATION/.ls-native-launch-$MEMORY_ATTEMPT"; then
         error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected attempt already dispatched or cannot reserve."
         exit 1
     fi
