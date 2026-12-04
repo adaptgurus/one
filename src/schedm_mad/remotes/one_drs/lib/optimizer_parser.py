@@ -170,12 +170,23 @@ class OptimizerParser:
         shared_dstore_attrs: dict[int, dict[str, Any]] = {}
         # Dict {dstore id: dstore attrs} for image datastores.
         image_dstore_attrs: dict[int, dict[str, Any]] = {}
+        seen_dstore_ids = set()
         for data in self.scheduler_driver_action.datastore_pool.datastore:
+            if type(data.id) is not int or data.id < 0 or data.id in seen_dstore_ids:
+                raise ValueError("Invalid or duplicate native datastore identity")
+            seen_dstore_ids.add(data.id)
             type_ = self.DATASTORE_TYPE[data.type_value]
             tm_mad = data.tm_mad.upper()
             attrs: dict[str, Any] = {"TYPE": type_, "TM_MAD": tm_mad}
+            seen_storage_fields = set()
             for item in data.template.children:
-                if item.qname.upper() == "SHARED":
+                key = item.qname.upper()
+                if key in {"SHARED", "LIMIT_MB", "DS_MIGRATE"}:
+                    if (key in seen_storage_fields or getattr(item, "children", None)
+                            or getattr(item, "attributes", None)):
+                        raise ValueError("Ambiguous native datastore capacity policy")
+                    seen_storage_fields.add(key)
+                if key == "SHARED":
                     attrs["SHARED"] = item.text.upper()
                 elif item.qname.upper() == "LIMIT_MB":
                     attrs["LIMIT_MB"] = int(item.text.upper())
@@ -1232,62 +1243,70 @@ class OptimizerParser:
             )
         return result
 
+    @staticmethod
+    def _observed_capacity_amount(value):
+        # Native capacity counters are integers. Unknown is not zero; never
+        # manufacture free space from a missing or malformed usage sample.
+        return value if type(value) is int and 0 <= value <= 2**53-1 else None
+
     def _parse_local_dstore_capacities(self, host) -> dict[int, Capacity]:
-        # Returns the capacities of the host system local datastores.
-        #
-        # HostShare lists local SYSTEM_DS entries that are currently observed
-        # on the Host, but an idle Host can omit an otherwise valid cluster-
-        # assigned local datastore. Cluster membership is the authoritative
-        # availability boundary for a local SYSTEM_DS; use the Host's generic
-        # local-disk capacity when a valid datastore is idle/unreported.
-        local_dstore_ids = set(self._system_local_dstore_attrs)
         local_dstore_attrs = self._system_local_dstore_attrs
         caps: dict[int, Capacity] = {}
-        for data in host.host_share.datastores.ds:
-            if data.id not in local_dstore_ids:
-                continue
-            if (
-                (attrs := local_dstore_attrs.get(data.id))
-                and (limit := attrs.get("LIMIT_MB")) is not None
-            ):
-                total_size = int(limit)
-            else:
-                total_size = data.total_mb
-            cap = Capacity(total=total_size, usage=data.used_mb)
-            caps[data.id] = cap
-
+        observed = set()
         host_cluster_id = int(host.cluster_id)
-        generic_used = float(host.host_share.datastores.used_disk or 0)
-        generic_free = float(host.host_share.datastores.free_disk or 0)
-        for dstore_id, attrs in local_dstore_attrs.items():
-            if dstore_id in caps:
+        datastore_share = host.host_share.datastores
+        amount = self._observed_capacity_amount
+        for data in datastore_share.ds:
+            if data.id not in local_dstore_attrs:
                 continue
-            cluster_ids = {int(cluster_id) for cluster_id in attrs.get("CLUSTERS", [])}
-            if host_cluster_id not in cluster_ids:
+            if data.id in observed:
+                raise ValueError("Duplicate native local datastore capacity")
+            observed.add(data.id)
+            attrs = local_dstore_attrs[data.id]
+            # A stale HostShare entry cannot confer cluster membership.
+            if host_cluster_id not in attrs.get("CLUSTERS", []):
                 continue
-            if (limit := attrs.get("LIMIT_MB")) is not None:
-                total_size = float(limit)
-            else:
-                total_size = generic_used + generic_free
-            caps[dstore_id] = Capacity(total=total_size, usage=generic_used)
+            used = amount(data.used_mb)
+            limit = attrs.get("LIMIT_MB")
+            total = amount(data.total_mb if limit is None else limit)
+            if used is None or total is None:
+                continue
+            caps[data.id] = Capacity(total=total, usage=used)
 
+        generic_used = amount(datastore_share.used_disk)
+        generic_free = amount(datastore_share.free_disk)
+        for dstore_id, attrs in local_dstore_attrs.items():
+            # Explicit but incomplete observations must not be replaced by
+            # the generic host-disk fallback. That fallback is only for an
+            # idle/unreported datastore with authoritative cluster membership.
+            if dstore_id in observed or host_cluster_id not in attrs.get("CLUSTERS", []):
+                continue
+            limit = attrs.get("LIMIT_MB")
+            if generic_used is None:
+                continue
+            if limit is None:
+                if generic_free is None:
+                    continue
+                total = amount(generic_used + generic_free)
+            else:
+                total = amount(limit)
+            if total is not None:
+                caps[dstore_id] = Capacity(total=total, usage=generic_used)
         return caps
 
     def _parse_dstore_capacities(
             self, all_attrs: dict[int, dict[str, Any]]
         ) -> list[DStoreCapacity]:
-        # Returns the capacities of the system shared datastores.
         caps: list[DStoreCapacity] = []
+        amount = self._observed_capacity_amount
         for id_, attrs in all_attrs.items():
-            if (limit := attrs.get("LIMIT_MB")) is not None:
-                total_size = limit
-            else:
-                total_size = attrs["TOTAL_MB"]
-            size = Capacity(total=total_size, usage=attrs["USED_MB"])
-            cluster_ids = attrs["CLUSTERS"]
-            cap = DStoreCapacity(id=id_, size=size, cluster_ids=cluster_ids)
-            caps.append(cap)
-
+            limit = attrs.get("LIMIT_MB")
+            total = amount(attrs.get("TOTAL_MB") if limit is None else limit)
+            used = amount(attrs.get("USED_MB"))
+            if total is None or used is None:
+                continue
+            caps.append(DStoreCapacity(id=id_, size=Capacity(total, used),
+                                       cluster_ids=attrs["CLUSTERS"]))
         return caps
 
     def _parse_shared_dstore_capacities(self) -> list[DStoreCapacity]:
@@ -1297,15 +1316,50 @@ class OptimizerParser:
         return self._parse_dstore_capacities(self._image_dstore_attrs)
 
     def _parse_vnet_capacities(self) -> list[VNetCapacity]:
-        return [
-            VNetCapacity(
-                id=int(vnet.id),
-                n_free_ip_addresses=int(vnet.ar_pool.ar[0].size)
-                - int(vnet.used_leases),
-                cluster_ids=vnet.clusters.id,
-            )
-            for vnet in self.scheduler_driver_action.vnet_pool.vnet
-        ]
+        # Native USED_LEASES is the aggregate for the entire AR_POOL, not
+        # the first address range. Empty or incomplete inventory supplies no
+        # new lease capacity. Refuse duplicate identities, rather than
+        # allowing a later observation to overwrite the first.
+        caps = []
+        seen = set()
+        amount = self._observed_capacity_amount
+        for vnet in self.scheduler_driver_action.vnet_pool.vnet:
+            if amount(vnet.id) is None or vnet.id in seen:
+                raise ValueError("Invalid or duplicate native virtual network identity")
+            seen.add(vnet.id)
+            used = amount(vnet.used_leases)
+            ranges = vnet.ar_pool.ar if vnet.ar_pool is not None else []
+            sizes = []
+            observed_used = 0
+            seen_ranges = set()
+            complete = used is not None
+            for ar in ranges:
+                # Native AR_ID and per-range USED_LEASES are serialized
+                # decimal strings. Reconcile the same aggregate before
+                # making any newly allocatable addresses visible.
+                identity = ar.ar_id
+                if (not isinstance(identity, str) or not identity.isascii() or
+                        not identity.isdecimal() or len(identity) > 10 or
+                        str(int(identity)) != identity or int(identity) > 2**32-1 or
+                        identity in seen_ranges):
+                    raise ValueError("Invalid or duplicate native address range identity")
+                seen_ranges.add(identity)
+                size = amount(ar.size)
+                used_text = ar.used_leases
+                ar_used = (amount(int(used_text)) if isinstance(used_text, str)
+                           and used_text.isascii() and used_text.isdecimal()
+                           and len(used_text) <= 16 else None)
+                if size is None or ar_used is None or ar_used > size:
+                    complete = False
+                    continue
+                sizes.append(size)
+                observed_used += ar_used
+            total = amount(sum(sizes))
+            if not complete or total is None or observed_used != used or used > total:
+                continue
+            caps.append(VNetCapacity(id=vnet.id, n_free_ip_addresses=total-used,
+                                     cluster_ids=vnet.clusters.id))
+        return caps
 
     def _parse_current_placement(self) -> dict[int, int]:
         alloc: dict[int, int] = {}
