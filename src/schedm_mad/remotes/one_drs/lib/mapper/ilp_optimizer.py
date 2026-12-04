@@ -773,7 +773,7 @@ class ILPOptimizer(Mapper):
                 domain_hosts[domain].add(host_id)
 
             for vmg_id, vmg in self._anti_affined_vm_groups.items():
-                for domain, candidate_hosts in domain_hosts.items():
+                for domain_index, (domain, candidate_hosts) in enumerate(sorted(domain_hosts.items())):
                     terms = []
                     for vm_id in vmg.vm_ids:
                         for host_id in candidate_hosts:
@@ -782,11 +782,11 @@ class ILPOptimizer(Mapper):
                                 terms.append(var)
                     if len(terms) > 1:
                         safe_domain = "".join(
-                            ch if ch.isalnum() else "_" for ch in domain
+                            ch if ch.isascii() and ch.isalnum() else "_" for ch in domain
                         )
                         model += (
                             sum_(terms) <= 1,
-                            f"vm_group_{vmg_id}_failure_domain_{safe_domain}_spread"
+                            f"vm_group_{vmg_id}_failure_domain_{safe_domain}_spread_{domain_index}"
                         )
 
         # Grouping `z`-variables.

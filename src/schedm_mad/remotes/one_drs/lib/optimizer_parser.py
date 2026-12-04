@@ -1122,20 +1122,28 @@ class OptimizerParser:
             static_affined_hosts, static_anti_affined_hosts,
         )
 
+    @staticmethod
+    def _host_failure_domain(host) -> tuple[str, bool]:
+        keys = ("LAYERSENTRY_FAILURE_DOMAIN", "FAILURE_DOMAIN", "ZONE", "RACK")
+        fields = {}
+        for child in (host.template.children if host.template else []):
+            name = child.qname
+            if name.rsplit("}", 1)[-1].upper() not in keys:
+                continue
+            if (name not in keys or name in fields or
+                    getattr(child, "children", None) or getattr(child, "attributes", None)):
+                raise ValueError(f"Invalid or duplicate native failure-domain label on host {host.id}")
+            value = str(child.text or "").strip(" \t\r\n")
+            if len(value.encode("utf-8")) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                raise ValueError(f"Invalid native failure-domain label on host {host.id}")
+            fields[name] = value
+        chosen = next((fields[key] for key in keys if fields.get(key)), "")
+        return chosen or f"host:{host.id}", bool(chosen)
+
     def _parse_host_capacities(self, *, production_only=False) -> list[HostCapacity]:
         result = []
         for host in self.scheduler_driver_action.host_pool.host:
-            attrs = {
-                child.qname.upper(): str(child.text or "").strip()
-                for child in (host.template.children if host.template else [])
-            }
-            explicit_failure_domain = (
-                attrs.get("LAYERSENTRY_FAILURE_DOMAIN")
-                or attrs.get("FAILURE_DOMAIN")
-                or attrs.get("ZONE")
-                or attrs.get("RACK")
-            )
-            failure_domain = explicit_failure_domain or f"host:{host.id}"
+            failure_domain, explicit_failure_domain = self._host_failure_domain(host)
             readiness = [
                 child for child in (host.template.children if host.template else [])
                 if child.qname.upper() in {"DRS_READY", "LAYERSENTRY_DRS_READY"}
@@ -1148,6 +1156,7 @@ class OptimizerParser:
                 and len({child.qname.upper() for child in readiness}) == len(readiness)
                 and all(
                     not getattr(child, "children", None)
+                    and not getattr(child, "attributes", None)
                     and str(child.text or "").strip().upper() in {"YES", "TRUE", "1"}
                     for child in readiness
                 )

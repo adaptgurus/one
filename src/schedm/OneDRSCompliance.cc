@@ -1,4 +1,5 @@
 #include "OneDRSCompliance.h"
+#include "OneDRSFailureDomain.h"
 #include "OneDRSAdmission.h"
 #include "OneDRSMaterial.h"
 #include "Nebula.h"
@@ -169,9 +170,14 @@ bool observe(int cluster_id, std::string& xml)
     std::map<int, bool> owner_users, owner_groups;
     size_t material_bytes = 0, inspected_members = 0;
     bool spread = false, require_labels = false;
-    const auto policy = cluster->get_template_attribute("ONE_DRS");
+    std::vector<const VectorAttribute*> policies;
+    std::vector<const SingleAttribute*> malformed;
+    cluster->get_template_attribute("ONE_DRS", policies);
+    cluster->get_template_attribute("ONE_DRS", malformed);
+    const auto policy = policies.size() == 1 ? policies.front() : nullptr;
     if (!started) global_unknown = "NATIVE_SNAPSHOT_UNAVAILABLE";
-    else if (!flag(policy, "FAILURE_DOMAIN_SPREAD", spread) ||
+    else if (!malformed.empty() || policies.size() > 1 ||
+             !flag(policy, "FAILURE_DOMAIN_SPREAD", spread) ||
              !flag(policy, "REQUIRE_FAILURE_DOMAIN_LABELS", require_labels))
         global_unknown = "NATIVE_POLICY_INVALID";
     else if (cluster->get_host_ids().size() > MAX_VMS ||
@@ -195,20 +201,15 @@ bool observe(int cluster_id, std::string& xml)
                 { global_unknown = "SNAPSHOT_LIMIT_EXCEEDED"; break; }
                 fact.sha = material_sha("host_pool", body);
                 if (fact.sha.empty()) fact.unknown = "HOST_MATERIAL_UNAVAILABLE";
-                for (const auto key : {"LAYERSENTRY_FAILURE_DOMAIN", "FAILURE_DOMAIN", "ZONE", "RACK"})
+                bool explicit_label = false;
+                if (!one_drs_failure_domain::read(*host,fact.domain,explicit_label))
+                    fact.unknown = "FAILURE_DOMAIN_LABEL_INVALID";
+                else if (require_labels && !explicit_label)
                 {
-                    std::string value;
-                    host->get_template_attribute(key, value);
-                    value = trim(value);
-                    if (!value.empty()) { fact.domain = value; fact.domain_source = "EXPLICIT"; break; }
+                    fact.unknown = "FAILURE_DOMAIN_LABEL_MISSING";
+                    fact.domain.clear();
                 }
-                if (fact.domain.empty())
-                {
-                    if (require_labels) fact.unknown = "FAILURE_DOMAIN_LABEL_MISSING";
-                    else { fact.domain = "host:" + std::to_string(hid); fact.domain_source = "HOST_FALLBACK"; }
-                }
-                if (fact.domain.size() > 256 || !plain_text(fact.domain))
-                { fact.unknown = "FAILURE_DOMAIN_LABEL_INVALID"; fact.domain.clear(); fact.domain_source.clear(); }
+                else fact.domain_source = explicit_label ? "EXPLICIT" : "HOST_FALLBACK";
                 if (fact.unknown.empty()) domains.emplace(hid, fact.domain);
             }
             hosts.emplace(hid, std::move(fact));
