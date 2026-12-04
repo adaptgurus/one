@@ -33,6 +33,42 @@ inline bool policy(const Cluster& cluster, bool& only, std::string& error)
     return true;
 }
 
+// The same native marker test is used by scheduler dispatch, the legacy
+// conditional route and its read-only ownership discovery. Any malformed
+// or partially populated enrollment marker belongs to protected custody.
+inline bool enrollment_guard_required(const Host& host)
+{
+    for (const auto* name : {"LAYERSENTRY_ENROLLMENT_ID", "LAYERSENTRY_SITE",
+         "LAYERSENTRY_MACHINE_ID", "LAYERSENTRY_CONFIG_SHA256",
+         "LAYERSENTRY_PROMOTION_STATE", "LAYERSENTRY_PROMOTED_CLUSTER_ID",
+         "LAYERSENTRY_NETWORK_MODE"})
+    {
+        std::vector<const SingleAttribute*> scalar;
+        std::vector<const VectorAttribute*> vector;
+        host.get_template_attribute(name, scalar);
+        host.get_template_attribute(name, vector);
+        if (!scalar.empty() || !vector.empty()) return true;
+    }
+    return false;
+}
+
+// An ownership classification, not an admission or fencing receipt.
+// Production recovery is owned by the native C3 producer even on an
+// unmarked host. Invalid/ambiguous configuration cannot select legacy.
+inline const char* recovery_owner(const Host& host, const Cluster& cluster,
+                                 const std::string& guardian)
+{
+    bool production=false;
+    std::string error;
+    if (host.get_cluster_id()!=cluster.get_oid() ||
+        (!guardian.empty() && guardian!="v1") ||
+        !policy(cluster,production,error)) return "HELD";
+    if (enrollment_guard_required(host) && guardian.empty()) return "HELD";
+    if (production) return "NATIVE_C3";
+    if (!guardian.empty()) return "HELD";
+    return "LEGACY_CONDITIONAL";
+}
+
 // Both historical readiness names describe the same admission boundary.
 // An explicit denial, duplicate or malformed value dominates any affirmative.
 // Production requires at least one affirmative; legacy unlabelled hosts retain

@@ -209,6 +209,15 @@ public:
     void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
 };
 
+class HostRecoveryOwnerXRPC : public RequestXRPC, public HostAPI
+{
+public:
+    HostRecoveryOwnerXRPC() :
+        RequestXRPC("one.host.onedrsrecoveryowner", "Read native recovery ownership", "A:si"),
+        HostAPI(static_cast<Request&>(*this)) {}
+    void request_execute(xmlrpc_c::paramList const& params, RequestAttributesXRPC& att) override;
+};
+
 class HostSharedSecurityXRPC : public RequestXRPC, public HostAPI
 {
 public:

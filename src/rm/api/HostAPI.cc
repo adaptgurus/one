@@ -17,6 +17,7 @@
 #include "OneDRSSharedSecurity.h"
 #include "HostAPI.h"
 #include "OneDRSFencedRecovery.h"
+#include "OneDRSProduction.h"
 #include "InformationManager.h"
 #include "VdcPool.h"
 #include "VirtualMachinePool.h"
@@ -250,6 +251,26 @@ Request::ErrorCode HostAPI::fenced_recovery_info(int oid, std::string& receipt, 
 {
     if (auto ec = basic_authorization(oid, att); ec != Request::SUCCESS) return ec;
     return one_drs_fenced_recovery::info(oid, receipt, att.resp_msg) == 0 ? Request::SUCCESS : Request::ACTION;
+}
+
+Request::ErrorCode HostAPI::recovery_owner(int oid, std::string& receipt, RequestAttributes& att)
+{
+    if (auto ec=basic_authorization(oid,att); ec!=Request::SUCCESS) return ec;
+    auto host=hpool->get_ro(oid);
+    if (!host) { att.resp_id=oid; return Request::NO_EXISTS; }
+    auto& nd=Nebula::instance();
+    auto cluster=nd.get_clpool()->get_ro(host->get_cluster_id());
+    std::string guardian;
+    nd.get_configuration_attribute("LAYERSENTRY_SCHED_DISPATCH_GUARD",guardian);
+    const char* owner=cluster ? one_drs_production::recovery_owner(*host,*cluster,guardian) : "HELD";
+    receipt="<ONE_DRS_RECOVERY_OWNER><VERSION>1</VERSION><HOST_ID>"+std::to_string(oid)+
+      "</HOST_ID><CLUSTER_ID>"+std::to_string(host->get_cluster_id())+
+      "</CLUSTER_ID><STATE>"+std::to_string(host->get_state())+
+      "</STATE><NAME>"+one_util::escape_xml(host->get_name())+
+      "</NAME><INCARNATION>"+one_util::escape_xml(host->get_fence_incarnation())+
+      "</INCARNATION><ERROR_EPOCH>"+one_util::escape_xml(host->get_fence_error_epoch())+
+      "</ERROR_EPOCH><OWNER>"+owner+"</OWNER></ONE_DRS_RECOVERY_OWNER>";
+    return Request::SUCCESS;
 }
 
 Request::ErrorCode HostAPI::shared_security(int oid, int vm_id, const std::string& action,

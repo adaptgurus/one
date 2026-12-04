@@ -504,19 +504,13 @@ public:
                 HostShareCapacity capacity;
                 vm.get_capacity(capacity);
                 if (vm.is_pinned() || !capacity.nodes.empty() || !capacity.pci.empty()) return false;
-                // The conditional legacy path is not a way around enrollment
-                // guardian policy. Enrolled hosts keep native scheduler custody.
+                // Reuse the same owner classification as read-only routing.
+                // A production-policy host never enters legacy recovery.
+                string guardian;
+                nd.get_configuration_attribute("LAYERSENTRY_SCHED_DISPATCH_GUARD",guardian);
                 for (const auto* host : {source.get(),target.get()})
-                    for (const auto* key : {"LAYERSENTRY_ENROLLMENT_ID","LAYERSENTRY_SITE",
-                         "LAYERSENTRY_MACHINE_ID","LAYERSENTRY_CONFIG_SHA256","LAYERSENTRY_PROMOTION_STATE",
-                         "LAYERSENTRY_PROMOTED_CLUSTER_ID","LAYERSENTRY_NETWORK_MODE"})
-                    {
-                        std::vector<const SingleAttribute*> scalar;
-                        std::vector<const VectorAttribute*> vector;
-                        host->get_template_attribute(key,scalar);
-                        host->get_template_attribute(key,vector);
-                        if (!scalar.empty() || !vector.empty()) return false;
-                    }
+                    if (string(one_drs_production::recovery_owner(*host,*cluster,guardian))!="LEGACY_CONDITIONAL")
+                        return false;
                 return true;
             };
             att.recovery_attempt_nonce=nonce;

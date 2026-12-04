@@ -357,6 +357,7 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.host.fencedrecovery.refresh", xmlrpc_c::methodPtr(new HostFencedRecoveryRefreshXRPC()));
     RequestManagerRegistry.addMethod("one.host.fencedrecovery.revoke", xmlrpc_c::methodPtr(new HostFencedRecoveryRevokeXRPC()));
     RequestManagerRegistry.addMethod("one.host.fencedrecovery.info", xmlrpc_c::methodPtr(new HostFencedRecoveryInfoXRPC()));
+    RequestManagerRegistry.addMethod("one.host.onedrsrecoveryowner", xmlrpc_c::methodPtr(new HostRecoveryOwnerXRPC()));
     RequestManagerRegistry.addMethod("one.host.onedrssecurestate", xmlrpc_c::methodPtr(new HostSharedSecurityXRPC()));
 
     // Cluster related methods

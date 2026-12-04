@@ -124,6 +124,25 @@ int main(){
     check(migration_blocked(vm),"duplicate native flag fails closed");
     vm.scalars.erase(pin);vm.vectors[pin]={{}};
     check(migration_blocked(vm),"vector flag fails closed");
+    Host observed;
+    Cluster native_policy;
+    auto route=[&](const std::string& guard){return std::string(recovery_owner(observed,native_policy,guard));};
+    check(route("")=="LEGACY_CONDITIONAL","ordinary legacy owner available");
+    check(route("v1")=="HELD","guarded nonproduction legacy route held");
+    check(route("unknown")=="HELD","invalid guardian never selects legacy");
+    native_policy.vectors["ONE_DRS"]={{{{"PRODUCTION_ONLY","YES"}}}};
+    check(route("")=="NATIVE_C3","unguarded production belongs to native C3");
+    check(route("v1")=="NATIVE_C3","guarded production belongs to native C3");
+    observed.scalars["LAYERSENTRY_ENROLLMENT_ID"]={{""}};
+    check(enrollment_guard_required(observed),"partial enrollment marker is protected");
+    check(route("")=="HELD","marked host missing guardian held");
+    check(route("v1")=="NATIVE_C3","marked host with guardian uses C3");
+    observed.scalars.clear();observed.vectors["LAYERSENTRY_SITE"]={{}};
+    check(enrollment_guard_required(observed)&&route("")=="HELD","malformed enrollment marker held");
+    observed.vectors.clear();observed.cluster=8;
+    check(route("")=="HELD","foreign cluster owner held");
+    observed.cluster=7;native_policy.vectors["ONE_DRS"].push_back({});
+    check(route("")=="HELD","ambiguous native policy owner held");
     std::cout<<"CHECKS "<<checks<<"\n";
 }
 '''
@@ -153,6 +172,23 @@ int main(){
         self.assertIn('migration_blocked(*vm))block(s,"VM_BLOCKED"',move)
         operator=(ROOT/"src/rm/xml-rpc/OneDRSOperatorXRPC.cc").read_text()
         self.assertIn("if (one_drs_production::migration_blocked(*vm))",operator)
+
+    def test_native_recovery_ownership_is_read_only_and_shared(self):
+        host=(ROOT/"src/rm/api/HostAPI.cc").read_text()
+        a=host.index("Request::ErrorCode HostAPI::recovery_owner(")
+        read=host[a:host.index("Request::ErrorCode HostAPI::shared_security(",a)]
+        self.assertIn("basic_authorization(oid,att)",read)
+        self.assertIn("hpool->get_ro(oid)",read)
+        self.assertIn("one_drs_production::recovery_owner(*host,*cluster,guardian)",read)
+        self.assertNotIn("->update(",read)
+        self.assertNotIn("trigger_",read)
+        self.assertNotIn("register_context",read)
+        rpc=(ROOT/"src/rm/xml-rpc/RequestManagerXRPC.cc").read_text()
+        self.assertIn('"one.host.onedrsrecoveryowner"',rpc)
+        plan=(ROOT/"src/schedm/PlanManager.cc").read_text()
+        self.assertIn("one_drs_production::enrollment_guard_required(*h)",plan)
+        op=(ROOT/"src/rm/xml-rpc/OneDRSOperatorXRPC.cc").read_text()
+        self.assertIn('one_drs_production::recovery_owner(*host,*cluster,guardian)',op)
 
     def test_actual_callers_reuse_production_predicate(self):
         m=(ROOT/"src/schedm/PlanManager.cc").read_text()

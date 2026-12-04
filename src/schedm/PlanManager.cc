@@ -842,18 +842,7 @@ bool host_requires_enrollment_guard(int id)
     if (id < 0) return false;
     auto h = Nebula::instance().get_hpool()->get_ro(id);
     if (!h) return true;
-    for (const auto* name : {"LAYERSENTRY_ENROLLMENT_ID", "LAYERSENTRY_SITE",
-         "LAYERSENTRY_MACHINE_ID", "LAYERSENTRY_CONFIG_SHA256",
-         "LAYERSENTRY_PROMOTION_STATE", "LAYERSENTRY_PROMOTED_CLUSTER_ID",
-         "LAYERSENTRY_NETWORK_MODE"})
-    {
-        std::vector<const SingleAttribute*> scalar;
-        std::vector<const VectorAttribute*> vector;
-        h->get_template_attribute(name, scalar);
-        h->get_template_attribute(name, vector);
-        if (!scalar.empty() || !vector.empty()) return true;
-    }
-    return false;
+    return one_drs_production::enrollment_guard_required(*h);
 }
 bool verified_guarded_fenced_source(const Plan& plan, const PlanAction& a,
                                     const VirtualMachine* locked=nullptr)
