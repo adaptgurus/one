@@ -15,6 +15,9 @@
 /* -------------------------------------------------------------------------*/
 
 #include "OneDRSAdmission.h"
+#include "OneDRSFailureDomain.h"
+#include "HostPool.h"
+#include "ClusterPool.h"
 #include "VMGroup.h"
 #include "OneDRSFencedRecovery.h"
 #include "VMGroupRole.h"
@@ -1022,6 +1025,35 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
         }
     }
 
+    // Reuse the original VMGroup serialization and peer snapshot for
+    // domain anti-affinity, including checked plan prefix substitutions.
+    // Read current target cluster policy; do not treat ordinary host-level
+    // anti-affinity or a requested host-level waiver as a domain waiver.
+    bool spread=false, require_labels=false;
+    std::unique_ptr<Host> target_host;
+    if (anti_affined_member)
+    {
+        auto& nd=Nebula::instance();
+        target_host=nd.get_hpool()->get_ro(hid);
+        auto cluster=target_host ? nd.get_clpool()->get_ro(target_host->get_cluster_id()) : nullptr;
+        if (!cluster || !one_drs_failure_domain::policy(*cluster,spread,require_labels))
+        {
+            error="Native failure-domain placement policy unavailable or ambiguous";
+            return PLACEMENT_UNAVAILABLE;
+        }
+        if (spread)
+        {
+            std::string domain;
+            bool explicit_label=false;
+            if (!one_drs_failure_domain::read(*target_host,domain,explicit_label) ||
+                (require_labels && !explicit_label))
+            {
+                error="Native failure-domain destination label unavailable or ambiguous";
+                return PLACEMENT_INVALID;
+            }
+        }
+    }
+
     const auto compatible = [&](VMGroupRole* peer_role, VMGroupPolicy policy, const string& code)
     {
         for (int peer : peer_role->get_vms())
@@ -1034,6 +1066,15 @@ int VMGroup::check_placement(int vmid, int hid, const string& role_name,
                 return false;
             }
             if (found->second < 0) continue;
+            if (spread && policy == VMGroupPolicy::ANTI_AFFINED)
+            {
+                auto peer_host=Nebula::instance().get_hpool()->get_ro(found->second);
+                if (!peer_host || !one_drs_failure_domain::separate(*target_host,*peer_host,require_labels))
+                {
+                    error="Native failure-domain anti-affinity is violated or unavailable against VM "+to_string(peer);
+                    return false;
+                }
+            }
             if ((policy == VMGroupPolicy::AFFINED && found->second != hid) ||
                 (policy == VMGroupPolicy::ANTI_AFFINED && found->second == hid))
             {

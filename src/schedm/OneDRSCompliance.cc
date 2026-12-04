@@ -24,27 +24,10 @@ std::string tag(const std::string& name, const std::string& value)
 { return '<' + name + '>' + one_util::escape_xml(value) + "</" + name + '>'; }
 template<typename T> std::string tag(const std::string& name, T value)
 { return tag(name, std::to_string(value)); }
-std::string trim(std::string value)
-{
-    const auto first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return "";
-    return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
-}
 bool plain_text(const std::string& value)
 {
     return std::none_of(value.begin(), value.end(), [](unsigned char c)
     { return c < 0x20 || c == 0x7f; });
-}
-bool flag(const VectorAttribute* policy, const std::string& key, bool& value)
-{
-    value = false;
-    if (!policy) return true;
-    auto raw = trim(policy->vector_value(key));
-    if (raw.empty()) return true;
-    one_util::toupper(raw);
-    if (raw != "YES" && raw != "NO") return false;
-    value = raw == "YES";
-    return true;
 }
 std::string material_sha(const std::string& table, const std::string& xml)
 {
@@ -170,15 +153,8 @@ bool observe(int cluster_id, std::string& xml)
     std::map<int, bool> owner_users, owner_groups;
     size_t material_bytes = 0, inspected_members = 0;
     bool spread = false, require_labels = false;
-    std::vector<const VectorAttribute*> policies;
-    std::vector<const SingleAttribute*> malformed;
-    cluster->get_template_attribute("ONE_DRS", policies);
-    cluster->get_template_attribute("ONE_DRS", malformed);
-    const auto policy = policies.size() == 1 ? policies.front() : nullptr;
     if (!started) global_unknown = "NATIVE_SNAPSHOT_UNAVAILABLE";
-    else if (!malformed.empty() || policies.size() > 1 ||
-             !flag(policy, "FAILURE_DOMAIN_SPREAD", spread) ||
-             !flag(policy, "REQUIRE_FAILURE_DOMAIN_LABELS", require_labels))
+    else if (!one_drs_failure_domain::policy(*cluster,spread,require_labels))
         global_unknown = "NATIVE_POLICY_INVALID";
     else if (cluster->get_host_ids().size() > MAX_VMS ||
              nd.get_vmpool()->get_cluster_vms(-1, -1, cluster_id, residents) != 0)

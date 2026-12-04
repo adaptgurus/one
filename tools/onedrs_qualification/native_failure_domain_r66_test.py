@@ -18,7 +18,10 @@ struct SingleAttribute {
  std::string text;
  const std::string& value()const{return text;}
 };
-struct VectorAttribute {};
+struct VectorAttribute {
+ std::map<std::string,std::string> fields;
+ const auto& value()const{return fields;}
+};
 struct Host {
  int get_oid()const{return 41;}
  std::map<std::string,std::vector<SingleAttribute>> scalar;
@@ -70,6 +73,29 @@ int main(){
  check(read(h,value,explicit_label)&&value=="rack-á","exact multibyte identity retained");
  h.scalar["RACK"]={{std::string(256,'a')}};
  check(read(h,value,explicit_label)&&value.size()==256,"maximum byte boundary accepted");
+ Cluster cluster;
+ bool spread=false, required=false;
+ check(policy(cluster,spread,required)&&!spread&&!required,"legacy absent policy unchanged");
+ cluster.vector["ONE_DRS"]={{{{"FAILURE_DOMAIN_SPREAD","YES"},{"REQUIRE_FAILURE_DOMAIN_LABELS","NO"}}}};
+ check(policy(cluster,spread,required)&&spread&&!required,"explicit domain policy");
+ cluster.vector["ONE_DRS"].push_back({});
+ check(!policy(cluster,spread,required),"ambiguous cluster policy refused");
+ cluster.vector["ONE_DRS"].pop_back();
+ cluster.vector["ONE_DRS"][0].fields["REQUIRE_FAILURE_DOMAIN_LABELS"]="unknown";
+ check(!policy(cluster,spread,required),"invalid policy flag refused");
+ cluster.vector["ONE_DRS"][0].fields["REQUIRE_FAILURE_DOMAIN_LABELS"]="YES";
+ check(policy(cluster,spread,required)&&spread&&required,"explicit labels requested");
+ Host peer;
+ h.scalar.clear();h.scalar["RACK"]={{"rack-a"}};
+ peer.scalar["RACK"]={{"rack-a"}};
+ check(!separate(h,peer,true),"same rack across hosts refused");
+ peer.scalar["RACK"]={{"rack-b"}};
+ check(separate(h,peer,true),"distinct rack admitted");
+ peer.scalar.clear();
+ check(!separate(h,peer,true),"missing required peer label refused");
+ check(separate(h,peer,false),"ordinary host fallback retained");
+ peer.scalar["RACK"]={{"rack-b"},{"rack-c"}};
+ check(!separate(h,peer,false),"malformed peer never becomes distinct domain");
  std::cout<<"CHECKS "<<checks<<"\n";
 }
 '''
@@ -77,6 +103,7 @@ int main(){
             p=Path(tmp)
             (p/"OneDRSFailureDomain.h").write_bytes((ROOT/"include/OneDRSFailureDomain.h").read_bytes())
             (p/"Host.h").write_text(stub)
+            (p/"Cluster.h").write_text('#include "Host.h"\nstruct Cluster:Host {};\n')
             (p/"test.cc").write_text(fixture)
             subprocess.run(["g++","-std=c++17","-Wall","-Wextra","-Werror","-I"+str(p),str(p/"test.cc"),"-o",str(p/"test")],check=True,timeout=45)
             subprocess.run([str(p/"test")],check=True,timeout=10)
@@ -85,7 +112,7 @@ int main(){
         s=(ROOT/"src/schedm/OneDRSCompliance.cc").read_text()
         self.assertIn("one_drs_failure_domain::read(*host,fact.domain,explicit_label)",s)
         self.assertIn('fact.unknown = "FAILURE_DOMAIN_LABEL_INVALID"',s)
-        self.assertIn("!malformed.empty() || policies.size() > 1",s)
+        self.assertIn("one_drs_failure_domain::policy(*cluster,spread,require_labels)",s)
         self.assertIn("if (fact.unknown.empty()) domains.emplace",s)
 
 if __name__=="__main__":unittest.main(verbosity=2)

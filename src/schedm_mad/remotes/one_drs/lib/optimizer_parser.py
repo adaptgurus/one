@@ -527,13 +527,81 @@ class OptimizerParser:
                 else policy.lower()
             )
             self._plan_id = self.scheduler_driver_action.cluster_pool.cluster[0].id
+        resilience_config = self.config["RESILIENCE"].copy()
+        # Resilience is a cluster admission contract, so it must govern both
+        # initial PLACE and later OPTIMIZE operations. Restricting cluster
+        # overrides to OPTIMIZE would let a new VM bypass N+K admission.
+        cluster_resilience = self._parse_cluster()
+        for key in resilience_config:
+            if (
+                key in cluster_resilience
+                and cluster_resilience[key] is not None
+            ):
+                resilience_config[key] = cluster_resilience[key]
+
+        if self._reserve_input is not None:
+            # Native explicit NO is the unprotected authority. Native YES must
+            # supply the complete hard policy; no unfenced global fallback.
+            resilience_config = self.DEFAULT_CONFIG["RESILIENCE"].copy()
+            resilience_config.update(self._reserve_input.policy)
+
+        max_group_migrations = int(
+            resilience_config["MAX_GROUP_MIGRATIONS"]
+        )
+        resilience_policy = ResiliencePolicy(
+            enabled=(
+                resilience_config["ENABLED"] is True
+                or str(resilience_config["ENABLED"]).upper() == "YES"
+            ),
+            host_failure_tolerance=int(
+                resilience_config["HOST_FAILURE_TOLERANCE"]
+            ),
+            failure_domain_tolerance=int(
+                resilience_config["FAILURE_DOMAIN_TOLERANCE"]
+            ),
+            cpu_reserve_percent=float(
+                resilience_config["CPU_RESERVE_PERCENT"]
+            ),
+            memory_reserve_percent=float(
+                resilience_config["MEMORY_RESERVE_PERCENT"]
+            ),
+            min_healthy_hosts=max(
+                1, int(resilience_config["MIN_HEALTHY_HOSTS"])
+            ),
+            failure_domain_spread=(
+                resilience_config["FAILURE_DOMAIN_SPREAD"] is True
+                or str(resilience_config["FAILURE_DOMAIN_SPREAD"]).upper()
+                == "YES"
+            ),
+            require_failure_domain_labels=(
+                resilience_config["REQUIRE_FAILURE_DOMAIN_LABELS"] is True
+                or str(
+                    resilience_config["REQUIRE_FAILURE_DOMAIN_LABELS"]
+                ).upper()
+                == "YES"
+            ),
+            combined_failure_modes=(
+                resilience_config["COMBINED_FAILURE_MODES"] is True
+                or str(
+                    resilience_config["COMBINED_FAILURE_MODES"]
+                ).upper()
+                == "YES"
+            ),
+            max_group_migrations=(
+                None if max_group_migrations < 0 else max_group_migrations
+            ),
+            max_failure_scenarios=max(
+                1, int(resilience_config["MAX_FAILURE_SCENARIOS"])
+            ),
+        )
+        fixed_domain_peers = {}
         (
             vmg,
             affined_hosts,
             anti_affined_hosts,
             resilience_affined_hosts,
             resilience_anti_affined_hosts,
-        ) = self._parse_vm_groups()
+        ) = self._parse_vm_groups(fixed_domain_peers)
         vm_reqs_dict = self._parse_vm_requirements()
         production_only = self._parse_cluster().get("PRODUCTION_ONLY", False)
         if production_only:
@@ -578,6 +646,11 @@ class OptimizerParser:
             resilience_affined_hosts,
             resilience_anti_affined_hosts,
         )
+
+        host_capacities = self._parse_host_capacities(production_only=production_only)
+        if resilience_policy.failure_domain_spread:
+            self._apply_fixed_domain_peers(vm_reqs_dict, host_capacities,
+                                           fixed_domain_peers, resilience_policy.require_failure_domain_labels, vmg)
 
         fixed_residents = set()
         if self._reserve_input is not None:
@@ -642,7 +715,6 @@ class OptimizerParser:
             vm_reqs_dict,
         )
 
-        host_capacities = self._parse_host_capacities(production_only=production_only)
 
         # Sample once at the existing cooldown decision boundary. Retention is
         # observational: the same clock and effective knobs drive the existing
@@ -737,73 +809,6 @@ class OptimizerParser:
                     f"{migration_cooldown_seconds - (now - started)}s remaining",
                 )
 
-        resilience_config = self.config["RESILIENCE"].copy()
-        # Resilience is a cluster admission contract, so it must govern both
-        # initial PLACE and later OPTIMIZE operations. Restricting cluster
-        # overrides to OPTIMIZE would let a new VM bypass N+K admission.
-        cluster_resilience = self._parse_cluster()
-        for key in resilience_config:
-            if (
-                key in cluster_resilience
-                and cluster_resilience[key] is not None
-            ):
-                resilience_config[key] = cluster_resilience[key]
-
-        if self._reserve_input is not None:
-            # Native explicit NO is the unprotected authority. Native YES must
-            # supply the complete hard policy; no unfenced global fallback.
-            resilience_config = self.DEFAULT_CONFIG["RESILIENCE"].copy()
-            resilience_config.update(self._reserve_input.policy)
-
-        max_group_migrations = int(
-            resilience_config["MAX_GROUP_MIGRATIONS"]
-        )
-        resilience_policy = ResiliencePolicy(
-            enabled=(
-                resilience_config["ENABLED"] is True
-                or str(resilience_config["ENABLED"]).upper() == "YES"
-            ),
-            host_failure_tolerance=int(
-                resilience_config["HOST_FAILURE_TOLERANCE"]
-            ),
-            failure_domain_tolerance=int(
-                resilience_config["FAILURE_DOMAIN_TOLERANCE"]
-            ),
-            cpu_reserve_percent=float(
-                resilience_config["CPU_RESERVE_PERCENT"]
-            ),
-            memory_reserve_percent=float(
-                resilience_config["MEMORY_RESERVE_PERCENT"]
-            ),
-            min_healthy_hosts=max(
-                1, int(resilience_config["MIN_HEALTHY_HOSTS"])
-            ),
-            failure_domain_spread=(
-                resilience_config["FAILURE_DOMAIN_SPREAD"] is True
-                or str(resilience_config["FAILURE_DOMAIN_SPREAD"]).upper()
-                == "YES"
-            ),
-            require_failure_domain_labels=(
-                resilience_config["REQUIRE_FAILURE_DOMAIN_LABELS"] is True
-                or str(
-                    resilience_config["REQUIRE_FAILURE_DOMAIN_LABELS"]
-                ).upper()
-                == "YES"
-            ),
-            combined_failure_modes=(
-                resilience_config["COMBINED_FAILURE_MODES"] is True
-                or str(
-                    resilience_config["COMBINED_FAILURE_MODES"]
-                ).upper()
-                == "YES"
-            ),
-            max_group_migrations=(
-                None if max_group_migrations < 0 else max_group_migrations
-            ),
-            max_failure_scenarios=max(
-                1, int(resilience_config["MAX_FAILURE_SCENARIOS"])
-            ),
-        )
         if production_only and self.mode.upper() == "OPTIMIZE" and any(
             not host.healthy for host in host_capacities
         ):
@@ -978,7 +983,7 @@ class OptimizerParser:
             )
         return vm_requirements
 
-    def _parse_vm_groups(self) -> tuple[
+    def _parse_vm_groups(self, fixed_domain_peers=None) -> tuple[
         list[VMGroup], dict[int, set[int]], dict[int, set[int]],
         dict[int, set[int]], dict[int, set[int]],
     ]:
@@ -1115,12 +1120,36 @@ class OptimizerParser:
                         affined_hosts[vm_id] = set(allowed)
                 elif not affined and fixed_hosts:
                     anti_affined_hosts.setdefault(vm_id, set()).update(fixed_hosts)
+                    if fixed_domain_peers is not None:
+                        fixed_domain_peers.setdefault(vm_id,set()).update(fixed_hosts)
             result.append(VMGroup(len(result), affined, set(required)))
 
         return (
             result, affined_hosts, anti_affined_hosts,
             static_affined_hosts, static_anti_affined_hosts,
         )
+
+    @staticmethod
+    def _apply_fixed_domain_peers(requirements, hosts, peers, require_labels, groups=()):
+        # Live optimizer exclusions only. A fixed peer's current rack
+        # must not erase a future recovery destination from N+K proof.
+        domains = {host.id: host for host in hosts}
+        affected = set(peers)
+        if require_labels:
+            affected.update(vm_id for group in groups if not group.affined for vm_id in group.vm_ids)
+        for vm_id in affected:
+            peer_ids = peers.get(vm_id, ())
+            if any(peer not in domains for peer in peer_ids):
+                raise ValueError("Native VMGroup fixed peer failure domain unavailable")
+            if require_labels and any(not domains[peer].failure_domain_labeled for peer in peer_ids):
+                raise ValueError("Native VMGroup fixed peer failure domain label required")
+            excluded = {domains[peer].failure_domain or f"host:{peer}" for peer in peer_ids}
+            allowed = {h.id for h in hosts
+                       if (not require_labels or h.failure_domain_labeled)
+                       and (h.failure_domain or f"host:{h.id}") not in excluded}
+            req = requirements[vm_id]
+            candidates = allowed if req.host_ids is None else req.host_ids & allowed
+            requirements[vm_id] = replace(req, host_ids=candidates)
 
     @staticmethod
     def _host_failure_domain(host) -> tuple[str, bool]:
