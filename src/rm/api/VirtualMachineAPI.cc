@@ -602,6 +602,18 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    // A guarded initial GPU VM cannot bypass its native release transition.
+    // Check the exact persisted allocation under the original VM lock before
+    // any host capacity, network or deployment-history mutation.
+    if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
+        (vm->get_state() == VirtualMachine::HOLD ||
+         (vm->get_state() == VirtualMachine::PENDING &&
+          !native_gpu_release_matches(vm.get()))))
+    {
+        att.resp_msg = "Native GPU initial deployment requires an unchanged released allocation";
+        return Request::ACTION;
+    }
+
     if (native_launch_pending(vm.get()))
     {
         att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
