@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 
-schema, claim, read, finish, replace, request = subprocess.check_output(
+schema, claim, read, finish, replace, request, candidates = subprocess.check_output(
     [sys.argv[1]], text=True
 ).splitlines()
 assert request == "layersentry-native-gpu-create/v13:1012:111:09:source-vm7:fixture"
@@ -40,6 +40,22 @@ with tempfile.TemporaryDirectory() as directory:
                 raise AssertionError("duplicate request admitted")
             except sqlite3.IntegrityError:
                 pass
+        # The exact original native row survived an interrupted claim
+        # publication. Candidate discovery alone never authorizes mutation.
+        connection.execute("CREATE TABLE vm_pool(oid INTEGER PRIMARY KEY, uid INTEGER, gid INTEGER, body TEXT)")
+        create_id = "0123456789abcdef0123456789abcdef"
+        body = "<VM><TEMPLATE><LS_V7_GPU_CREATE_ID>" + create_id + "</LS_V7_GPU_CREATE_ID><LS_V7_GPU_REQUEST_HASH>" + "a"*64 + "</LS_V7_GPU_REQUEST_HASH></TEMPLATE></VM>"
+        assert connection.execute(candidates).fetchall() == []
+        connection.execute("INSERT INTO vm_pool VALUES(99,102,11,?)", (body,))
+        connection.execute("INSERT INTO vm_pool VALUES(98,101,12,?)", (body,))
+        assert connection.execute(candidates).fetchall() == []
+        connection.execute("INSERT INTO vm_pool VALUES(42,101,11,?)", (body,))
+        assert connection.execute(candidates).fetchall() == [(42,)]
+        connection.execute("INSERT INTO vm_pool VALUES(43,101,11,?)", (body,))
+        connection.execute("INSERT INTO vm_pool VALUES(44,101,11,?)", (body,))
+        assert len(connection.execute(candidates).fetchall()) == 2
+        connection.execute("DELETE FROM vm_pool WHERE oid IN (43,44)")
+        assert connection.execute(candidates).fetchall() == [(42,)]
         assert connection.execute(finish).rowcount == 1
         assert connection.execute(replace).rowcount == 0
     with sqlite3.connect(path) as connection:

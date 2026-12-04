@@ -93,6 +93,18 @@ inline std::string native_gpu_claim_finish(const NativeGPUCreateClaim& claim, in
         "' AND vm_id=-1";
 }
 
+// Narrow, bounded candidate discovery only. The original native VM object
+// must still be locked and its typed TEMPLATE attributes and seal checked.
+// The XML body is not interpreted as authorization, and LIKE cannot insert
+// caller-supplied SQL metacharacters because both tokens are exact hex.
+inline std::string native_gpu_claim_candidate_where(const NativeGPUCreateClaim& claim)
+{
+    if (!claim.valid()) return {};
+    return "uid=" + std::to_string(claim.uid) + " AND gid=" +
+        std::to_string(claim.gid) + " AND body LIKE '%" + claim.create_id +
+        "%' AND body LIKE '%" + claim.request_hash + "%' ORDER BY oid LIMIT 2";
+}
+
 // Persisted pending is not permission to repeat an external effect.
 // Only the caller receiving the successful unique INSERT can allocate.
 inline NativeGPUCreateAdmission native_gpu_existing_claim(
