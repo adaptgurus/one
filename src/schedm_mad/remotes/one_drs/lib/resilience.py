@@ -7,7 +7,7 @@ failure-domain losses before a plan is emitted.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from itertools import combinations
@@ -188,29 +188,65 @@ def _eligible_survivors(
     return eligible
 
 
+def _check_deadline(deadline: float) -> None:
+    if monotonic() >= deadline:
+        raise ValueError("resilience admission failed: shared proof time budget exhausted")
+
+
 def _has_distinct_assignment(
     vm_ids: list[int],
     candidates: dict[int, set[int]],
     key_for_host,
+    deadline: float,
 ) -> bool:
-    ordered = sorted(vm_ids, key=lambda vm_id: len(candidates[vm_id]))
-    used = set()
-
-    def assign(index: int) -> bool:
-        if index == len(ordered):
-            return True
-        vm_id = ordered[index]
+    # Exact bipartite matching, not factorial permutation enumeration.
+    # A domain is a single right-hand vertex even when several hosts
+    # share it. Iterative augmenting paths avoid recursion depth limits.
+    choices = {}
+    for vm_id in vm_ids:
+        _check_deadline(deadline)
+        choices[vm_id] = set()
         for host_id in candidates[vm_id]:
-            key = key_for_host(host_id)
-            if key in used:
-                continue
-            used.add(key)
-            if assign(index + 1):
-                return True
-            used.remove(key)
+            _check_deadline(deadline)
+            choices[vm_id].add(key_for_host(host_id))
+    if len(set().union(*choices.values())) < len(vm_ids):
         return False
-
-    return assign(0)
+    owner = {}
+    assigned = {}
+    for root in sorted(vm_ids, key=lambda v: (len(choices[v]), v)):
+        queue = deque([root])
+        seen_vms = {root}
+        parents = {}
+        end = None
+        while queue and end is None:
+            _check_deadline(deadline)
+            vm_id = queue.popleft()
+            for key in choices[vm_id]:
+                _check_deadline(deadline)
+                if key in parents:
+                    continue
+                parents[key] = vm_id
+                if key not in owner:
+                    end = key
+                    break
+                other = owner[key]
+                if other not in seen_vms:
+                    seen_vms.add(other)
+                    queue.append(other)
+        if end is None:
+            return False
+        # Walk backward through the previous matching to augment exactly
+        # one unmatched VM without changing any eligibility constraints.
+        while True:
+            _check_deadline(deadline)
+            vm_id = parents[end]
+            old = assigned.get(vm_id)
+            assigned[vm_id] = end
+            owner[end] = vm_id
+            if old is None:
+                break
+            end = old
+    return True
 
 
 def _validate_placement_reachability(
@@ -222,11 +258,13 @@ def _validate_placement_reachability(
     deadline: float,
     current_placement: Mapping[int, int] | None = None,
 ) -> None:
+    _check_deadline(deadline)
     survivor_ids = {host.id for host in survivors}
     host_by_id = {host.id: host for host in survivors}
     candidates: dict[int, set[int]] = {}
 
     for vm in vm_requirements:
+        _check_deadline(deadline)
         # NaN and malformed measurements must not bypass aggregate resource
         # comparisons and become an erroneous HA admission.
         _validated_demand(vm.memory, f"VM {vm.id} memory")
@@ -248,7 +286,7 @@ def _validate_placement_reachability(
         if not eligible:
             raise ValueError(
                 f"resilience admission failed: VM {vm.id} has no eligible "
-                "surviving host"
+                f"surviving host after {label}"
             )
         candidates[vm.id] = eligible
 
@@ -260,7 +298,7 @@ def _validate_placement_reachability(
             continue
 
         if not _has_distinct_assignment(
-            members, candidates, lambda host_id: host_id
+            members, candidates, lambda host_id: host_id, deadline
         ):
             raise ValueError(
                 f"resilience admission failed: anti-affinity group {group.id} "
@@ -272,6 +310,7 @@ def _validate_placement_reachability(
             candidates,
             lambda host_id: host_by_id[host_id].failure_domain
             or f"host:{host_id}",
+            deadline,
         ):
             raise ValueError(
                 f"resilience admission failed: anti-affinity group {group.id} "
@@ -317,9 +356,15 @@ def migration_cooldown_holds(
 def _scenario_count(n: int, failures: int) -> int:
     if failures <= 0:
         return 1
-    if failures > n:
-        return 0
-    return comb(n, failures)
+    return sum(comb(n, count) for count in range(1, min(n, failures) + 1))
+
+
+def _failure_sets(values, failures):
+    if failures == 0:
+        yield ()
+    else:
+        for count in range(1, failures + 1):
+            yield from combinations(values, count)
 
 
 def _evaluate_scenario(
@@ -333,6 +378,7 @@ def _evaluate_scenario(
     deadline: float,
     current_placement: Mapping[int, int] | None = None,
 ) -> tuple[float, float]:
+    _check_deadline(deadline)
     if not survivors:
         raise ValueError(
             f"resilience admission failed: {label} leaves no surviving host"
@@ -437,77 +483,53 @@ def validate_resilience(
     _require_reconciled_commitments(host_capacities, vm_requirements)
     memory_demand, cpu_demand = _demand(vm_requirements, host_capacities)
 
-    host_scenarios = _scenario_count(
-        len(healthy), policy.host_failure_tolerance
-    )
-
-    domains: dict[str, list[HostCapacity]] = defaultdict(list)
-    for host in healthy:
-        domains[host.failure_domain or f"host:{host.id}"].append(host)
-
-    if (
-        policy.failure_domain_tolerance > 0
-        and policy.failure_domain_tolerance >= len(domains)
-    ):
-        raise ValueError(
-            "resilience admission failed: failure-domain tolerance leaves no "
-            "surviving domain"
-        )
-
-    domain_scenarios = (
-        _scenario_count(len(domains), policy.failure_domain_tolerance)
-        if policy.failure_domain_tolerance
-        else 0
-    )
-    combined_scenarios = 0
-    if (
-        policy.combined_failure_modes
-        and policy.failure_domain_tolerance
-        and policy.host_failure_tolerance
-    ):
-        domain_names = sorted(domains)
-        for failed_domains in combinations(
-            domain_names, policy.failure_domain_tolerance
-        ):
-            remaining_hosts = sum(
-                len(members)
-                for domain, members in domains.items()
-                if domain not in set(failed_domains)
-            )
-            if remaining_hosts <= policy.host_failure_tolerance:
-                raise ValueError(
-                    "resilience admission failed: combined failure policy "
-                    f"after domains {sorted(failed_domains)} leaves only "
-                    f"{remaining_hosts} hosts for additional tolerance "
-                    f"{policy.host_failure_tolerance}"
-                )
-            combined_scenarios += _scenario_count(
-                remaining_hosts, policy.host_failure_tolerance
-            )
-
-    total_scenarios = host_scenarios + domain_scenarios + combined_scenarios
-    if total_scenarios > policy.max_failure_scenarios:
-        raise ValueError(
-            "resilience admission failed: configured failure policy requires "
-            f"{total_scenarios} scenarios, exceeding safety limit "
-            f"{policy.max_failure_scenarios}"
-        )
-
     now = monotonic()
     if deadline is not None and (not isfinite(deadline) or deadline <= now):
         raise ValueError("resilience admission failed: shared proof time budget exhausted")
     proof_deadline = min(now + JOINT_FIT_BUDGET_SECONDS, deadline) if deadline is not None else now + JOINT_FIT_BUDGET_SECONDS
+
+    domains: dict[str, list[HostCapacity]] = defaultdict(list)
+    for host in healthy:
+        domains[host.failure_domain or f"host:{host.id}"].append(host)
+    if policy.failure_domain_tolerance >= len(domains):
+        raise ValueError("resilience admission failed: failure-domain tolerance leaves no surviving domain")
+
+    def safety_limit(count):
+        if count > policy.max_failure_scenarios:
+            raise ValueError(
+                f"resilience admission failed: configured failure policy requires at least {count} "
+                f"scenarios, exceeding safety limit {policy.max_failure_scenarios}"
+            )
+
+    # Count lower-order failures as well as maximal failures. Healthy
+    # residents remain fixed in each scenario, so feasibility is not
+    # monotonic under removal of additional hosts.
+    host_scenarios = _scenario_count(len(healthy), policy.host_failure_tolerance)
+    domain_scenarios = (_scenario_count(len(domains), policy.failure_domain_tolerance)
+                        if policy.failure_domain_tolerance else 0)
+    total_scenarios = host_scenarios + domain_scenarios
+    safety_limit(total_scenarios)
+    if policy.combined_failure_modes and policy.failure_domain_tolerance and policy.host_failure_tolerance:
+        # Reject an impossible maximum combined loss without enumerating it.
+        maximum_lost = sum(sorted((len(m) for m in domains.values()), reverse=True)
+                           [:policy.failure_domain_tolerance])
+        if len(healthy) - maximum_lost <= policy.host_failure_tolerance:
+            raise ValueError("resilience admission failed: combined failure policy leaves no surviving host")
+        # Domain count is already bounded above. Stop immediately when
+        # the total combined scenario count exceeds the configured limit.
+        for failed_domains in _failure_sets(sorted(domains), policy.failure_domain_tolerance):
+            _check_deadline(proof_deadline)
+            remaining_hosts = len(healthy) - sum(len(domains[d]) for d in failed_domains)
+            total_scenarios += _scenario_count(remaining_hosts, policy.host_failure_tolerance)
+            safety_limit(total_scenarios)
+
     min_host_memory = float("inf")
     min_host_cpu = float("inf")
     checked = 0
     healthy_by_id = {host.id: host for host in healthy}
     healthy_ids = sorted(healthy_by_id)
 
-    failed_host_sets = (
-        combinations(healthy_ids, policy.host_failure_tolerance)
-        if policy.host_failure_tolerance
-        else [()]
-    )
+    failed_host_sets = _failure_sets(healthy_ids, policy.host_failure_tolerance)
     for failed in failed_host_sets:
         failed_set = set(failed)
         survivors = [
@@ -537,9 +559,7 @@ def validate_resilience(
         domain_names = sorted(domains)
         min_domain_memory = float("inf")
         min_domain_cpu = float("inf")
-        for failed_domains in combinations(
-            domain_names, policy.failure_domain_tolerance
-        ):
+        for failed_domains in _failure_sets(domain_names, policy.failure_domain_tolerance):
             failed = set(failed_domains)
             survivors = [
                 host
@@ -568,9 +588,7 @@ def validate_resilience(
         and policy.host_failure_tolerance
     ):
         domain_names = sorted(domains)
-        for failed_domains in combinations(
-            domain_names, policy.failure_domain_tolerance
-        ):
+        for failed_domains in _failure_sets(domain_names, policy.failure_domain_tolerance):
             failed_domain_set = set(failed_domains)
             domain_survivors = [
                 host
@@ -579,9 +597,7 @@ def validate_resilience(
                 for host in members
             ]
             survivor_by_id = {host.id: host for host in domain_survivors}
-            for failed_hosts in combinations(
-                sorted(survivor_by_id), policy.host_failure_tolerance
-            ):
+            for failed_hosts in _failure_sets(sorted(survivor_by_id), policy.host_failure_tolerance):
                 failed_host_set = set(failed_hosts)
                 survivors = [
                     host
@@ -603,6 +619,9 @@ def validate_resilience(
                 )
                 checked += 1
 
+    _check_deadline(proof_deadline)
+    if checked != total_scenarios:
+        raise ValueError("resilience admission failed: incomplete configured failure scenario proof")
     return ResilienceReport(
         healthy_hosts=len(healthy),
         host_failure_tolerance=policy.host_failure_tolerance,
