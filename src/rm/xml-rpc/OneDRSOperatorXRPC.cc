@@ -12,6 +12,7 @@
 #include "OneDRSSharedSecurity.h"
 #include "OneDRSMove.h"
 #include "OneDRSMaterial.h"
+#include "OneDRSProduction.h"
 #include "OneDRSOperatorInput.h"
 #include "OneDRSOperatorJournal.h"
 #include "ObjectXML.h"
@@ -564,11 +565,8 @@ public:
             auto owner = Nebula::instance().get_upool()->get_ro(vm->get_uid());
             if (!owner || !owner->isEnabled() || !Nebula::instance().get_gpool()->get_ro(vm->get_gid()))
             { att.resp_msg = "Native maintenance VM owner is unavailable or disabled"; response(Request::ACTION, vid, att); return; }
-            string blocked;
-            vm->get_user_template_attribute("ONEDRS_BLOCKED", blocked);
-            one_util::toupper(blocked);
-            if (blocked == "YES" || blocked == "TRUE" || blocked == "1")
-            { att.resp_msg = "Native VM is blocked from OneDRS operations"; response(Request::ACTION, vid, att); return; }
+            if (one_drs_production::migration_blocked(*vm))
+            { att.resp_msg = "Native VM migration exclusion is active or ambiguous"; response(Request::ACTION, vid, att); return; }
             // Recompute the ordinary native placement requirements while the VM
             // remains locked. A failure changes no durable row and dispatches none.
             set<int> cluster_ids;

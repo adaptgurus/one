@@ -70,6 +70,22 @@ inline bool environment(const VirtualMachine& vm, std::string& value)
     return true;
 }
 
+// Native ONEDRS_BLOCKED is a migration exclusion, not a resource or
+// recovery exemption. Unknown, duplicate and vector values cannot grant
+// permission to perform a discretionary DRS move.
+inline bool migration_blocked(const VirtualMachine& vm)
+{
+    std::vector<const SingleAttribute*> values;
+    std::vector<const VectorAttribute*> malformed;
+    vm.get_user_template_attribute("ONEDRS_BLOCKED",values);
+    vm.get_user_template_attribute("ONEDRS_BLOCKED",malformed);
+    if (!malformed.empty() || values.size()>1) return true;
+    if (values.empty()) return false;
+    std::string value=one_util::trim(values.front()->value());
+    one_util::toupper(value);
+    return value!="" && value!="NO" && value!="FALSE" && value!="0";
+}
+
 inline bool selected(const VirtualMachine& vm)
 {
     std::string value;

@@ -110,6 +110,8 @@ inline bool validate(VirtualMachine& vm, Host& target, Cluster& cluster,
     };
     if (vm.get_template_attribute("VMGROUP") != nullptr && !group)
         return fail("STALE", "Native VMGroup eligibility snapshot is unavailable");
+    if (one_drs_production::migration_blocked(vm))
+        return fail("STALE", "Native OneDRS migration exclusion is active or ambiguous");
     if (!one_drs_production::scheduled_target(vm, target, cluster, true, error))
         return fail("STALE", error);
     if (!valid_sha256(expected))

@@ -678,6 +678,10 @@ class OptimizerParser:
             fixed_residents.update(
                 vid for vid in vm_reqs_dict if not self._production_vm(vm_pool_by_id[vid])
             )
+        if self.mode.upper()=="OPTIMIZE":
+            fixed_residents.update(vid for vid, req in vm_reqs_dict.items()
+                                   if req.state is not VMState.PENDING and
+                                   self._vm_migration_blocked(vm_pool_by_id[vid]))
         if fixed_residents:
             for vid in fixed_residents:
                 requirement = vm_reqs_dict.get(vid)
@@ -962,18 +966,8 @@ class OptimizerParser:
             )
 
             host_ids = set(vm_req.hosts.id)
-            if (
-                self.mode.upper() == "OPTIMIZE"
-                and vm.user_template is not None
-            ):
-                for item in vm.user_template.any_element:
-                    if (
-                        item.qname.upper() == "ONEDRS_BLOCKED"
-                        and (item.text or "").upper() == "YES"
-                    ):
-                        curr_host_id = self._curr_alloc.get(vm.id)
-                        host_ids &= {curr_host_id}
-                        break
+            if self.mode.upper()=="OPTIMIZE" and self._vm_migration_blocked(vm):
+                host_ids &= {self._curr_alloc.get(vm.id)}
 
             vm_requirements[int(vm_req.id)] = VMRequirements(
                 id=int(vm_req.id),
@@ -1679,19 +1673,27 @@ class OptimizerParser:
         return len(tags) == 1 and tags[0].text == "production"
 
     @staticmethod
+    def _vm_policy_scalar(vm, key):
+        template=getattr(vm,"user_template",None)
+        fields=[item for item in template.any_element
+                if item.qname.rsplit("}",1)[-1].upper()==key] if template is not None else []
+        if len(fields)>1 or any(item.qname!=key or getattr(item,"children",None)
+                              or getattr(item,"attributes",None) for item in fields):
+            raise ValueError("Ambiguous native VM policy scalar: "+key)
+        return str(fields[0].text or "").strip().upper() if fields else ""
+
+    @staticmethod
+    def _vm_migration_blocked(vm):
+        try:
+            return OptimizerParser._vm_policy_scalar(vm,"ONEDRS_BLOCKED") not in {"","NO","FALSE","0"}
+        except ValueError:
+            return True
+
+    @staticmethod
     def _vm_resilience_exempt(vm):
-        # Resilience admission is fail-safe by default: every VM is protected
-        # unless an operator/product workflow explicitly marks that workload
-        # outside the published N+K/failure-domain SLA. ONEDRS_BLOCKED does
-        # not imply exemption; a blocked VM remains non-movable and therefore
-        # correctly makes HA admission fail unless this separate marker exists.
-        if vm.user_template is None:
-            return False
-        for item in vm.user_template.any_element:
-            if item.qname.upper() != "LAYERSENTRY_DRS_RESILIENCE_EXEMPT":
-                continue
-            return str(item.text or "").strip().upper() == "YES"
-        return False
+        # Exclusion from migration is not an exemption from capacity or
+        # N+K protection. Only one explicit original YES marker opts out.
+        return OptimizerParser._vm_policy_scalar(vm,"LAYERSENTRY_DRS_RESILIENCE_EXEMPT")=="YES"
 
     @staticmethod
     def _sanity_check(value):

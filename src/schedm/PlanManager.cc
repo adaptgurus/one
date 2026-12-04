@@ -78,6 +78,12 @@ int preflight_protected_shape(const Plan& plan, string& error, bool checked = fa
             if (error.empty()) error = "Native destination policy unavailable";
             return -1;
         }
+        if (plan.cid()>=0 && action.operation()=="migrate" &&
+            one_drs_production::migration_blocked(*vm))
+        {
+            error="Native OneDRS migration exclusion is active or ambiguous";
+            return -1;
+        }
         HostShareCapacity capacity;
         vm->get_capacity(capacity);
         if (protected_plan && (vm->is_pinned() || !capacity.nodes.empty() || !capacity.pci.empty() ||
@@ -1009,6 +1015,8 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action, const one_drs_dis
     auto validate = [&](const VirtualMachine& vm) {
         try
         {
+            if (plan_id>=0 && vm_action==VMActions::MIGRATE_ACTION &&
+                one_drs_production::migration_blocked(vm)) return false;
             one_drs_dispatch::Footprint current;
             if (!dispatch_footprint(plan,action,current,&vm) || !(current==footprint)) return false;
             auto target=Nebula::instance().get_hpool()->get_ro(action.host_id());

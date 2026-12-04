@@ -108,6 +108,22 @@ int main(){
     target.cluster=7;
     policy_cluster.vectors["ONE_DRS"].push_back({});
     check(!scheduled_target(vm,target,policy_cluster,false,error),"ambiguous native policy refused");
+    const std::string pin="ONEDRS_BLOCKED";
+    check(!migration_blocked(vm),"absent native migration exclusion remains ordinary");
+    for(const auto* value:{"YES","true","1"," YES ","unknown"})
+    {
+        vm.scalars[pin]={{value}};
+        check(migration_blocked(vm),"active or unknown exclusion holds");
+    }
+    for(const auto* value:{"NO","FALSE","0",""})
+    {
+        vm.scalars[pin]={{value}};
+        check(!migration_blocked(vm),"explicit false or legacy empty exclusion allowed");
+    }
+    vm.scalars[pin]={{"NO"},{"YES"}};
+    check(migration_blocked(vm),"duplicate native flag fails closed");
+    vm.scalars.erase(pin);vm.vectors[pin]={{}};
+    check(migration_blocked(vm),"vector flag fails closed");
     std::cout<<"CHECKS "<<checks<<"\n";
 }
 '''
@@ -120,6 +136,23 @@ int main(){
             (d/"test.cc").write_text(fixture)
             subprocess.run(["g++","-std=c++17","-Wall","-Wextra","-Werror","-I"+str(d),str(d/"test.cc"),"-o",str(d/"test")],check=True,timeout=45)
             subprocess.run([str(d/"test")],check=True,timeout=10)
+
+    def test_native_exclusion_at_actual_dispatch_and_checked_capacity(self):
+        plan=(ROOT/"src/schedm/PlanManager.cc").read_text()
+        self.assertIn('plan.cid()>=0 && action.operation()=="migrate" &&',plan)
+        self.assertIn("one_drs_production::migration_blocked(*vm)",plan)
+        locked=plan[plan.index("auto validate = [&](const VirtualMachine& vm)"):plan.index("Request::ErrorCode rc",plan.index("auto validate = [&](const VirtualMachine& vm)"))]
+        self.assertIn("plan_id>=0 && vm_action==VMActions::MIGRATE_ACTION",locked)
+        self.assertIn("one_drs_production::migration_blocked(vm)",locked)
+        eligible=(ROOT/"include/OneDRSEligibility.h").read_text()
+        self.assertIn("if (one_drs_production::migration_blocked(vm))",eligible)
+        self.assertIn('return fail("STALE", "Native OneDRS migration exclusion',eligible)
+        lcm=(ROOT/"src/lcm/LifeCycleActions.cc").read_text()
+        self.assertIn("vm->checked_eligibility_sha256(), true, why",lcm)
+        move=(ROOT/"src/schedm/OneDRSMove.cc").read_text()
+        self.assertIn('migration_blocked(*vm))block(s,"VM_BLOCKED"',move)
+        operator=(ROOT/"src/rm/xml-rpc/OneDRSOperatorXRPC.cc").read_text()
+        self.assertIn("if (one_drs_production::migration_blocked(*vm))",operator)
 
     def test_actual_callers_reuse_production_predicate(self):
         m=(ROOT/"src/schedm/PlanManager.cc").read_text()

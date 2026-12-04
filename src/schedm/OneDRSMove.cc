@@ -244,8 +244,7 @@ bool collect(int vid,int target,bool live,const RequestAttributes& att,Pending& 
     if(!vm->checked_migration_supported(target,s.cluster,s.datastore,detail)||vm->is_resched()||
        !vm->is_history_open()||vm->get_lock_state()!=PoolObjectSQL::ST_NONE)
         block(s,"VM_STATE_UNSUPPORTED",detail);
-    std::string blocked;vm->get_user_template_attribute("ONEDRS_BLOCKED",blocked);one_util::toupper(blocked);
-    if(blocked=="YES"||blocked=="TRUE"||blocked=="1")block(s,"VM_BLOCKED","Native OneDRS exclusion is active");
+    if(one_drs_production::migration_blocked(*vm))block(s,"VM_BLOCKED","Native OneDRS exclusion is active or ambiguous");
     if(source->get_state()!=Host::MONITORED||source->get_cluster_id()!=s.cluster||
        destination->get_state()!=Host::MONITORED||destination->get_cluster_id()!=s.cluster||s.source==target)
         block(s,"HOST_UNAVAILABLE","Source and distinct destination must be monitored in the exact native cluster");
