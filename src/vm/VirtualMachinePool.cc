@@ -243,6 +243,22 @@ NativeGPUCreateAdmission VirtualMachinePool::claim_gpu_create(
             }
             vm_id = existing.vm_id;
         }
+        if (result == NativeGPUCreateAdmission::UNKNOWN &&
+            existing.vm_id == -1 && existing.gid == claim.gid &&
+            existing.hash == claim.request_hash)
+        {
+            // A controller may have persisted the complete native VM row
+            // but failed before publishing the journal's VM ID. Recover that
+            // exact row only; absence/ambiguity is never permission to create.
+            const auto where = native_gpu_claim_candidate_where(claim);
+            std::vector<int> candidates;
+            if (!where.empty() && search(candidates, where) == 0 &&
+                candidates.size() == 1 && finish_gpu_create(claim, candidates.front()))
+            {
+                vm_id = candidates.front();
+                return NativeGPUCreateAdmission::REPLAY;
+            }
+        }
         return result;
     }
 
@@ -266,8 +282,17 @@ NativeGPUCreateAdmission VirtualMachinePool::claim_gpu_create(
 bool VirtualMachinePool::finish_gpu_create(const NativeGPUCreateClaim& claim, int vm_id)
 {
     if (!claim.valid() || vm_id < 0) return false;
-    auto vm = get_ro(vm_id);
-    if (!gpu_claim_vm_matches(vm.get(),claim)) return false;
+    // Use the same native object lock as release. Only the complete, sealed
+    // initial held allocation can finish an unresolved journal claim. A
+    // CLONING VM may be reconciled after native cloning reaches HOLD.
+    auto vm = get(vm_id);
+    if (!gpu_claim_vm_matches(vm.get(),claim) ||
+        vm->get_state() != VirtualMachine::HOLD ||
+        vm->get_lcm_state() != VirtualMachine::LCM_INIT ||
+        vm->hasHistory() || !native_gpu_release_matches(vm.get()))
+    {
+        return false;
+    }
     std::ostringstream sql(native_gpu_claim_finish(claim,vm_id));
     if (db->exec_wr(sql) != 0) return false;
     GPUClaimRow after;
