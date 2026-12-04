@@ -189,3 +189,87 @@ kvm_memory_create()
     fi
     printf '%s\n' "$uuid"
 }
+
+# Original host boot identity. A receipt from an earlier boot or a different
+# host is not current launch evidence, even on shared storage.
+kvm_memory_boot_id()
+{
+    cat /proc/sys/kernel/random/boot_id
+}
+
+# Read-only exact live identity and policy. Runtime ID guards against
+# accidental reuse of a domain UUID after a destroy/recreate.
+kvm_memory_live_identity()
+{
+    local name=$1 mode=$2 attempt=$3 uuid observed state runtime boot
+    boot=$(kvm_memory_boot_id) || return 1
+    kvm_memory_uuid_valid "$boot" || return 1
+    [[ "$boot" != 00000000-0000-0000-0000-000000000000 ]] || return 1
+    uuid=$(virsh --connect "$LIBVIRT_URI" domuuid "$name") || return 1
+    kvm_memory_uuid_valid "$uuid" || return 1
+    runtime=$(virsh --connect "$LIBVIRT_URI" domid "$uuid") || return 1
+    [[ "$runtime" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    observed=$(virsh --connect "$LIBVIRT_URI" dumpxml "$uuid") || return 1
+    state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" domstate "$uuid") || return 1
+    [[ "$state" == running ]] || return 1
+    kvm_memory_domain_matches "$observed" "$name" "$mode" "$uuid" "$attempt" || return 1
+    [[ $(virsh --connect "$LIBVIRT_URI" domid "$uuid") == "$runtime" &&
+       $(kvm_memory_boot_id) == "$boot" ]] || return 1
+    printf '%s %s %s %s\n' "$uuid" "$attempt" "$boot" "$runtime"
+}
+
+# COMMIT follows the original native network post-boot operation.
+# READ only verifies the existing durable receipt and current live identity.
+kvm_memory_final_receipt()
+{
+    local vm=$1 deployment=$2 operation=$3 attempt=$4 expected=$5
+    local intent name mode observed_attempt dir record identity uuid token boot runtime saved tmp size
+    kvm_memory_uuid_valid "$attempt" || return 1
+    [[ "$deployment" == /* ]] || return 1
+    intent=$(kvm_memory_intent "$vm") || return 1
+    read -r name mode <<< "$intent"
+    [[ "$mode" == SEV || "$mode" == SEV-ES ]] || return 1
+    observed_attempt=$(kvm_memory_attempt "$vm" "$mode") || return 1
+    [[ "$observed_attempt" == "$attempt" ]] || return 1
+    dir="$(dirname "$deployment")/.ls-native-launch-$attempt"
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+    record="$dir/network-post.receipt"
+
+    case "$operation" in
+        COMMIT) kvm_memory_uuid_valid "$expected" || return 1 ;;
+        READ) [[ -z "$expected" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+
+    # No readback can invent missing original network-post evidence.
+    if [[ "$operation" == READ && ! -f "$record" ]]; then
+        return 1
+    fi
+    identity=$(kvm_memory_live_identity "$name" "$mode" "$attempt") || return 1
+    read -r uuid token boot runtime <<< "$identity"
+    [[ "$token" == "$attempt" ]] || return 1
+    [[ -z "$expected" || "$uuid" == "$expected" ]] || return 1
+
+    if [[ "$operation" == COMMIT && ! -e "$record" && ! -L "$record" ]]; then
+        tmp=$(mktemp "$dir/receipt.XXXXXXXX") || return 1
+        if ! printf '%s\n' "$identity" > "$tmp" || ! sync "$tmp"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        # Atomic no-replace publication; never overwrite conflicting evidence.
+        ln -T -- "$tmp" "$record" 2>/dev/null || true
+        rm -f -- "$tmp" || return 1
+    fi
+
+    [[ -f "$record" && ! -L "$record" && -O "$record" ]] || return 1
+    size=$(stat -c '%s' -- "$record") || return 1
+    [[ "$size" =~ ^[0-9]{1,3}$ ]] && (( size > 0 && size <= 160 )) || return 1
+    [[ "$size" == "$(printf '%s\n' "$identity" | wc -c | tr -d '[:space:]')" ]] || return 1
+    saved=$(cat -- "$record") || return 1
+    [[ "$saved" == "$identity" ]] || return 1
+    if [[ "$operation" == COMMIT ]]; then
+        sync "$record" && sync -f "$dir" || return 1
+    fi
+    [[ $(kvm_memory_live_identity "$name" "$mode" "$attempt") == "$identity" ]] || return 1
+    printf '%s LS_NATIVE_LAUNCH_VERIFIED %s\n' "$uuid" "$attempt"
+}

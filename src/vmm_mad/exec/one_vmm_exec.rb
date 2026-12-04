@@ -155,6 +155,12 @@ class VmmAction
             info = ''
         end
 
+        if !DriverExecHelper.failed?(result) && @main_action == :deploy &&
+           @data[:protected_launch_attempt] && !@data[:protected_launch_receipt]
+            result = DriverExecHelper::RESULT[:failure]
+            @data[:failed_info] = 'NATIVE_LAUNCH_OUTCOME_UNKNOWN: durable final receipt missing.'
+        end
+
         if DriverExecHelper.failed?(result)
             info << (@data[:failed_info] || '-')
         elsif @main_action == :deploy && @data[:protected_launch_attempt]
@@ -287,7 +293,7 @@ class VmmAction
             # Keep the protected receipt distinct from the deploy UUID
             # passed to the existing network driver. An old host script
             # returning only a UUID cannot acknowledge a protected launch.
-            if @main_action == :deploy && step[:action] == :deploy &&
+            if @main_action == :deploy && [:deploy, :launch_receipt].include?(step[:action]) &&
                @data[:protected_launch_attempt] && !DriverExecHelper.failed?(result)
                 fields = info.strip.split
                 uuid_pattern = /\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/
@@ -298,8 +304,19 @@ class VmmAction
                     result = DriverExecHelper::RESULT[:failure]
                     info = 'NATIVE_LAUNCH_OUTCOME_UNKNOWN: protected launch receipt mismatch.'
                 else
-                    @data[:protected_launch_receipt] = fields.join(' ')
-                    info = fields[0]
+                    if step[:action] == :launch_receipt
+                        if @data[:protected_launch_domain] &&
+                           @data[:protected_launch_domain] != fields[0]
+                            result = DriverExecHelper::RESULT[:failure]
+                            info = 'NATIVE_LAUNCH_OUTCOME_UNKNOWN: final receipt UUID mismatch.'
+                        else
+                            @data[:protected_launch_receipt] = fields.join(' ')
+                            info = fields[0]
+                        end
+                    else
+                        @data[:protected_launch_domain] = fields[0]
+                        info = fields[0]
+                    end
                 end
             end
 
@@ -308,7 +325,11 @@ class VmmAction
 
             # Roll back steps, store failed info and break steps
             if DriverExecHelper.failed?(result)
-                execute_steps(step[:fail_actions]) if step[:fail_actions]
+                # An uncertain protected launch is not proof that resources
+                # can be destroyed or networking removed. Retain native custody.
+                protected_effect = @main_action == :deploy && @data[:protected_launch_attempt] &&
+                                   [:deploy, :post, :launch_receipt].include?(step[:action])
+                execute_steps(step[:fail_actions]) if step[:fail_actions] && !protected_effect
                 @data[:failed_info] = info
 
                 @vmm.log(@id,
@@ -419,6 +440,36 @@ class ExecDriver < VirtualMachineDriver
     #
     def deploy(id, drv_message)
         action = VmmAction.new(self, id, :deploy, drv_message)
+        xml_data = decode(drv_message)
+        reconcile = xml_data.elements['LS_RECONCILE_LAUNCH']
+        attempt = action.data[:protected_launch_attempt]
+        if attempt || reconcile
+            uuid_pattern = /\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/
+            # Qualify only the original remote native KVM implementation,
+            # not a configured replacement or local deployment script.
+            if !attempt || !uuid_pattern.match?(attempt) ||
+               @hypervisor != 'kvm' || action_is_local?(:deploy) || action_is_local?(:launch_receipt)
+                send_message(ACTION[:deploy], RESULT[:failure], id,
+                             'NATIVE_LAUNCH_OUTCOME_UNKNOWN: original protected driver unavailable.')
+                return
+            end
+        end
+
+        if reconcile
+            if reconcile.text != 'YES' || !action.data[:remote_dfile]
+                send_message(ACTION[:deploy], RESULT[:failure], id,
+                             'NATIVE_LAUNCH_OUTCOME_UNKNOWN: invalid reconciliation request.')
+                return
+            end
+            # No transfer, deployment-file rewrite, network pre/post, create,
+            # resume, cancel or cleanup is replayed by reconciliation.
+            action.run([{
+                :driver => :vmm, :action => :launch_receipt,
+                :parameters => [:remote_dfile, 'READ', :protected_launch_attempt, ''],
+                :stdin => xml_data.elements['VM'].to_s, :no_extra_params => true
+            }])
+            return
+        end
 
         # ----------------------------------------------------------------------
         #  Initialization of deployment data
@@ -444,8 +495,6 @@ class ExecDriver < VirtualMachineDriver
         # ----------------------------------------------------------------------
         #  Deployment Steps
         # ----------------------------------------------------------------------
-        xml_data = decode(drv_message)
-
         tm_command = xml_data.elements['TM_COMMAND']
         tm_command = tm_command.text if tm_command
 
@@ -526,6 +575,14 @@ class ExecDriver < VirtualMachineDriver
                              ]
                          }
                      ])
+
+        if attempt
+            steps << {
+                :driver => :vmm, :action => :launch_receipt,
+                :parameters => [dfile, 'COMMIT', :protected_launch_attempt, :deploy_info],
+                :stdin => xml_data.elements['VM'].to_s, :no_extra_params => true
+            }
+        end
 
         action.run(steps)
     end

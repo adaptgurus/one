@@ -3328,7 +3328,7 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
         return Request::NO_EXISTS;
     }
 
-    if (native_launch_pending(vm.get()))
+    if (native_launch_pending(vm.get()) && op != 2)
     {
         att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
         return Request::ACTION;
