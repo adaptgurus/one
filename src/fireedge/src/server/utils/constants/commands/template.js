@@ -23,6 +23,7 @@ const TEMPLATE_ALLOCATE = 'template.allocate'
 const TEMPLATE_CLONE = 'template.clone'
 const TEMPLATE_DELETE = 'template.delete'
 const TEMPLATE_INSTANTIATE = 'template.instantiate'
+const TEMPLATE_INSTANTIATE_GPU = 'template.instantiate_gpu'
 const TEMPLATE_UPDATE = 'template.update'
 const TEMPLATE_CHMOD = 'template.chmod'
 const TEMPLATE_CHOWN = 'template.chown'
@@ -37,6 +38,7 @@ const Actions = {
   TEMPLATE_CLONE,
   TEMPLATE_DELETE,
   TEMPLATE_INSTANTIATE,
+  TEMPLATE_INSTANTIATE_GPU,
   TEMPLATE_UPDATE,
   TEMPLATE_CHMOD,
   TEMPLATE_CHOWN,
@@ -94,6 +96,32 @@ module.exports = {
     },
     [TEMPLATE_INSTANTIATE]: {
       // inspected
+      httpMethod: PUT,
+      params: {
+        id: {
+          from: resource,
+          default: -1,
+        },
+        name: {
+          from: postBody,
+          default: '',
+        },
+        hold: {
+          from: postBody,
+          default: false,
+        },
+        template: {
+          from: postBody,
+          default: '',
+        },
+        persistent: {
+          from: postBody,
+          default: false,
+        },
+      },
+    },
+    [TEMPLATE_INSTANTIATE_GPU]: {
+      // Dedicated native journal contract; no legacy instantiate fallback.
       httpMethod: PUT,
       params: {
         id: {

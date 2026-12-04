@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 #include "VirtualMachine.h"
 #include "NativeVMMemoryPolicy.h"
+#include "NativeGPUCreateJournal.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -639,6 +640,7 @@ int VirtualMachine::bootstrap(SqlDB * db)
     ostringstream oss_monit(one_db::vm_monitor_db_bootstrap);
     ostringstream oss_hist(one_db::history_db_bootstrap);
     ostringstream oss_showback(one_db::vm_showback_db_bootstrap);
+    ostringstream oss_gpu_create(native_gpu_create_schema);
 
     ostringstream oss_index("CREATE INDEX state_oid_idx on vm_pool (state, oid);");
 
@@ -648,6 +650,7 @@ int VirtualMachine::bootstrap(SqlDB * db)
     rc += db->exec_local_wr(oss_monit);
     rc += db->exec_local_wr(oss_hist);
     rc += db->exec_local_wr(oss_showback);
+    rc += db->exec_local_wr(oss_gpu_create);
 
     return rc;
 };
@@ -964,6 +967,13 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
             if (state != VirtualMachine::HOLD || !native_gpu_hex(gpu_create_id, 32))
             {
                 error_str = "Native GPU creation requires an exact held allocation";
+                goto error_common;
+            }
+            std::string request_hash;
+            if (!native_vm_exact_scalar(this, "LS_V7_GPU_REQUEST_HASH", request_hash) ||
+                !native_gpu_hex(request_hash,64))
+            {
+                error_str = "Native GPU allocation has no durable create request binding";
                 goto error_common;
             }
             user_obj_template->erase("LS_V7_GPU_CREATE_ID");
