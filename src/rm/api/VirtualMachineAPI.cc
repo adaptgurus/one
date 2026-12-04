@@ -608,7 +608,8 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
     if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
         (vm->get_state() == VirtualMachine::HOLD ||
          (vm->get_state() == VirtualMachine::PENDING &&
-          !native_gpu_release_matches(vm.get()))))
+          (!native_gpu_release_matches(vm.get()) ||
+           !vmpool->gpu_create_committed(vm.get())))))
     {
         att.resp_msg = "Native GPU initial deployment requires an unchanged released allocation";
         return Request::ACTION;

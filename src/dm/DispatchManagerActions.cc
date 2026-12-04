@@ -588,6 +588,7 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
         // Recheck original native ownership under the same object lock as
         // the release transition; the earlier API authorization is not a CAS.
         if (guarded && (!native_gpu_release_matches(vm.get()) ||
+                        !vmpool->gpu_create_committed(vm.get()) ||
                         vm->get_uid() != ra.uid || vm->get_gid() != ra.gid ||
                         vm->get_lcm_state() != VirtualMachine::LCM_INIT))
         {

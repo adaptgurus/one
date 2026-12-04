@@ -125,7 +125,8 @@ inline bool native_vm_exact_scalar(const VirtualMachine* vm,
 inline bool native_gpu_guarded(const VirtualMachine* vm)
 {
     return native_vm_has_attribute(vm, "LS_V7_GPU_CREATE_ID") ||
-           native_vm_has_attribute(vm, "LS_V7_GPU_RELEASE_SEAL");
+           native_vm_has_attribute(vm, "LS_V7_GPU_RELEASE_SEAL") ||
+           native_vm_has_attribute(vm, "LS_V7_GPU_REQUEST_HASH");
 }
 
 inline std::string native_gpu_current_seal(const VirtualMachine* vm)

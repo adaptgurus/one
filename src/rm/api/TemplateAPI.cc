@@ -18,6 +18,7 @@
 #include "RequestLogger.h"
 #include "VirtualMachineDisk.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "ScheduledActionPool.h"
 #include "ImageAPI.h"
 
@@ -26,15 +27,87 @@ using namespace std;
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+namespace
+{
+bool gpu_template_has(const Template* tmpl,const std::string& name)
+{
+    std::vector<const SingleAttribute*> scalars;
+    std::vector<const VectorAttribute*> vectors;
+    tmpl->get(name,scalars);
+    tmpl->get(name,vectors);
+    return !scalars.empty() || !vectors.empty();
+}
+
+bool gpu_template_reserved(const Template* tmpl)
+{
+    return gpu_template_has(tmpl,"LS_V7_GPU_CREATE_ID") ||
+           gpu_template_has(tmpl,"LS_V7_GPU_REQUEST_HASH") ||
+           gpu_template_has(tmpl,"LS_V7_GPU_RELEASE_SEAL");
+}
+
+bool gpu_template_request(const Template* tmpl,std::string& id)
+{
+    std::vector<const SingleAttribute*> ids, scalar_pci;
+    std::vector<const VectorAttribute*> id_vectors, pci;
+    tmpl->get("LS_V7_GPU_CREATE_ID",ids);
+    tmpl->get("LS_V7_GPU_CREATE_ID",id_vectors);
+    tmpl->get("PCI",pci);
+    tmpl->get("PCI",scalar_pci);
+    if (ids.size()!=1 || !id_vectors.empty() || !scalar_pci.empty() ||
+        pci.empty() || pci.size()>8)
+    {
+        return false;
+    }
+    id=ids.front()->value();
+    if (!native_gpu_hex(id,32)) return false;
+    bool valid=true;
+    tmpl->each_attribute([&valid](const Attribute* attr)
+    {
+        if (attr->name()!="PCI" && attr->name()!="LS_V7_GPU_CREATE_ID")
+        {
+            valid=false;
+        }
+    });
+    // The BFF supplies portable selectors only. The native parser assigns
+    // PCI_ID, VM_BUS and physical binding later.
+    for (const auto* attr:pci)
+    {
+        for (const auto& [key,value]:attr->value())
+        {
+            if (key!="CLASS" && key!="VENDOR" && key!="DEVICE" && key!="PROFILE")
+            {
+                return false;
+            }
+        }
+        if (!native_gpu_hex(attr->vector_value("CLASS"),4) ||
+            attr->vector_value("CLASS").substr(0,2)!="03" ||
+            !native_gpu_hex(attr->vector_value("VENDOR"),4) ||
+            (!attr->vector_value("DEVICE").empty() &&
+             !native_gpu_hex(attr->vector_value("DEVICE"),4)))
+        {
+            return false;
+        }
+    }
+    return valid;
+}
+}
+
 Request::ErrorCode TemplateAPI::instantiate(int oid,
                                             const string& name,
                                             bool hold,
                                             string str_extra_tmpl,
                                             bool persistent,
                                             int& vid,
-                                            RequestAttributes& att)
+                                            RequestAttributes& att,
+                                            bool gpu_route)
 {
     att.auth_op = AuthRequest::USE;
+
+    if (gpu_route && (!hold || persistent))
+    {
+        att.resp_msg = "Native GPU create requires a non-persistent held allocation";
+        return Request::ACTION;
+    }
 
     bool is_vrouter;
     string original_tmpl_name;
@@ -44,6 +117,11 @@ Request::ErrorCode TemplateAPI::instantiate(int oid,
         is_vrouter = tmpl->is_vrouter();
 
         original_tmpl_name = tmpl->get_name();
+        if (gpu_template_reserved(tmpl->clone_template().get()))
+        {
+            att.resp_msg = "Native GPU create metadata cannot be inherited from a template";
+            return Request::ACTION;
+        }
     }
     else
     {
@@ -63,6 +141,14 @@ Request::ErrorCode TemplateAPI::instantiate(int oid,
 
     if (persistent)
     {
+        VirtualMachineTemplate extra;
+        if ((!str_extra_tmpl.empty() &&
+             extra.parse_str_or_xml(str_extra_tmpl,att.resp_msg)!=0) ||
+            gpu_template_reserved(&extra))
+        {
+            att.resp_msg = "Native GPU request cannot clone a persistent template";
+            return Request::ACTION;
+        }
         // Clone private persistent copy of the template
         int new_id;
 
@@ -89,7 +175,7 @@ Request::ErrorCode TemplateAPI::instantiate(int oid,
         str_extra_tmpl = oss.str();
     }
 
-    return instantiate_helper(instantiate_id, name, hold, str_extra_tmpl, 0, vid, att);
+    return instantiate_helper(instantiate_id, name, hold, str_extra_tmpl, 0, vid, att, gpu_route);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -318,7 +404,8 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
                                                    const std::string& str_uattrs,
                                                    Template* extra_tmpl,
                                                    int& vid,
-                                                   RequestAttributes& att)
+                                                   RequestAttributes& att,
+                                                   bool gpu_route)
 {
     PoolObjectAuth perms;
 
@@ -331,6 +418,8 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     VirtualMachineTemplate uattrs;
 
     string tmpl_name;
+    NativeGPUCreateClaim gpu_claim;
+    bool gpu_create = false;
 
     /* ---------------------------------------------------------------------- */
     /* Get, check and clone the template                                      */
@@ -347,6 +436,49 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
         att.resp_id = oid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (gpu_template_reserved(tmpl.get()) ||
+        (extra_tmpl && gpu_template_reserved(extra_tmpl)))
+    {
+        att.resp_msg = "Native GPU create metadata cannot be inherited from a template";
+        return Request::ACTION;
+    }
+
+    if (!str_uattrs.empty())
+    {
+        if (uattrs.parse_str_or_xml(str_uattrs,att.resp_msg)!=0)
+        {
+            return Request::INTERNAL;
+        }
+        gpu_create=gpu_template_reserved(&uattrs);
+        if (gpu_create)
+        {
+            if (extra_tmpl || !on_hold || name.empty() || name.size()>128 ||
+                str_uattrs.size()>16384 ||
+                !gpu_template_request(&uattrs,gpu_claim.create_id))
+            {
+                att.resp_msg = "Invalid native GPU create request";
+                return Request::ACTION;
+            }
+            for (const auto* key:{"PCI","RAW","MEMORY_ENCRYPTION","IMPORTED",
+                                  "DEPLOY_ID","SCHED_ACTION","AS_UID","AS_GID"})
+            {
+                if (gpu_template_has(tmpl.get(),key))
+                {
+                    att.resp_msg = "Native GPU base template has an unqualified inherited attribute";
+                    return Request::ACTION;
+                }
+            }
+        }
+    }
+
+    // A dedicated versioned RPC is required: old native servers must not
+    // interpret a durable GPU request as an ordinary template instantiate.
+    if (gpu_create != gpu_route)
+    {
+        att.resp_msg = "Native GPU create metadata requires the dedicated GPU route";
+        return Request::ACTION;
     }
 
     Request::ErrorCode ec = merge(tmpl.get(), str_uattrs, att);
@@ -418,6 +550,28 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
         return Request::AUTHORIZATION;
     }
 
+    if (gpu_create)
+    {
+        // Reserve only after original template/resource authorization, but
+        // before quota, image, NIC or native VM allocation effects.
+        gpu_claim.uid=att.uid;
+        gpu_claim.gid=att.gid;
+        gpu_claim.request_hash=one_util::sha256_digest(native_gpu_request_bytes(
+                att.uid,att.gid,oid,name,str_uattrs));
+        const auto admission=vmpool->claim_gpu_create(gpu_claim,vid);
+        if (admission==NativeGPUCreateAdmission::REPLAY)
+        {
+            return Request::SUCCESS;
+        }
+        if (admission!=NativeGPUCreateAdmission::ACQUIRED)
+        {
+            att.resp_msg = admission==NativeGPUCreateAdmission::CONFLICT ?
+                "Native GPU create key belongs to a different request" :
+                "Native GPU create outcome UNKNOWN; original claim retained";
+            return Request::ACTION;
+        }
+    }
+
     extended_tmpl.update_quota_attributes();
 
     QuotaVirtualMachine::add_running_quota_generic(extended_tmpl);
@@ -467,7 +621,8 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     tmpl->remove("SCHED_ACTION", sas);
 
     int rc = vmpool->allocate(att.uid, att.gid, att.uname, att.gname, att.umask,
-                              move(tmpl), &vid, att.resp_msg, on_hold);
+                              move(tmpl), &vid, att.resp_msg, on_hold,
+                              gpu_create ? &gpu_claim : nullptr);
 
     if ( rc < 0 )
     {
@@ -479,6 +634,19 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
         }
 
         return Request::ALLOCATE;
+    }
+
+    if (gpu_create)
+    {
+        // This scoped route forbids inherited SCHED_ACTION and therefore
+        // has no later scheduler-action mutation to complete. Publish the
+        // exact original native allocation before acknowledging it.
+        if (!sas.empty() || !vmpool->finish_gpu_create(gpu_claim,vid))
+        {
+            att.resp_msg = "Native GPU allocation outcome UNKNOWN; claim retained";
+            return Request::ACTION;
+        }
+        return Request::SUCCESS;
     }
 
     /* ---------------------------------------------------------------------- */

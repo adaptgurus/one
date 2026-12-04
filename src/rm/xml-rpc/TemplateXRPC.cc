@@ -136,6 +136,22 @@ void TemplateInstantiateXRPC::request_execute(xmlrpc_c::paramList const& paramLi
     response(ec, vid, att);
 }
 
+void TemplateInstantiateGPUXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                              RequestAttributesXRPC&     att)
+{
+    int vid = -1;
+
+    auto ec = instantiate(paramList.getInt(1),     // id
+                          paramList.getString(2),  // name
+                          paramList.size() > 3 ? paramList.getBoolean(3) : false, // hold
+                          paramList.size() > 4 ? paramList.getString(4)  : "",    // extra template
+                          paramList.size() > 5 ? paramList.getBoolean(5) : false, // persistent
+                          vid,
+                          att, true);
+
+    response(ec, vid, att);
+}
+
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
