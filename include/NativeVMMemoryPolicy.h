@@ -70,11 +70,6 @@ inline MemoryEncryptionMode native_vm_memory_mode(const VirtualMachine* vm)
     return mode;
 }
 
-inline bool native_vm_allows_memory_transfer(const VirtualMachine* vm)
-{
-    return memory_encryption_allows_memory_transfer(native_vm_memory_mode(vm));
-}
-
 // An outstanding native attempt persists in TEMPLATE across controller
 // restarts. Even malformed records block replay; USER_TEMPLATE is irrelevant.
 inline bool native_launch_pending(const VirtualMachine* vm)
@@ -127,6 +122,82 @@ inline bool native_gpu_guarded(const VirtualMachine* vm)
     return native_vm_has_attribute(vm, "LS_V7_GPU_CREATE_ID") ||
            native_vm_has_attribute(vm, "LS_V7_GPU_RELEASE_SEAL") ||
            native_vm_has_attribute(vm, "LS_V7_GPU_REQUEST_HASH");
+}
+
+inline bool native_vm_requires_gpu_lifecycle_qualification(const VirtualMachine* vm)
+{
+    if (native_gpu_guarded(vm))
+    {
+        return true;
+    }
+    std::vector<const VectorAttribute*> pci;
+    std::vector<const SingleAttribute*> scalars;
+    vm->get_template_attribute("PCI",pci);
+    vm->get_template_attribute("PCI",scalars);
+    if (!scalars.empty())
+    {
+        return true;
+    }
+    for (const auto* attr : pci)
+    {
+        if (native_pci_requires_qualified_lifecycle(attr->value()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool native_vm_allows_memory_transfer(const VirtualMachine* vm)
+{
+    return !native_launch_pending(vm) &&
+           memory_encryption_allows_memory_transfer(native_vm_memory_mode(vm)) &&
+           !native_vm_requires_gpu_lifecycle_qualification(vm);
+}
+
+// Legacy in-flight checkpoint/migration states cannot be replayed or
+// declared successful through the generic manual recovery route.
+inline bool native_vm_has_unqualified_memory_recovery(const VirtualMachine* vm)
+{
+    if (native_vm_allows_memory_transfer(vm) ||
+        vm->get_state()!=VirtualMachine::ACTIVE)
+    {
+        return false;
+    }
+    switch (vm->get_lcm_state())
+    {
+        case VirtualMachine::MIGRATE:
+        case VirtualMachine::SAVE_STOP:
+        case VirtualMachine::SAVE_SUSPEND:
+        case VirtualMachine::SAVE_MIGRATE:
+        case VirtualMachine::BOOT_MIGRATE:
+        case VirtualMachine::BOOT_MIGRATE_FAILURE:
+        case VirtualMachine::BOOT_SUSPENDED:
+        case VirtualMachine::BOOT_STOPPED:
+        case VirtualMachine::BOOT_STOPPED_FAILURE:
+        case VirtualMachine::PROLOG_RESUME:
+        case VirtualMachine::PROLOG_RESUME_FAILURE:
+        case VirtualMachine::PROLOG_MIGRATE:
+        case VirtualMachine::PROLOG_MIGRATE_FAILURE:
+        case VirtualMachine::PROLOG_MIGRATE_POWEROFF:
+        case VirtualMachine::PROLOG_MIGRATE_POWEROFF_FAILURE:
+        case VirtualMachine::PROLOG_MIGRATE_SUSPEND:
+        case VirtualMachine::PROLOG_MIGRATE_SUSPEND_FAILURE:
+        case VirtualMachine::PROLOG_MIGRATE_UNKNOWN:
+        case VirtualMachine::PROLOG_MIGRATE_UNKNOWN_FAILURE:
+        case VirtualMachine::EPILOG_STOP:
+        case VirtualMachine::EPILOG_STOP_FAILURE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool native_vm_allows_pci_change(const VirtualMachine* vm,
+        const VectorAttribute* device)
+{
+    return device && native_vm_allows_memory_transfer(vm) &&
+           !native_pci_requires_qualified_lifecycle(device->value());
 }
 
 inline std::string native_gpu_current_seal(const VirtualMachine* vm)

@@ -624,7 +624,7 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
     if (vm->get_state() == VirtualMachine::STOPPED &&
             !native_vm_allows_memory_transfer(vm.get()))
     {
-        att.resp_msg = "Checkpoint deployment is not qualified for this VM encryption configuration";
+        att.resp_msg = "Checkpoint deployment is not qualified for this VM encryption or accelerator configuration";
         return Request::ACTION;
     }
 
@@ -797,6 +797,7 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
     if (!native_vm_allows_memory_transfer(vm.get()) &&
             (action == VMActions::STOP_ACTION ||
              action == VMActions::SUSPEND_ACTION ||
+             action == VMActions::REBOOT_HARD_ACTION ||
              action == VMActions::RESCHED_ACTION ||
              (action == VMActions::RESUME_ACTION &&
               (vm->get_state() == VirtualMachine::STOPPED ||
@@ -804,7 +805,7 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
                (vm->get_state() == VirtualMachine::ACTIVE &&
                 vm->get_lcm_state() == VirtualMachine::UNKNOWN)))))
     {
-        att.resp_msg = "Memory checkpoint or movement is not qualified for this VM encryption configuration";
+        att.resp_msg = "Memory checkpoint or movement is not qualified for this VM encryption or accelerator configuration";
         return Request::ACTION;
     }
 
@@ -1007,7 +1008,7 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
     // Cold relocation is a separately qualified profile as well.
     if (!native_vm_allows_memory_transfer(vm.get()))
     {
-        att.resp_msg = "Migration is not qualified for this VM encryption configuration";
+        att.resp_msg = "Migration is not qualified for this VM encryption or accelerator configuration";
         return Request::ACTION;
     }
 
@@ -2871,7 +2872,7 @@ Request::ErrorCode VirtualMachineAPI::snapshot_create(int vid,
     {
         if (!native_vm_allows_memory_transfer(vm.get()))
         {
-            att.resp_msg = "Full VM snapshot is not qualified for this VM encryption configuration";
+            att.resp_msg = "Full VM snapshot is not qualified for this VM encryption or accelerator configuration";
             return Request::ACTION;
         }
 
@@ -2987,7 +2988,7 @@ Request::ErrorCode VirtualMachineAPI::snapshot_revert(int vid,
 
     if (auto vm = vmpool->get_ro(vid); vm && !native_vm_allows_memory_transfer(vm.get()))
     {
-        att.resp_msg = "Full VM snapshot revert is not qualified for this VM encryption configuration";
+        att.resp_msg = "Full VM snapshot revert is not qualified for this VM encryption or accelerator configuration";
         return Request::ACTION;
     }
 
@@ -3992,6 +3993,12 @@ Request::ErrorCode VirtualMachineAPI::pci_attach(int vid,
 
     if (auto vm = pool->get_ro<VirtualMachine>(vid))
     {
+        if (!native_vm_allows_pci_change(vm.get(), pci))
+        {
+            att.resp_msg = "PCI replacement is not qualified for this encryption or accelerator configuration";
+            return Request::ACTION;
+        }
+
         vm->get_permissions(vm_perms);
 
         if (vm->hasHistory())

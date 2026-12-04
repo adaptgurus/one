@@ -52,6 +52,13 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()) ||
+        (vm->get_state()==VirtualMachine::STOPPED &&
+         !native_vm_allows_memory_transfer(vm.get())))
+    {
+        return -1;
+    }
+
     if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
         vm->get_state() == VirtualMachine::HOLD)
     {
@@ -101,6 +108,12 @@ int DispatchManager::migrate(VirtualMachine * vm, int poff_migrate,
 
     if ( vm == nullptr )
     {
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified memory or accelerator migration denied");
         return -1;
     }
 
@@ -159,6 +172,12 @@ int DispatchManager::live_migrate(VirtualMachine * vm,
 
     if ( vm == nullptr )
     {
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified memory or accelerator migration denied");
         return -1;
     }
 
@@ -668,6 +687,12 @@ int DispatchManager::stop(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Memory checkpoint or accelerator operation is not qualified";
+        return -2;
+    }
+
     oss << "Stopping VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -710,6 +735,12 @@ int DispatchManager::suspend(int vid, const RequestAttributes& ra,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Memory checkpoint or accelerator operation is not qualified";
+        return -2;
     }
 
     oss << "Suspending VM " << vid;
@@ -758,6 +789,16 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
     if (native_launch_pending(vm.get()))
     {
         error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()) &&
+        (vm->get_state() == VirtualMachine::STOPPED ||
+         vm->get_state() == VirtualMachine::SUSPENDED ||
+         (vm->get_state() == VirtualMachine::ACTIVE &&
+          vm->get_lcm_state() == VirtualMachine::UNKNOWN)))
+    {
+        error_str = "Memory restore or uncertain accelerator restart is not qualified";
         return -2;
     }
 
@@ -838,6 +879,13 @@ int DispatchManager::reboot(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()) ||
+        (hard && !native_vm_allows_memory_transfer(vm.get())))
+    {
+        error_str = "Hard reset or unresolved protected launch is not qualified";
+        return -2;
+    }
+
     oss << "Rebooting VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -890,6 +938,12 @@ int DispatchManager::resched(int vid, bool do_resched,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    if (do_resched && !native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Rescheduling is not qualified for this encryption or accelerator configuration";
+        return -2;
     }
 
     oss << "Setting rescheduling flag on VM " << vid;
@@ -964,6 +1018,12 @@ int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
         return -2;
     }
 
+    if (native_vm_has_unqualified_memory_recovery(vm.get()))
+    {
+        error_str = "Unqualified checkpoint or migration requires original native reconciliation";
+        return -2;
+    }
+
     int rc = 0;
     int vid = vm->get_oid();
 
@@ -1016,6 +1076,12 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
         // The native retry route is read-only while an attempt is held.
         lcm->retry(vm.get());
         return 0;
+    }
+
+    if (native_vm_has_unqualified_memory_recovery(vm.get()))
+    {
+        error_str = "Unqualified checkpoint or migration requires original native reconciliation";
+        return -2;
     }
 
     int rc = 0;
@@ -1469,6 +1535,12 @@ int DispatchManager::snapshot_create(int vid, string& name, int& snap_id,
         return -1;
     }
 
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Full VM snapshot is not qualified for this encryption or accelerator configuration";
+        return -1;
+    }
+
     if ( vm->get_state()     != VirtualMachine::ACTIVE ||
          vm->get_lcm_state() != VirtualMachine::RUNNING )
     {
@@ -1514,6 +1586,12 @@ int DispatchManager::snapshot_revert(int vid, int snap_id,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Full VM snapshot is not qualified for this encryption or accelerator configuration";
         return -1;
     }
 
@@ -3011,6 +3089,12 @@ int DispatchManager::attach_pci(int vid, VectorAttribute * pci,
         return -1;
     }
 
+    if (!native_vm_allows_pci_change(vm.get(), pci))
+    {
+        error_str = "PCI replacement is not qualified for this encryption or accelerator configuration";
+        return -1;
+    }
+
     if ((vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::UNDEPLOYED) ||
         vm->get_lcm_state() != VirtualMachine::LCM_INIT)
@@ -3117,6 +3201,12 @@ int DispatchManager::detach_pci(int vid, int pci_id, const RequestAttributes& ra
     if (vpci == nullptr)
     {
         error_str = "PCI device not found";
+        return -1;
+    }
+
+    if (!native_vm_allows_pci_change(vm.get(), vpci))
+    {
+        error_str = "PCI replacement is not qualified for this encryption or accelerator configuration";
         return -1;
     }
 
