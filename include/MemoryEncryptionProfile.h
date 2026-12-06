@@ -134,8 +134,72 @@ constexpr const char* HOST_OBSERVATION_FIELDS[] = {
     "MEMORY_ENCRYPTION_SEV", "MEMORY_ENCRYPTION_SEV_ES",
     "MEMORY_ENCRYPTION_SEV_SNP_DETECTED", "MEMORY_ENCRYPTION_TDX_DETECTED",
     "MEMORY_ENCRYPTION_SEV_MAX_GUESTS", "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS",
+    "MEMORY_ENCRYPTION_INVENTORY_STATUS",
+    "MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT", "MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS",
     "MEMORY_ENCRYPTION_PROBED_AT", "MEMORY_ENCRYPTION_RECEIVED_AT"
 };
+
+// All inventory fields are owned by the same timestamped system probe.
+template<typename Host>
+bool exact_observation(const Host& host, const char* name, std::string& value)
+{
+    std::vector<const SingleAttribute*> scalars;
+    std::vector<const VectorAttribute*> vectors;
+    host.get_template_attribute(name, scalars);
+    host.get_template_attribute(name, vectors);
+    if (scalars.size() != 1 || !vectors.empty())
+        return false;
+    value = scalars.front()->value();
+    return true;
+}
+
+inline bool bounded_decimal(const std::string& value, long long limit, long long& out)
+{
+    if (value.empty() || (value.size() > 1 && value.front() == '0'))
+        return false;
+    long long n = 0;
+    for (char c : value)
+    {
+        if (c < '0' || c > '9' || n > (limit - (c - '0')) / 10)
+            return false;
+        n = n * 10 + (c - '0');
+    }
+    out = n;
+    return n <= limit;
+}
+
+inline long long unmanaged_active_domains(const std::string& wild_count,
+        const std::string& managed_ids, const std::set<int>& assigned)
+{
+    long long wild = 0;
+    if (!bounded_decimal(wild_count, 65536, wild) || managed_ids.size() > 1048576)
+        return -1;
+    if (managed_ids == "NONE")
+        return wild;
+    if (managed_ids.empty())
+        return -1;
+
+    std::set<int> active;
+    std::size_t start = 0;
+    while (start < managed_ids.size())
+    {
+        const auto end = managed_ids.find(',', start);
+        long long id = 0;
+        if (!bounded_decimal(managed_ids.substr(start, end - start), 2147483647LL, id) ||
+                !active.insert(static_cast<int>(id)).second ||
+                active.size() + static_cast<std::size_t>(wild) > 65536)
+            return -1;
+        if (end == std::string::npos)
+            break;
+        start = end + 1;
+        if (start == managed_ids.size())
+            return -1;
+    }
+    for (int id : active)
+        if (assigned.count(id) == 0)
+            ++wild;
+    return wild;
+}
 
 inline const char* capability_field(Profile profile)
 {
@@ -199,6 +263,16 @@ inline Profile reservation_profile(int id, const std::set<int>& standard,
 // maxGuests and maxESGuests describe independent hardware context pools.
 // Charge unclassified assignments against BOTH pools. Never count a legacy
 // assignment as known ordinary merely because its ledger entry is absent.
+inline long long unclassified_reservations(const std::set<int>& assigned,
+        const std::set<int>& standard, const std::set<int>& sev, const std::set<int>& sev_es)
+{
+    long long count = 0;
+    for (int id : assigned)
+        if (reservation_profile(id, standard, sev, sev_es) == Profile::INVALID)
+            ++count;
+    return count;
+}
+
 inline long long contexts_in_use(Profile profile, const std::set<int>& assigned,
                                  const std::set<int>& standard,
                                  const std::set<int>& sev,

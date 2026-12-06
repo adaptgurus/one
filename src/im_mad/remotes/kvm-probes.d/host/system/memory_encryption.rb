@@ -53,8 +53,19 @@ begin
             MemoryEncryptionCapabilities.kernel_parameter('sev_es'),
             File.chardev?('/dev/kvm') && File.chardev?('/dev/sev')
         )
+        names, _stderr, list_status = Open3.capture3(
+            'timeout', '--kill-after=2s', '15s', 'virsh', '-c', 'qemu:///system',
+            '--readonly', 'list', '--name'
+        )
+        MemoryEncryptionCapabilities.apply_active_inventory(result, names) if list_status.success?
     end
 rescue StandardError
     result = MemoryEncryptionCapabilities.unknown(observed_at)
 end
-result.each { |key, value| puts "#{key}=#{value}" }
+result.each do |key, value|
+    if key == 'MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS'
+        puts "#{key}=\"#{value}\""
+    else
+        puts "#{key}=#{value}"
+    end
+end

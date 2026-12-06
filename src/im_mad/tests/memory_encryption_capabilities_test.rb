@@ -59,6 +59,20 @@ class MemoryEncryptionCapabilitiesTest < Minitest::Test
         assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV_ES']
     end
 
+    def test_inventory_counts_nonimportable_and_noncanonical_domains
+        result = MemoryEncryptionCapabilities.unknown(123)
+        MemoryEncryptionCapabilities.apply_active_inventory(result, "one-7\none-2\nforeign\none-7-other\none-01\n")
+        assert_equal 'OK', result['MEMORY_ENCRYPTION_INVENTORY_STATUS']
+        assert_equal 3, result['MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT']
+        assert_equal '2,7', result['MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS']
+        MemoryEncryptionCapabilities.apply_active_inventory(result, "one-7\none-7\n")
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_INVENTORY_STATUS']
+        assert_equal(-1, result['MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT'])
+        MemoryEncryptionCapabilities.apply_active_inventory(result, "\n")
+        assert_equal 'OK', result['MEMORY_ENCRYPTION_INVENTORY_STATUS']
+        assert_equal 'NONE', result['MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS']
+    end
+
     def test_bad_tuple_and_bad_xml_are_fail_closed
         result = MemoryEncryptionCapabilities.parse(xml(20, 5).sub('pc-q35-9.0','pc-i440fx'), 123)
         assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']

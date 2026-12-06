@@ -61,6 +61,17 @@ int main()
     assert(!context_limit_allows(0, 0, 0, false));
     assert(!context_limit_allows(0, -1, 3, false));
 
+    using memory_encryption::unmanaged_active_domains;
+    assert(unmanaged_active_domains("0", "NONE", assigned) == 0);
+    assert(unmanaged_active_domains("2", "1,2,9", assigned) == 3);
+    assert(unmanaged_active_domains("0", "1,1", assigned) == -1);
+    assert(unmanaged_active_domains("0", "1,", assigned) == -1);
+    assert(unmanaged_active_domains("0", "01", assigned) == -1);
+    assert(unmanaged_active_domains("0", "2147483648", assigned) == -1);
+    assert(unmanaged_active_domains("-1", "NONE", assigned) == -1);
+    assert(unmanaged_active_domains("0", "UNKNOWN", assigned) == -1);
+    assert(memory_encryption::unclassified_reservations(assigned, standard, sev, sev_es) == 2);
+
     using memory_encryption::fresh_observation;
     assert(fresh_observation(1000, 1005, 1100));
     assert(!fresh_observation(1000, 1005, 2000));

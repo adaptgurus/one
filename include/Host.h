@@ -249,6 +249,7 @@ public:
 
     // Derived snapshot only; allocation remains authoritative under the host lock.
     long long available_encryption_contexts(memory_encryption::Profile profile) const;
+    long long unmanaged_encryption_domains() const;
 
     bool add_pci(HostShareCapacity &sr);
 

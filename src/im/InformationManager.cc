@@ -23,6 +23,8 @@
 #include "HookAPI.h"
 #include "HookManager.h"
 #include "LifeCycleManager.h"
+#include "MemoryEncryptionProfile.h"
+#include "NebulaUtil.h"
 
 using namespace std;
 
@@ -502,7 +504,25 @@ void InformationManager::_vm_state(unique_ptr<im_msg_t> msg)
             continue;
         }
 
-        if (vm->get_deploy_id() != deploy_id && state_str == "RUNNING")
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // Generic monitoring cannot replace the verified deployment UUID.
+            // An unmatched RUNNING report may be a stale or foreign domain.
+            const auto* os = vm->get_template_attribute("OS");
+            if (!os || deploy_id.empty() ||
+                    !one_util::icasecmp(os->vector_value("UUID"), deploy_id) ||
+                    !one_util::icasecmp(vm->get_deploy_id(), deploy_id))
+            {
+                if (state_str == "RUNNING")
+                {
+                    vm->log("InM", Log::ERROR, "Ignored unmatched protected domain observation");
+                    vm.reset();
+                    lcm->trigger_monitor_done(id);
+                }
+                continue;
+            }
+        }
+        else if (vm->get_deploy_id() != deploy_id && state_str == "RUNNING")
         {
             vm->set_deploy_id(deploy_id);
             vmpool->update(vm.get());

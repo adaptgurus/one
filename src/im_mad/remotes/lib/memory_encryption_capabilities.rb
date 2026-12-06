@@ -16,8 +16,42 @@ module MemoryEncryptionCapabilities
             'MEMORY_ENCRYPTION_TDX_DETECTED' => 'UNKNOWN',
             'MEMORY_ENCRYPTION_SEV_MAX_GUESTS' => -1,
             'MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS' => -1,
+            'MEMORY_ENCRYPTION_INVENTORY_STATUS' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT' => -1,
+            'MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS' => 'UNKNOWN',
             'MEMORY_ENCRYPTION_PROBED_AT' => observed_at
         }
+    end
+
+    # Separate read-only active-domain inventory from import-template discovery.
+    # A domain without an importable template can still consume a context.
+    def self.apply_active_inventory(result, output)
+        result['MEMORY_ENCRYPTION_INVENTORY_STATUS'] = 'UNKNOWN'
+        result['MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT'] = -1
+        result['MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS'] = 'UNKNOWN'
+        return result unless output.bytesize <= 1_048_576
+
+        names = output.lines(chomp: true)
+        # virsh may append a blank display line, including for an empty host.
+        names.pop while names.last == ''
+        return result if names.length > 65_536
+        return result unless names.all? { |name| name.bytesize <= 1024 && name.ascii_only? && name.match?(/\A[ -~]+\z/) }
+        return result unless names.uniq.length == names.length
+
+        ids = []
+        wild = 0
+        names.each do |name|
+            match = /\Aone-(0|[1-9][0-9]{0,9})\z/.match(name)
+            if match && match[1].to_i <= 2_147_483_647
+                ids << match[1].to_i
+            else
+                wild += 1
+            end
+        end
+        result['MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT'] = wild
+        result['MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS'] = ids.empty? ? 'NONE' : ids.sort.join(',')
+        result['MEMORY_ENCRYPTION_INVENTORY_STATUS'] = 'OK'
+        result
     end
 
     def self.count(element)

@@ -441,6 +441,10 @@ string& Host::to_xml(string& xml) const
         encryption_sev_es.to_xml(sev_es_xml) <<
         "<ENCRYPTION_SEV_FREE_CONTEXTS>" << available_encryption_contexts(memory_encryption::Profile::SEV) << "</ENCRYPTION_SEV_FREE_CONTEXTS>" <<
         "<ENCRYPTION_SEV_ES_FREE_CONTEXTS>" << available_encryption_contexts(memory_encryption::Profile::SEV_ES) << "</ENCRYPTION_SEV_ES_FREE_CONTEXTS>" <<
+        "<ENCRYPTION_UNMANAGED_ACTIVE_DOMAINS>" << unmanaged_encryption_domains() << "</ENCRYPTION_UNMANAGED_ACTIVE_DOMAINS>" <<
+        "<ENCRYPTION_UNCLASSIFIED_RESERVATIONS>" << memory_encryption::unclassified_reservations(
+            vm_collection.get_collection(), encryption_standard.get_collection(),
+            encryption_sev.get_collection(), encryption_sev_es.get_collection()) << "</ENCRYPTION_UNCLASSIFIED_RESERVATIONS>" <<
         obj_template->to_xml(template_xml) <<
         monitoring.to_xml();
 
@@ -740,6 +744,22 @@ bool Host::test_encryption_capacity(memory_encryption::Profile profile, int vmid
     return true;
 }
 
+long long Host::unmanaged_encryption_domains() const
+{
+    using namespace memory_encryption;
+    std::string status, wild, ids;
+    long long observed = 0, received = 0;
+    if (state != MONITORED ||
+            !exact_observation(*this, "MEMORY_ENCRYPTION_INVENTORY_STATUS", status) || status != "OK" ||
+            !exact_observation(*this, "MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT", wild) ||
+            !exact_observation(*this, "MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS", ids) ||
+            !get_template_attribute("MEMORY_ENCRYPTION_PROBED_AT", observed) ||
+            !get_template_attribute("MEMORY_ENCRYPTION_RECEIVED_AT", received) ||
+            !fresh_observation(observed, received, std::time(nullptr)))
+        return -1;
+    return unmanaged_active_domains(wild, ids, vm_collection.get_collection());
+}
+
 long long Host::available_encryption_contexts(memory_encryption::Profile profile) const
 {
     using memory_encryption::Profile;
@@ -751,20 +771,15 @@ long long Host::available_encryption_contexts(memory_encryption::Profile profile
                         "MEMORY_ENCRYPTION_SEV_MAX_GUESTS" :
                         "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
     long long limit = 0;
-    long long wild = 0;
-    long long zombie = 0;
-    if (!get_template_attribute(field, limit))
-        return -1;
-    get_template_attribute("TOTAL_WILDS", wild);
-    get_template_attribute("TOTAL_ZOMBIES", zombie);
-    if (wild < 0 || zombie < 0 || wild > 4294967295LL || zombie > 4294967295LL)
+    const long long unmanaged = unmanaged_encryption_domains();
+    if (!get_template_attribute(field, limit) || unmanaged < 0)
         return -1;
     const long long used = memory_encryption::contexts_in_use(profile,
         vm_collection.get_collection(), encryption_standard.get_collection(),
         encryption_sev.get_collection(), encryption_sev_es.get_collection());
-    if (!memory_encryption::context_limit_allows(used, wild + zombie, limit, true))
+    if (!memory_encryption::context_limit_allows(used, unmanaged, limit, true))
         return -1;
-    return limit - used - wild - zombie;
+    return limit - used - unmanaged;
 }
 
 /* -------------------------------------------------------------------------- */

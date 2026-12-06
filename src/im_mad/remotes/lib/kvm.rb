@@ -190,7 +190,7 @@ class Domain < BaseDomain
 
         @vm[:deploy_id] = hash['UUID']
 
-        m = @vm[:name].match(/^one-(\d*)$/)
+        m = @vm[:name].match(/\Aone-(\d+)\z/)
 
         if m
             @vm[:id] = m[1]
@@ -767,11 +767,18 @@ module DomainList
             mon_s = ''
 
             @vms.each do |_uuid, vm|
-                next if vm[:id] != -1 || vm[:template].empty?
+                next if vm[:id] != -1
 
-                mon_s << "VM = [ID=\"#{vm[:id]}\", DEPLOY_ID=\"#{vm[:deploy_id]}\","
-                mon_s << " VM_NAME=\"#{vm.name}\","
-                mon_s << " IMPORT_TEMPLATE=\"#{vm[:template]}\"]\n"
+                uuid = vm[:deploy_id].to_s
+                next unless uuid.match?(/\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/)
+
+                name = vm.name.to_s
+                name = uuid unless name.match?(/\A[A-Za-z0-9_.:-]+\z/)
+                mon_s << "VM = [ID=\"-1\", DEPLOY_ID=\"#{uuid}\", VM_NAME=\"#{name}\""
+                unless vm[:template].to_s.empty?
+                    mon_s << ", IMPORT_TEMPLATE=\"#{vm[:template]}\""
+                end
+                mon_s << "]\n"
             end
 
             mon_s
