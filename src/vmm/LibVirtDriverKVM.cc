@@ -617,7 +617,7 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
     if (validate_memory_encryption(vm, host, cluster, error) != 0)
         return -1;
 
-    if (accelerator_admission::enrolled(*vm))
+    if (accelerator_admission::guarded(*vm))
     {
         string inherited_raw;
         get_attribute(nullptr, host, cluster, "RAW", inherited_raw);
@@ -898,7 +898,7 @@ int LibVirtDriver::deployment_description_kvm(
 
     // The allocator's original receipt must also match the actual native
     // assigned devices before any deployment XML is emitted.
-    if (accelerator_admission::enrolled(*vm) &&
+    if (accelerator_admission::guarded(*vm) &&
         (!host || emulator != "kvm" || !default_raw.empty() ||
          !accelerator_admission::validate_vm(*vm, true, encryption_error)))
     {

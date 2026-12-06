@@ -61,15 +61,58 @@ bool validate(const T& tmpl, int gid, bool held, std::string& error,
     if (scalars.empty() && expectations.empty())
         return true; // historical and other original native owner paths
 
-    error = "Native GPU allocation precondition does not match final template";
-    if (!scalars.empty() || expectations.size() != 1 || (!accepted && !held) || gid <= 0 ||
+    error = "Native accelerator allocation precondition does not match final template";
+    if (!scalars.empty() || expectations.size() != 1 || (!accepted && !held) || gid < 0 ||
         memory_encryption::from_template(tmpl) != memory_encryption::Profile::NONE ||
         present(tmpl, "RAW") || present(tmpl, "DEPLOY_ID") ||
         present(tmpl, "IMPORTED"))
         return false;
     const auto* e = expectations.front();
-    if (e->value().size() != 8 || e->vector_value("VERSION") != "1" ||
-        e->vector_value("MODE") != "GPU_PASSTHROUGH")
+    const auto mode = e->vector_value("MODE");
+    if (e->vector_value("VERSION") != "1")
+        return false;
+
+    // The ordinary BFF path also supplies an explicit precondition. Do
+    // not allow a final template edit to turn a reviewed ordinary request
+    // into a GPU or ambiguous passthrough request.
+    if (mode == "NONE")
+    {
+        long long template_id = -1, group_id = -1;
+        std::string actual_template;
+        if (e->value().size() != 4 ||
+            !memory_encryption::bounded_decimal(e->vector_value("TEMPLATE_ID"), 2147483647LL, template_id) ||
+            !memory_encryption::bounded_decimal(e->vector_value("GROUP_ID"), 2147483647LL, group_id) ||
+            group_id != gid || !scalar(tmpl, "TEMPLATE_ID", actual_template) ||
+            actual_template != std::to_string(template_id))
+            return false;
+
+        std::vector<const VectorAttribute*> pci;
+        scalars.clear();
+        tmpl.get("PCI", pci);
+        tmpl.get("PCI", scalars);
+        if (!scalars.empty())
+            return false;
+        for (const auto* entry : pci)
+        {
+            const auto cls = lower(entry->vector_value("CLASS"));
+            const auto type = lower(entry->vector_value("TYPE"));
+            if (!entry->vector_value("PROFILE").empty() ||
+                !entry->vector_value("UUID").empty() ||
+                !entry->vector_value("MDEV_MODE").empty() ||
+                type == "gpu" || type == "vgpu")
+                return false;
+            // NICs created by the original native network parser are
+            // non-accelerator requests. Address-only generic PCI requests
+            // cannot establish an ordinary class.
+            if (cls.empty() && type == "nic")
+                continue;
+            if (!hex4(cls) || cls.substr(0, 2) == "03")
+                return false;
+        }
+        error.clear();
+        return true;
+    }
+    if (mode != "GPU_PASSTHROUGH" || e->value().size() != 8 || gid <= 0)
         return false;
     const auto cls = e->vector_value("CLASS");
     const auto vendor = e->vector_value("VENDOR");
@@ -146,9 +189,24 @@ struct NativeTemplateView
 };
 
 template<typename VM>
-bool enrolled(const VM& vm)
+bool guarded(const VM& vm)
 {
     return present(NativeTemplateView<VM>{vm}, FIELD);
+}
+
+template<typename VM>
+bool enrolled(const VM& vm)
+{
+    const NativeTemplateView<VM> tmpl{vm};
+    if (!present(tmpl, FIELD))
+        return false;
+    std::vector<const VectorAttribute*> receipts;
+    std::vector<const SingleAttribute*> scalars;
+    tmpl.get(FIELD, receipts);
+    tmpl.get(FIELD, scalars);
+    // An ambiguous receipt remains restricted, not silently ordinary.
+    return !scalars.empty() || receipts.size() != 1 ||
+           receipts.front()->vector_value("MODE") != "NONE";
 }
 
 template<typename VM>

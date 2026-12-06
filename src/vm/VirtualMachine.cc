@@ -908,8 +908,7 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     if (!accelerator_admission::validate(*user_obj_template, get_gid(),
             state == HOLD, error_str) ||
         parse_vector_attribute(accelerator_admission::FIELD,
-            {"VERSION", "MODE", "CLASS", "VENDOR", "DEVICE", "COUNT",
-             "TEMPLATE_ID", "GROUP_ID"}, error_str) != 0)
+            {"VERSION", "MODE", "TEMPLATE_ID", "GROUP_ID"}, error_str) != 0)
     {
         return -1;
     }
@@ -2996,9 +2995,10 @@ int VirtualMachine::replace_template(
         return -1;
     }
 
-    if (memory_encryption::has_encryption_attribute(*new_tmpl))
+    if (memory_encryption::has_encryption_attribute(*new_tmpl) ||
+        accelerator_admission::present(*new_tmpl, accelerator_admission::FIELD))
     {
-        error = "MEMORY_ENCRYPTION is native VM configuration, not mutable user metadata";
+        error = "Native memory-encryption and accelerator receipts are not mutable user metadata";
         return -1;
     }
 
@@ -3055,9 +3055,10 @@ int VirtualMachine::append_template(
         return -1;
     }
 
-    if (memory_encryption::has_encryption_attribute(*new_tmpl))
+    if (memory_encryption::has_encryption_attribute(*new_tmpl) ||
+        accelerator_admission::present(*new_tmpl, accelerator_admission::FIELD))
     {
-        error = "MEMORY_ENCRYPTION is native VM configuration, not mutable user metadata";
+        error = "Native memory-encryption and accelerator receipts are not mutable user metadata";
         return -1;
     }
 
@@ -3183,7 +3184,7 @@ static void replace_vector_values(Template *old_tmpl, Template *new_tmpl,
 int VirtualMachine::updateconf(VirtualMachineTemplate* tmpl, string &err,
                                bool append)
 {
-    if (memory_encryption::lifecycle_unqualified(*this, "configuration replacement", err))
+    if (accelerator_admission::restricted_lifecycle(*this, "configuration replacement", err))
     {
         return -1;
     }

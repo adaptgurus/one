@@ -579,11 +579,12 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
         return -1;
     }
 
-    if (accelerator_admission::enrolled(*vm) &&
-        (vm->get_state() != VirtualMachine::HOLD || vm->hasHistory() ||
+    if (accelerator_admission::guarded(*vm) &&
+        (vm->get_state() != VirtualMachine::HOLD ||
+         (accelerator_admission::enrolled(*vm) && vm->hasHistory()) ||
          !accelerator_admission::validate_vm(*vm, false, error_str)))
     {
-        error_str = "Enrolled GPU release requires original qualified held allocation";
+        error_str = "Release requires original qualified native accelerator allocation";
         return -2;
     }
 

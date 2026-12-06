@@ -216,8 +216,9 @@ int VirtualMachineManager::validate_template(const string& vmm_mad,
         return -1;
     }
 
-    if (accelerator_admission::enrolled(*vm) &&
-        (vmm_mad != "kvm" || !accelerator_admission::validate_vm(*vm, false, error)))
+    if (accelerator_admission::guarded(*vm) &&
+        ((accelerator_admission::enrolled(*vm) && vmm_mad != "kvm") ||
+         !accelerator_admission::validate_vm(*vm, false, error)))
     {
         error = "Native GPU allocation receipt requires matching KVM configuration";
         return -1;

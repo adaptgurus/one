@@ -9,6 +9,24 @@ int main()
     std::string error;
     assert(accelerator_admission::validate(ordinary, 12, false, error));
 
+    Template expected_ordinary;
+    expected_ordinary.add("TEMPLATE_ID", 71);
+    expected_ordinary.set(new VectorAttribute(accelerator_admission::FIELD, {
+        {"VERSION","1"},{"MODE","NONE"},{"TEMPLATE_ID","71"},{"GROUP_ID","12"}}));
+    assert(accelerator_admission::validate(expected_ordinary, 12, true, error));
+    assert(!accelerator_admission::validate(expected_ordinary, 12, false, error));
+    assert(!accelerator_admission::validate(expected_ordinary, 13, true, error));
+    expected_ordinary.set(new VectorAttribute("PCI", {
+        {"CLASS","0200"},{"VENDOR","8086"},{"DEVICE","1234"}}));
+    assert(accelerator_admission::validate(expected_ordinary, 12, true, error));
+    expected_ordinary.erase("PCI");
+    expected_ordinary.set(new VectorAttribute("PCI", {
+        {"CLASS","0302"},{"VENDOR","10de"},{"DEVICE","1234"}}));
+    assert(!accelerator_admission::validate(expected_ordinary, 12, true, error));
+    expected_ordinary.erase("PCI");
+    expected_ordinary.set(new VectorAttribute("MEMORY_ENCRYPTION", {{"TYPE","SEV"}}));
+    assert(!accelerator_admission::validate(expected_ordinary, 12, true, error));
+
     Template gpu;
     gpu.add("TEMPLATE_ID", 71);
     gpu.set(new VectorAttribute("PCI", {{"CLASS","0302"},{"VENDOR","10de"},{"DEVICE","1234"}}));
