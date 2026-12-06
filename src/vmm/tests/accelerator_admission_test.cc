@@ -39,5 +39,18 @@ int main()
     assert(!accelerator_admission::validate(gpu, 13, true, error));
     gpu.add("TEMPLATE_ID", 72);
     assert(!accelerator_admission::validate(gpu, 12, true, error));
+
+    const std::string request = "cc-11111111111111111111111111111111";
+    Template scoped;
+    scoped.add("TEMPLATE_ID", 71);
+    scoped.add("LAYERSENTRY_RESOURCE_ID", request);
+    scoped.set(new VectorAttribute("PCI", {{"CLASS","0302"},{"VENDOR","10de"},{"DEVICE","1234"}}));
+    scoped.set(new VectorAttribute(accelerator_admission::FIELD, {
+        {"VERSION","2"},{"MODE","GPU_PASSTHROUGH"},{"CLASS","0302"},
+        {"VENDOR","10de"},{"DEVICE","1234"},{"COUNT","1"},
+        {"TEMPLATE_ID","71"},{"GROUP_ID","12"},{"REQUEST_ID",request}}));
+    assert(accelerator_admission::validate(scoped, 12, true, error));
+    scoped.erase("LAYERSENTRY_RESOURCE_ID");
+    assert(!accelerator_admission::validate(scoped, 12, true, error));
     return 0;
 }

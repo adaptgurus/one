@@ -69,7 +69,9 @@ bool validate(const T& tmpl, int gid, bool held, std::string& error,
         return false;
     const auto* e = expectations.front();
     const auto mode = e->vector_value("MODE");
-    if (e->vector_value("VERSION") != "1")
+    const auto version = e->vector_value("VERSION");
+    const bool scoped = version == "2";
+    if (version != "1" && !scoped)
         return false;
 
     // The ordinary BFF path also supplies an explicit precondition. Do
@@ -79,7 +81,7 @@ bool validate(const T& tmpl, int gid, bool held, std::string& error,
     {
         long long template_id = -1, group_id = -1;
         std::string actual_template;
-        if (e->value().size() != 4 ||
+        if (scoped || e->value().size() != 4 ||
             !memory_encryption::bounded_decimal(e->vector_value("TEMPLATE_ID"), 2147483647LL, template_id) ||
             !memory_encryption::bounded_decimal(e->vector_value("GROUP_ID"), 2147483647LL, group_id) ||
             group_id != gid || !scalar(tmpl, "TEMPLATE_ID", actual_template) ||
@@ -112,8 +114,27 @@ bool validate(const T& tmpl, int gid, bool held, std::string& error,
         error.clear();
         return true;
     }
-    if (mode != "GPU_PASSTHROUGH" || e->value().size() != 8 || gid <= 0)
+    if (mode != "GPU_PASSTHROUGH" ||
+        e->value().size() != (scoped ? 9u : 8u) || gid <= 0)
         return false;
+    if (scoped)
+    {
+        const auto request = e->vector_value("REQUEST_ID");
+        if (request.size() != 35 || request.substr(0, 3) != "cc-" ||
+            !std::all_of(request.begin() + 3, request.end(),
+                [](char c){ return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+            return false;
+        // At the original allocation boundary the immutable native receipt
+        // must name the exact scoped resource from the submitted template.
+        // Subsequent VM validation reads the internal receipt; the original
+        // scoped journal and provider binding remain the approval authority.
+        if (!accepted)
+        {
+            std::string resource;
+            if (!scalar(tmpl, "LAYERSENTRY_RESOURCE_ID", resource) || resource != request)
+                return false;
+        }
+    }
     const auto cls = e->vector_value("CLASS");
     const auto vendor = e->vector_value("VENDOR");
     const auto device = e->vector_value("DEVICE");
