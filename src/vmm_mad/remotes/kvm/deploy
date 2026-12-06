@@ -35,7 +35,9 @@ profile_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION)' 
     exit 1
 }
 record_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE)' "$VM_RECORD" 2>/dev/null) || exit 1
-if [ "$record_count" != "1" ]; then
+record_alias_count=$(xmllint --nonet --xpath 'count(/VM/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="TEMPLATE"])' "$VM_RECORD" 2>/dev/null) || exit 1
+profile_alias_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="MEMORY_ENCRYPTION"])' "$VM_RECORD" 2>/dev/null) || exit 1
+if [ "$record_count" != "1" ] || [ "$record_alias_count" != "1" ] || [ "$profile_count" != "$profile_alias_count" ]; then
     error_message "Native VM template missing or ambiguous"
     exit 1
 fi
@@ -45,7 +47,8 @@ case "$profile_count" in
     1)
         field_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION/*)' "$VM_RECORD" 2>/dev/null) || exit 1
         profile=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE)' "$VM_RECORD" 2>/dev/null) || exit 1
-        if [ "$field_count" != "1" ]; then
+        malformed_fields=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION/@* | /VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE/@* | /VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE/* | /VM/TEMPLATE/MEMORY_ENCRYPTION/text()[normalize-space(.)!=""])' "$VM_RECORD" 2>/dev/null) || exit 1
+        if [ "$field_count" != "1" ] || [ "$malformed_fields" != "0" ]; then
             error_message "Invalid native memory-encryption request"
             exit 1
         fi
@@ -61,20 +64,7 @@ esac
 # Accept exactly the native legacy policy, including the no-debug and
 # no-key-sharing bits. Do not interpret arbitrary XML as attestation.
 verify_launch_policy() {
-    local xml="$1" count type policy fields
-    count=$(printf '%s' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity)' - 2>/dev/null) || return 1
-    if [ -z "$expected_policy" ]; then
-        [ "$count" = "0" ]
-        return
-    fi
-    [ "$count" = "1" ] || return 1
-    type=$(printf '%s' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/@type)' - 2>/dev/null) || return 1
-    [ "$type" = "sev" ] || return 1
-    fields=$(printf '%s' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
-    [ "$fields" = "1" ] || return 1
-    policy=$(printf '%s' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
-    local policy_pattern="^0[xX]0*$expected_policy$"
-    [[ "$policy" =~ $policy_pattern ]]
+    kvm_verify_launch_policy "$1" "$expected_policy" yes
 }
 
 if ! verify_launch_policy "$(cat "$DEP_FILE")"; then
@@ -83,6 +73,42 @@ if ! verify_launch_policy "$(cat "$DEP_FILE")"; then
 fi
 
 DOMAIN_ID=$(xmllint --nonet --xpath '/domain/name/text()' "$DEP_FILE") || exit 1
+
+import_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/IMPORTED)' "$VM_RECORD" 2>/dev/null) || exit 1
+if [ "$import_count" != "0" ]; then
+    imported=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/IMPORTED)' "$VM_RECORD" 2>/dev/null) || exit 1
+    original_uuid=$(xmllint --nonet --xpath 'string(/VM/DEPLOY_ID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    assigned_uuid=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/OS/UUID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    history_seq=$(xmllint --nonet --xpath 'string(/VM/HISTORY_RECORDS/HISTORY[last()]/SEQ)' "$VM_RECORD" 2>/dev/null) || exit 1
+    uuid_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+    if [ "$import_count" != "1" ] || [ "$imported" != "YES" ] || [ -n "$expected_policy" ] ||
+       ! [[ "$original_uuid" =~ $uuid_pattern && "$assigned_uuid" =~ $uuid_pattern &&
+            "$history_seq" =~ ^(0|[1-9][0-9]{0,9})$ ]]; then
+        error_message "Imported KVM identity or confidentiality is unqualified"
+        exit 1
+    fi
+    kvm_domain_absence "$original_uuid" ""
+    original_presence=$?
+    if [ "$original_presence" = "1" ]; then
+        original_xml=$(timeout 15s virsh --connect "$LIBVIRT_URI" --readonly dumpxml "$original_uuid") || exit 1
+        observed_uuid_count=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'count(/domain/uuid)' - 2>/dev/null) || exit 1
+        observed_uuid=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'string(/domain/uuid)' - 2>/dev/null) || exit 1
+        observed_name=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'string(/domain/name)' - 2>/dev/null) || exit 1
+        observed_type=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'string(/domain/@type)' - 2>/dev/null) || exit 1
+        if [ "$observed_uuid_count" != "1" ] || [ "${observed_uuid,,}" != "${original_uuid,,}" ] ||
+           [ "$observed_type" != "kvm" ] || [ -z "$observed_name" ] ||
+           [[ "$observed_name" =~ ^one-[0-9]+$ ]] ||
+           ! kvm_verify_launch_policy "$original_xml" "" no; then
+            error_message "Original imported KVM domain is not an ordinary unmanaged domain; import refused"
+            exit 1
+        fi
+    elif [ "$original_presence" != "0" ] || [ "$history_seq" = "0" ] ||
+         [ "${original_uuid,,}" != "${assigned_uuid,,}" ] ||
+         ! kvm_domain_absence "$assigned_uuid" "$DOMAIN_ID"; then
+        error_message "Original imported domain or managed cold-restart identity unresolved"
+        exit 1
+    fi
+fi
 
 if [ -n "$expected_policy" ]; then
     # A confidential guest must not execute until its effective libvirt

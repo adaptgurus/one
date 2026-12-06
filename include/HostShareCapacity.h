@@ -93,15 +93,17 @@ struct HostShareCapacity
         encryption_template.get("MEMORY_ENCRYPTION", encryption_scalars);
         encryption_profile = memory_encryption::from_attributes(encryption_blocks,
                                                                  encryption_scalars);
-        std::string imported;
+        std::vector<const SingleAttribute*> imported;
+        std::vector<const VectorAttribute*> imported_vector;
         encryption_template.get("IMPORTED", imported);
+        encryption_template.get("IMPORTED", imported_vector);
         std::vector<const VectorAttribute*> raw;
         std::vector<const SingleAttribute*> raw_scalar;
         encryption_template.get("RAW", raw);
         encryption_template.get("RAW", raw_scalar);
         encryption_classified_standard =
             encryption_profile == memory_encryption::Profile::NONE &&
-            imported.empty() && raw.empty() && raw_scalar.empty();
+            imported.empty() && imported_vector.empty() && raw.empty() && raw_scalar.empty();
 
         if ((tmpl.get("MEMORY", mem) == false) ||
             (tmpl.get("CPU", fcpu) == false))

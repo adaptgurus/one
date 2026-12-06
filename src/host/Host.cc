@@ -439,6 +439,9 @@ string& Host::to_xml(string& xml) const
         encryption_standard.to_xml(standard_xml) <<
         encryption_sev.to_xml(sev_xml) <<
         encryption_sev_es.to_xml(sev_es_xml) <<
+        "<ENCRYPTION_LEDGER_STATUS>" <<
+            (encryption_ledger_quarantined ? "RECONCILIATION_REQUIRED" : "CONSISTENT") <<
+        "</ENCRYPTION_LEDGER_STATUS>" <<
         "<ENCRYPTION_SEV_FREE_CONTEXTS>" << available_encryption_contexts(memory_encryption::Profile::SEV) << "</ENCRYPTION_SEV_FREE_CONTEXTS>" <<
         "<ENCRYPTION_SEV_ES_FREE_CONTEXTS>" << available_encryption_contexts(memory_encryption::Profile::SEV_ES) << "</ENCRYPTION_SEV_ES_FREE_CONTEXTS>" <<
         "<ENCRYPTION_UNMANAGED_ACTIVE_DOMAINS>" << unmanaged_encryption_domains() << "</ENCRYPTION_UNMANAGED_ACTIVE_DOMAINS>" <<
@@ -462,6 +465,63 @@ string& Host::to_xml(string& xml) const
 
 /* ------------------------------------------------------------------------ */
 /* ------------------------------------------------------------------------ */
+
+// Parse exact canonical IDs; the generic ObjectCollection loader accepts
+// partial integers and deduplicates silently, which is unsuitable for a
+// durable confidentiality reservation ledger.
+static bool read_encryption_collection(const ObjectXML& object, const char* name,
+                                       ObjectCollection& collection, bool& present)
+{
+    vector<xmlNodePtr> roots;
+    object.get_nodes(string("/HOST/") + name, roots);
+    present = !roots.empty();
+    bool valid = roots.size() <= 1;
+    set<int> ids;
+    for (auto root : roots)
+    {
+        valid = valid && root->ns == nullptr && root->properties == nullptr;
+        for (auto child = root->children; child != nullptr; child = child->next)
+        {
+            if (child->type == XML_TEXT_NODE && xmlIsBlankNode(child))
+                continue;
+            if (child->type != XML_ELEMENT_NODE || child->ns != nullptr ||
+                    child->properties != nullptr || !xmlStrEqual(child->name, BAD_CAST "ID") ||
+                    child->children == nullptr || child->children->next != nullptr ||
+                    child->children->type != XML_TEXT_NODE)
+            {
+                valid = false;
+                continue;
+            }
+            const auto* value = child->children->content;
+            long long id = 0;
+            if (!value || !memory_encryption::bounded_decimal(
+                    reinterpret_cast<const char*>(value), 2147483647LL, id) ||
+                    !ids.insert(static_cast<int>(id)).second)
+                valid = false;
+        }
+    }
+    ObjectXML::free_nodes(roots);
+    collection.clear();
+    collection.add(ids);
+    return valid;
+}
+
+static bool read_encryption_ledger_status(const ObjectXML& object)
+{
+    vector<xmlNodePtr> nodes;
+    object.get_nodes("/HOST/ENCRYPTION_LEDGER_STATUS", nodes);
+    bool valid = nodes.empty(); // historical records predate the fence field
+    if (nodes.size() == 1)
+    {
+        auto node = nodes.front();
+        valid = node->ns == nullptr && node->properties == nullptr &&
+                node->children != nullptr && node->children->next == nullptr &&
+                node->children->type == XML_TEXT_NODE &&
+                xmlStrEqual(node->children->content, BAD_CAST "CONSISTENT");
+    }
+    ObjectXML::free_nodes(nodes);
+    return valid;
+}
 
 int Host::from_xml(const string& xml)
 {
@@ -522,23 +582,31 @@ int Host::from_xml(const string& xml)
     // ------------ VMS collection ---------------
     rc += vm_collection.from_xml(this, "/HOST/");
 
-    // Old records have no classification. A partial or unreadable ledger
-    // becomes wholly unknown; never infer that preexisting guests are plain.
-    encryption_standard.clear();
-    encryption_sev.clear();
-    encryption_sev_es.clear();
-    if (encryption_standard.from_xml(this, "/HOST/") != 0 ||
-        encryption_sev.from_xml(this, "/HOST/") != 0 ||
-        encryption_sev_es.from_xml(this, "/HOST/") != 0)
-    {
-        encryption_standard.clear();
-        encryption_sev.clear();
-        encryption_sev_es.clear();
-    }
-    // Only members of the authoritative VMS set can reserve capacity.
-    encryption_standard.del_not_present(vm_collection);
-    encryption_sev.del_not_present(vm_collection);
-    encryption_sev_es.del_not_present(vm_collection);
+    // An old host without any ledger is conservatively unclassified.
+    // A partially present, malformed or orphaned ledger is different:
+    // quarantine confidential admission and preserve recoverable IDs.
+    bool standard_present = false, sev_present = false, es_present = false;
+    bool assignments_present = false;
+    ObjectCollection exact_assignments("VMS");
+    const bool assignments_valid = read_encryption_collection(*this, "VMS",
+                                                               exact_assignments, assignments_present);
+    const bool standard_valid = read_encryption_collection(*this, "ENCRYPTION_STANDARD_VMS",
+                                                           encryption_standard, standard_present);
+    const bool sev_valid = read_encryption_collection(*this, "ENCRYPTION_SEV_VMS",
+                                                      encryption_sev, sev_present);
+    const bool es_valid = read_encryption_collection(*this, "ENCRYPTION_SEV_ES_VMS",
+                                                     encryption_sev_es, es_present);
+    const bool complete = standard_present && sev_present && es_present;
+    const bool legacy = !standard_present && !sev_present && !es_present;
+    encryption_ledger_quarantined = !read_encryption_ledger_status(*this) ||
+        !assignments_present || !assignments_valid ||
+        exact_assignments.get_collection() != vm_collection.get_collection() ||
+        !standard_valid || !sev_valid || !es_valid || (!legacy && !complete) ||
+        memory_encryption::reservation_has_orphans(vm_collection.get_collection(),
+            encryption_standard.get_collection(), encryption_sev.get_collection(),
+            encryption_sev_es.get_collection());
+    // Do not infer or erase an orphan on restart. A subsequent serialization
+    // persists the reconciliation fence even if malformed text was normalized.
 
     if (rc != 0)
     {
@@ -639,7 +707,17 @@ int Host::post_update_template(string& error, Template *_old_tmpl)
     for (const char* field : memory_encryption::HOST_OBSERVATION_FIELDS)
     {
         string observed;
-        const bool previous = _old_tmpl && _old_tmpl->get(field, observed);
+        std::vector<const SingleAttribute*> scalars;
+        std::vector<const VectorAttribute*> vectors;
+        const Template* previous_template = _old_tmpl;
+        if (previous_template)
+        {
+            previous_template->get(field, scalars);
+            previous_template->get(field, vectors);
+        }
+        const bool previous = scalars.size() == 1 && vectors.empty();
+        if (previous)
+            observed = scalars.front()->value();
         remove_template_attribute(field);
         if (previous)
         {
@@ -744,6 +822,20 @@ bool Host::test_encryption_capacity(memory_encryption::Profile profile, int vmid
     return true;
 }
 
+bool Host::reconcile_ordinary_encryption_reservation(int vmid, bool ordinary)
+{
+    if (encryption_ledger_quarantined || state != MONITORED ||
+            vmm_mad_name != "kvm" || !vm_collection.contains(vmid))
+        return false;
+    if (encryption_sev.contains(vmid) || encryption_sev_es.contains(vmid))
+        return false;
+    if (ordinary)
+        return encryption_standard.add(vmid) == 0;
+    // A contradictory current observation revokes the ordinary exemption.
+    // The reservation remains present and charges both legacy pools.
+    return encryption_standard.del(vmid) == 0;
+}
+
 long long Host::unmanaged_encryption_domains() const
 {
     using namespace memory_encryption;
@@ -753,8 +845,8 @@ long long Host::unmanaged_encryption_domains() const
             !exact_observation(*this, "MEMORY_ENCRYPTION_INVENTORY_STATUS", status) || status != "OK" ||
             !exact_observation(*this, "MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT", wild) ||
             !exact_observation(*this, "MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS", ids) ||
-            !get_template_attribute("MEMORY_ENCRYPTION_PROBED_AT", observed) ||
-            !get_template_attribute("MEMORY_ENCRYPTION_RECEIVED_AT", received) ||
+            !exact_observation_integer(*this, "MEMORY_ENCRYPTION_PROBED_AT", 253402300799LL, observed) ||
+            !exact_observation_integer(*this, "MEMORY_ENCRYPTION_RECEIVED_AT", 253402300799LL, received) ||
             !fresh_observation(observed, received, std::time(nullptr)))
         return -1;
     return unmanaged_active_domains(wild, ids, vm_collection.get_collection());
@@ -763,7 +855,7 @@ long long Host::unmanaged_encryption_domains() const
 long long Host::available_encryption_contexts(memory_encryption::Profile profile) const
 {
     using memory_encryption::Profile;
-    if (state != MONITORED ||
+    if (encryption_ledger_quarantined || state != MONITORED ||
             !memory_encryption::host_reports_profile(*this, profile, std::time(nullptr)))
         return -1;
 
@@ -772,7 +864,7 @@ long long Host::available_encryption_contexts(memory_encryption::Profile profile
                         "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
     long long limit = 0;
     const long long unmanaged = unmanaged_encryption_domains();
-    if (!get_template_attribute(field, limit) || unmanaged < 0)
+    if (!memory_encryption::exact_observation_integer(*this, field, 4294967295LL, limit) || unmanaged < 0)
         return -1;
     const long long used = memory_encryption::contexts_in_use(profile,
         vm_collection.get_collection(), encryption_standard.get_collection(),
@@ -811,11 +903,13 @@ int Host::add_capacity(HostShareCapacity &sr)
 
     if ( vm_collection.add(sr.vmid) == 0 )
     {
-        // Clear any orphan classification before publishing the new allocation.
-        encryption_standard.del(sr.vmid);
-        encryption_sev.del(sr.vmid);
-        encryption_sev_es.del(sr.vmid);
-        if (sr.encryption_profile == memory_encryption::Profile::SEV)
+        // An orphan is a durable accounting conflict. Preserve the evidence;
+        // do not silently convert it into a newly authorized reservation.
+        const bool orphan = encryption_standard.contains(sr.vmid) ||
+            encryption_sev.contains(sr.vmid) || encryption_sev_es.contains(sr.vmid);
+        if (orphan)
+            encryption_ledger_quarantined = true;
+        else if (sr.encryption_profile == memory_encryption::Profile::SEV)
             encryption_sev.add(sr.vmid);
         else if (sr.encryption_profile == memory_encryption::Profile::SEV_ES)
             encryption_sev_es.add(sr.vmid);

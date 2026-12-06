@@ -212,11 +212,22 @@ inline const char* capability_field(Profile profile)
 
 inline bool fresh_observation(long long observed, long long received, long long now)
 {
+    // Bound epoch seconds before subtraction/addition even for corrupt XML.
+    constexpr long long latest = 253402300799LL - MAX_OBSERVATION_AGE;
     return observed > 0 && received > 0 && now > 0 &&
+           observed <= latest && received <= latest && now <= latest &&
            observed <= now + MAX_CLOCK_SKEW && received <= now &&
            now - observed <= MAX_OBSERVATION_AGE &&
            now - received <= MAX_OBSERVATION_AGE &&
            observed <= received + MAX_CLOCK_SKEW;
+}
+
+template<typename Host>
+bool exact_observation_integer(const Host& host, const char* field,
+                               long long maximum, long long& result)
+{
+    std::string value;
+    return exact_observation(host, field, value) && bounded_decimal(value, maximum, result);
 }
 
 template<typename Host>
@@ -234,15 +245,15 @@ bool host_reports_profile(const Host& host, Profile profile, long long now)
     const char* capacity = profile == Profile::SEV ?
                            "MEMORY_ENCRYPTION_SEV_MAX_GUESTS" :
                            "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
-    return host.get_template_attribute("MEMORY_ENCRYPTION_PROBE_STATUS", status) &&
+    return exact_observation(host, "MEMORY_ENCRYPTION_PROBE_STATUS", status) &&
            status == "OK" &&
-           host.get_template_attribute("MEMORY_ENCRYPTION_RUNTIME_CHECK", runtime_check) &&
+           exact_observation(host, "MEMORY_ENCRYPTION_RUNTIME_CHECK", runtime_check) &&
            runtime_check == "V1" &&
-           host.get_template_attribute(field, capability) && capability == "YES" &&
-           host.get_template_attribute(capacity, maximum) &&
-           maximum > 0 && maximum <= 4294967295LL &&
-           host.get_template_attribute("MEMORY_ENCRYPTION_PROBED_AT", observed) &&
-           host.get_template_attribute("MEMORY_ENCRYPTION_RECEIVED_AT", received) &&
+           exact_observation(host, field, capability) && capability == "YES" &&
+           exact_observation_integer(host, capacity, 4294967295LL, maximum) &&
+           maximum > 0 &&
+           exact_observation_integer(host, "MEMORY_ENCRYPTION_PROBED_AT", 253402300799LL, observed) &&
+           exact_observation_integer(host, "MEMORY_ENCRYPTION_RECEIVED_AT", 253402300799LL, received) &&
            fresh_observation(observed, received, now);
 }
 
@@ -263,6 +274,17 @@ inline Profile reservation_profile(int id, const std::set<int>& standard,
 // maxGuests and maxESGuests describe independent hardware context pools.
 // Charge unclassified assignments against BOTH pools. Never count a legacy
 // assignment as known ordinary merely because its ledger entry is absent.
+// A persisted orphan is not evidence that the reservation was released.
+inline bool reservation_has_orphans(const std::set<int>& assigned,
+        const std::set<int>& standard, const std::set<int>& sev, const std::set<int>& sev_es)
+{
+    for (const auto* entries : {&standard, &sev, &sev_es})
+        for (int id : *entries)
+            if (assigned.count(id) == 0)
+                return true;
+    return false;
+}
+
 inline long long unclassified_reservations(const std::set<int>& assigned,
         const std::set<int>& standard, const std::set<int>& sev, const std::set<int>& sev_es)
 {

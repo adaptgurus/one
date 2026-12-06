@@ -476,6 +476,49 @@ function kvm_domain_absence {
     return 0
 }
 
+# Validate the finite native launch policy, not cryptographic attestation.
+# allow_raw is only for the historical ordinary deployment path; protected
+# launches and newly admitted imported domains cannot use QEMU overrides.
+function kvm_verify_launch_policy {
+    local xml="$1" expected="$2" allow_raw="${3:-no}" count direct value n
+    [ -n "$xml" ] && [ "${#xml}" -le 4194304 ] || return 1
+    [[ "$xml" != *'<!DOCTYPE'* ]] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain)' - 2>/dev/null) || return 1
+    [ "$count" = "1" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(//*[translate(local-name(),"ABCDEFGHIJKLMNOPQRSTUVWXYZ","abcdefghijklmnopqrstuvwxyz")="launchsecurity"])' - 2>/dev/null) || return 1
+    direct=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity)' - 2>/dev/null) || return 1
+    [ "$count" = "$direct" ] || return 1
+    if [ "$allow_raw" != "yes" ] || [ -n "$expected" ]; then
+        count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(//*[namespace-uri()="http://libvirt.org/schemas/domain/qemu/1.0"] | //@*[namespace-uri()="http://libvirt.org/schemas/domain/qemu/1.0"])' - 2>/dev/null) || return 1
+        [ "$count" = "0" ] || return 1
+    fi
+    if [ -z "$expected" ]; then
+        [ "$direct" = "0" ]
+        return
+    fi
+    [ "$expected" = "3" ] || [ "$expected" = "7" ] || return 1
+    [ "$direct" = "1" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/@*)' - 2>/dev/null) || return 1
+    [ "$count" = "1" ] || return 1
+    value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/@type)' - 2>/dev/null) || return 1
+    [ "$value" = "sev" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/*[not(self::policy or self::cbitpos or self::reducedPhysBits)] | /domain/launchSecurity/*/@* | /domain/launchSecurity/*/* | /domain/launchSecurity/text()[normalize-space(.)!=""])' - 2>/dev/null) || return 1
+    [ "$count" = "0" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
+    [ "$count" = "1" ] || return 1
+    value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
+    [[ "$value" =~ ^0[xX]0*$expected$ ]] || return 1
+    for n in cbitpos reducedPhysBits; do
+        count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath "count(/domain/launchSecurity/$n)" - 2>/dev/null) || return 1
+        [ "$count" = "0" ] && continue
+        [ "$count" = "1" ] || return 1
+        value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath "string(/domain/launchSecurity/$n)" - 2>/dev/null) || return 1
+        [[ "$value" =~ ^(0|[1-9][0-9]?)$ ]] && [ "$value" -le 63 ] || return 1
+    done
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/devices/graphics | /domain/devices/hostdev)' - 2>/dev/null) || return 1
+    [ "$count" = "0" ]
+}
+
 function contains {
     LIST=$1
     ELEMENT=$2

@@ -72,6 +72,13 @@ int main()
     assert(unmanaged_active_domains("0", "UNKNOWN", assigned) == -1);
     assert(memory_encryption::unclassified_reservations(assigned, standard, sev, sev_es) == 2);
 
+    assert(!memory_encryption::reservation_has_orphans(assigned, standard, sev, sev_es));
+    assert(memory_encryption::reservation_has_orphans(assigned, standard, std::set<int>{2,99}, sev_es));
+    long long parsed = 0;
+    assert(memory_encryption::bounded_decimal("2147483647", 2147483647LL, parsed));
+    assert(!memory_encryption::bounded_decimal("2147483648", 2147483647LL, parsed));
+    assert(!memory_encryption::bounded_decimal("7x", 2147483647LL, parsed));
+
     using memory_encryption::fresh_observation;
     assert(fresh_observation(1000, 1005, 1100));
     assert(!fresh_observation(1000, 1005, 2000));

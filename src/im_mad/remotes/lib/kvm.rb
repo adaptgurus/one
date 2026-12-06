@@ -26,6 +26,7 @@ require 'csv'
 
 require_relative 'process_list'
 require_relative 'domain'
+require_relative 'memory_encryption_capabilities'
 
 ENV['LANG'] = 'C'
 ENV['LC_ALL'] = 'C'
@@ -223,8 +224,15 @@ class Domain < BaseDomain
         @vm[:state]  = state
         @vm[:reason] = reason
 
-        # Get VM virsh dumpxml ONE metadata
+        # Get current VM configuration and native metadata. Only the
+        # live read may classify an ordinary legacy reservation.
+        @vm[:memory_observation_at] = Time.now.to_i
+        @vm[:memory_observation] = 'UNKNOWN'
         xml, _e, s = KVM.virsh(:dumpxml, @name)
+        if s.success? && @vm[:state] == 'RUNNING' &&
+                MemoryEncryptionCapabilities.ordinary_live_domain(xml, @vm[:name], @vm[:uuid])
+            @vm[:memory_observation] = 'ORDINARY'
+        end
 
         begin
             dkeys = [:system_datastore, :pci_devices]
@@ -255,7 +263,7 @@ class Domain < BaseDomain
         # A wild encrypted domain cannot be faithfully represented by the
         # ordinary import template below. Retain inventory, but never offer
         # a generated plaintext import template for it.
-        return '' unless REXML::XPath.match(doc, '/domain/launchSecurity').empty?
+        return '' unless MemoryEncryptionCapabilities.ordinary_live_domain(xml, @vm[:name], @vm[:uuid])
 
         name = REXML::XPath.first(doc, '/domain/name').text
         uuid = REXML::XPath.first(doc, '/domain/uuid').text

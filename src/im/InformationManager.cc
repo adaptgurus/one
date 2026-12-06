@@ -504,6 +504,37 @@ void InformationManager::_vm_state(unique_ptr<im_msg_t> msg)
             continue;
         }
 
+        // Reconcile only ordinary legacy assignments, never an encrypted
+        // reservation, with a current exact live-domain observation. Both
+        // locks follow the original VM -> host capacity update order.
+        string memory_observation, observed_text;
+        long long observed = 0;
+        const long long now = std::time(nullptr);
+        if (vm_tmpl->vector_value("MEMORY_OBSERVATION", memory_observation) == 0 &&
+            vm_tmpl->vector_value("MEMORY_OBSERVED_AT", observed_text) == 0 &&
+            memory_encryption::bounded_decimal(observed_text, 253402300799LL, observed) &&
+            observed > 0 && observed <= now && now - observed <= 120 &&
+            vm->is_history_open() && vm->get_running_stime() > 0 &&
+            observed >= vm->get_running_stime() &&
+            vm->get_state() == VirtualMachine::ACTIVE &&
+            vm->get_lcm_state() == VirtualMachine::RUNNING)
+        {
+            const auto* os = vm->get_template_attribute("OS");
+            HostShareCapacity sr;
+            vm->get_capacity(sr);
+            const bool ordinary = memory_observation == "ORDINARY" &&
+                state_str == "RUNNING" && sr.encryption_classified_standard &&
+                os && !deploy_id.empty() &&
+                one_util::icasecmp(os->vector_value("UUID"), deploy_id) &&
+                one_util::icasecmp(vm->get_deploy_id(), deploy_id);
+            if (auto host = hpool->get(msg->oid()))
+            {
+                if (host->reconcile_ordinary_encryption_reservation(id, ordinary) &&
+                        hpool->update(host.get()) != 0)
+                    vm->log("InM", Log::ERROR, "Native reservation reconciliation persistence failed");
+            }
+        }
+
         if (memory_encryption::requires_protection(*vm))
         {
             // Generic monitoring cannot replace the verified deployment UUID.

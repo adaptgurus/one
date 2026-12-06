@@ -73,6 +73,16 @@ class MemoryEncryptionCapabilitiesTest < Minitest::Test
         assert_equal 'NONE', result['MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS']
     end
 
+    def test_ordinary_live_domain_requires_exact_identity_and_no_launch_security
+        uuid = '12345678-1234-1234-1234-123456789abc'
+        raw = "<domain type='kvm' id='2'><name>one-7</name><uuid>#{uuid}</uuid></domain>"
+        assert MemoryEncryptionCapabilities.ordinary_live_domain(raw, 'one-7', uuid)
+        refute MemoryEncryptionCapabilities.ordinary_live_domain(raw, 'one-8', uuid)
+        refute MemoryEncryptionCapabilities.ordinary_live_domain(raw.sub(" id='2'", ''), 'one-7', uuid)
+        refute MemoryEncryptionCapabilities.ordinary_live_domain(raw.sub('</domain>', "<launchSecurity type='sev'/></domain>"), 'one-7', uuid)
+        refute MemoryEncryptionCapabilities.ordinary_live_domain(raw.sub('</domain>', "<uuid>#{uuid}</uuid></domain>"), 'one-7', uuid)
+    end
+
     def test_bad_tuple_and_bad_xml_are_fail_closed
         result = MemoryEncryptionCapabilities.parse(xml(20, 5).sub('pc-q35-9.0','pc-i440fx'), 123)
         assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']

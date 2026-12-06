@@ -251,6 +251,11 @@ public:
     long long available_encryption_contexts(memory_encryption::Profile profile) const;
     long long unmanaged_encryption_domains() const;
 
+    // Called by the original native monitor while the VM and host locks are
+    // held, after exact live ordinary evidence and generation validation.
+    // Never rewrite protected, overlapping or quarantined reservations.
+    bool reconcile_ordinary_encryption_reservation(int vmid, bool ordinary);
+
     bool add_pci(HostShareCapacity &sr);
 
     /**
@@ -265,12 +270,18 @@ public:
             const auto reserved = memory_encryption::reservation_profile(sr.vmid,
                 encryption_standard.get_collection(), encryption_sev.get_collection(),
                 encryption_sev_es.get_collection());
-            const long long extra = (reserved == memory_encryption::Profile::SEV ||
-                reserved == memory_encryption::Profile::SEV_ES) ?
+            const long long extra = !encryption_ledger_quarantined &&
+                (reserved == memory_encryption::Profile::SEV ||
+                 reserved == memory_encryption::Profile::SEV_ES) ?
                 memory_encryption::LEGACY_OVERHEAD_KIB : 0;
-            encryption_standard.del(sr.vmid);
-            encryption_sev.del(sr.vmid);
-            encryption_sev_es.del(sr.vmid);
+            if (!encryption_ledger_quarantined)
+            {
+                encryption_standard.del(sr.vmid);
+                encryption_sev.del(sr.vmid);
+                encryption_sev_es.del(sr.vmid);
+            }
+            // A corrupt historical ledger cannot prove that its overhead was
+            // originally charged. Retain ambiguous entries for reconciliation.
             host_share.del(sr, extra);
         }
         else
@@ -417,6 +428,9 @@ private:
     ObjectCollection encryption_standard{"ENCRYPTION_STANDARD_VMS"};
     ObjectCollection encryption_sev{"ENCRYPTION_SEV_VMS"};
     ObjectCollection encryption_sev_es{"ENCRYPTION_SEV_ES_VMS"};
+    // Sticky durable fence. Only an explicitly authorized reconciliation
+    // procedure may clear contradictory persisted accounting.
+    bool encryption_ledger_quarantined = false;
 
     /**
      *  Stores monitor information for the host

@@ -54,6 +54,39 @@ module MemoryEncryptionCapabilities
         result
     end
 
+    # An exact current ordinary-domain observation can reconcile only a
+    # legacy ordinary reservation. It is never used to authorize VMI,
+    # hardware attestation, boot completion or removal of encrypted context.
+    def self.ordinary_live_domain(xml, expected_name, expected_uuid)
+        return false if xml.empty? || xml.bytesize > 4_194_304 || xml.include?('<!DOCTYPE')
+        return false unless expected_uuid.to_s.match?(/\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/)
+        doc = REXML::Document.new(xml)
+        root = doc.root
+        return false unless root && root.name == 'domain' && root.namespace.empty? && root['type'] == 'kvm'
+        return false unless root['id'].to_s.match?(/\A[1-9][0-9]*\z/)
+        %w[name uuid].each do |key|
+            nodes = root.elements.to_a.select { |node| node.name.casecmp?(key) }
+            return false unless nodes.length == 1 && nodes.first.name == key && nodes.first.namespace.empty? &&
+                                nodes.first.attributes.empty? && nodes.first.elements.empty?
+        end
+        return false unless root.elements['name'].text == expected_name &&
+                            root.elements['uuid'].text.to_s.casecmp?(expected_uuid)
+        qemu = 'http://libvirt.org/schemas/domain/qemu/1.0'
+        nodes = [root]
+        root.each_recursive { |node| nodes << node if node.is_a?(REXML::Element) }
+        return false if nodes.length > 100_000
+        nodes.none? do |node|
+            override = false
+            node.attributes.each_attribute do |attr|
+                override ||= attr.prefix == 'qemu' || attr.namespace == qemu
+            end
+            node.name.casecmp?('launchSecurity') || node.namespace == qemu ||
+                node.prefix == 'qemu' || override
+        end
+    rescue StandardError
+        false
+    end
+
     def self.count(element)
         value = element&.text.to_s.strip
         return -1 unless value.match?(/\A[0-9]+\z/)
