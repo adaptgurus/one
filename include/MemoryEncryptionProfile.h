@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <ctime>
 #include <string>
+#include <set>
 #include <vector>
 
 // Only the exact native 7.4 KVM launch modes implemented by this driver.
@@ -93,6 +94,10 @@ bool has_encryption_attribute(const T& tmpl)
 
 // System-host probes run every 600 seconds by default. A bounded 900-second
 // validity window allows ordinary probe jitter but fails closed on stale data.
+// Native legacy driver baseline; a different memtune limit needs an
+// explicitly qualified profile rather than unaccounted host overhead.
+constexpr int LEGACY_OVERHEAD_MIB = 256;
+constexpr long long LEGACY_OVERHEAD_KIB = 1024LL * LEGACY_OVERHEAD_MIB;
 constexpr long long MAX_OBSERVATION_AGE = 900;
 constexpr long long MAX_CLOCK_SKEW = 30;
 
@@ -144,6 +149,47 @@ bool host_reports_profile(const Host& host, Profile profile, long long now)
            host.get_template_attribute("MEMORY_ENCRYPTION_PROBED_AT", observed) &&
            host.get_template_attribute("MEMORY_ENCRYPTION_RECEIVED_AT", received) &&
            fresh_observation(observed, received, now);
+}
+
+inline Profile reservation_profile(int id, const std::set<int>& standard,
+                                   const std::set<int>& sev, const std::set<int>& sev_es)
+{
+    const bool ordinary = standard.count(id) != 0;
+    const bool legacy = sev.count(id) != 0;
+    const bool encrypted_state = sev_es.count(id) != 0;
+    if (static_cast<int>(ordinary) + static_cast<int>(legacy) +
+            static_cast<int>(encrypted_state) != 1)
+        return Profile::INVALID;
+    if (ordinary)
+        return Profile::NONE;
+    return legacy ? Profile::SEV : Profile::SEV_ES;
+}
+
+// maxGuests and maxESGuests describe independent hardware context pools.
+// Charge unclassified assignments against BOTH pools. Never count a legacy
+// assignment as known ordinary merely because its ledger entry is absent.
+inline long long contexts_in_use(Profile profile, const std::set<int>& assigned,
+                                 const std::set<int>& standard,
+                                 const std::set<int>& sev,
+                                 const std::set<int>& sev_es)
+{
+    long long used = 0;
+    for (int id : assigned)
+    {
+        const auto reserved = reservation_profile(id, standard, sev, sev_es);
+        if (reserved == profile || reserved == Profile::INVALID)
+            ++used;
+    }
+    return used;
+}
+
+inline bool context_limit_allows(long long used, long long unmanaged,
+                                 long long limit, bool already_reserved)
+{
+    if (used < 0 || unmanaged < 0 || limit <= 0 || used > limit ||
+            unmanaged > limit - used)
+        return false;
+    return already_reserved || used + unmanaged < limit;
 }
 
 inline bool valid_for_driver(Profile profile, const std::string& driver)

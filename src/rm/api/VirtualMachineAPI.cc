@@ -4328,12 +4328,12 @@ bool VirtualMachineAPI::check_host(int hid,
         return false;
     }
 
-    if ( enforce )
+    if ( enforce || memory_encryption::requires_protection(sr.encryption_profile) )
     {
         test = host->test_capacity(sr, capacity_error, enforce);
     }
 
-    if (enforce && !test)
+    if (!test)
     {
         ostringstream oss;
 

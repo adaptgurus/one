@@ -92,7 +92,9 @@ void LifeCycleManager::trigger_deploy(int vid)
 
             if ( rc == -1)
             {
-                //The host has been deleted, move VM to FAILURE
+                // Host disappeared, capacity is exhausted, or durable
+                // reservation failed. Do not start a VM without admission.
+                vm->log("LCM", Log::ERROR, "Host capacity reservation failed");
                 trigger_prolog_failure(vid);
             }
             else

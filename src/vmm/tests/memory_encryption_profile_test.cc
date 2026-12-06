@@ -30,6 +30,27 @@ int main()
     assert(memory_encryption::lifecycle_unqualified(Profile::SEV_ES, "migrate", error));
     assert(memory_encryption::lifecycle_unqualified(Profile::INVALID, "restore", error));
 
+    using memory_encryption::reservation_profile;
+    using memory_encryption::contexts_in_use;
+    using memory_encryption::context_limit_allows;
+    const std::set<int> assigned{1, 2, 3, 4, 5};
+    const std::set<int> standard{1, 5};
+    const std::set<int> sev{2, 5};
+    const std::set<int> sev_es{3};
+    assert(reservation_profile(1, standard, sev, sev_es) == Profile::NONE);
+    assert(reservation_profile(2, standard, sev, sev_es) == Profile::SEV);
+    assert(reservation_profile(3, standard, sev, sev_es) == Profile::SEV_ES);
+    assert(reservation_profile(4, standard, sev, sev_es) == Profile::INVALID);
+    assert(reservation_profile(5, standard, sev, sev_es) == Profile::INVALID);
+    assert(contexts_in_use(Profile::SEV, assigned, standard, sev, sev_es) == 3);
+    assert(contexts_in_use(Profile::SEV_ES, assigned, standard, sev, sev_es) == 3);
+    assert(context_limit_allows(2, 0, 3, false));
+    assert(!context_limit_allows(3, 0, 3, false));
+    assert(context_limit_allows(3, 0, 3, true));
+    assert(!context_limit_allows(3, 1, 3, true));
+    assert(!context_limit_allows(0, 0, 0, false));
+    assert(!context_limit_allows(0, -1, 3, false));
+
     using memory_encryption::fresh_observation;
     assert(fresh_observation(1000, 1005, 1100));
     assert(!fresh_observation(1000, 1005, 2000));

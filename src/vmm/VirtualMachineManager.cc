@@ -2151,6 +2151,12 @@ void VirtualMachineManager::trigger_update_conf(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM configuration replacement";
+            goto error;
+        }
+
         if (!vm->hasHistory())
         {
             os << "update_conf_action, VM has no history";

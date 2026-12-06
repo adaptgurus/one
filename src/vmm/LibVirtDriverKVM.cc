@@ -532,6 +532,14 @@ int LibVirtDriver::validate_memory_encryption(const VirtualMachine* vm, const Ho
         return -1;
     }
 
+    int overhead = memory_encryption::LEGACY_OVERHEAD_MIB;
+    get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", overhead);
+    if (overhead != memory_encryption::LEGACY_OVERHEAD_MIB)
+    {
+        error = "Unqualified memory-encryption memory overhead";
+        return -1;
+    }
+
     string firmware, machine, arch, cpu, evc;
     get_attribute(vm, host, cluster, "OS", "FIRMWARE", firmware);
     get_attribute(vm, host, cluster, "OS", "MACHINE", machine);
@@ -828,6 +836,14 @@ int LibVirtDriver::deployment_description_kvm(
 
     string encryption_error;
     if (validate_memory_encryption(vm, host, cluster, encryption_error) != 0)
+    {
+        vm->log("VMM", Log::ERROR, encryption_error);
+        return -1;
+    }
+
+    if (memory_encryption::requires_protection(encryption_profile) &&
+        !host->test_encryption_capacity(encryption_profile, vm->get_oid(),
+                                        encryption_error, true))
     {
         vm->log("VMM", Log::ERROR, encryption_error);
         return -1;
@@ -2819,8 +2835,7 @@ int LibVirtDriver::deployment_description_kvm(
              << "</policy>" << endl
              << "\t</launchSecurity>" << endl;
 
-        int mem_tune_offset = 256;
-        get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", mem_tune_offset);
+        const int mem_tune_offset = memory_encryption::LEGACY_OVERHEAD_MIB;
 
         file << "\t<memtune>\n"
              << "\t\t<hard_limit unit='MiB'>"

@@ -154,9 +154,15 @@ public:
 
         if ( auto host = get(oid) )
         {
-            host->add_capacity(sr);
+            // get() owns the host lock across check, reservation and durable
+            // update. Refuse the confidential deploy on an uncertain write.
+            if (host->add_capacity(sr) != 0)
+                return -1;
 
-            update(host.get());
+            const int update_rc = update(host.get());
+            if (memory_encryption::requires_protection(sr.encryption_profile) &&
+                update_rc != 0)
+                return -1;
         }
         else
         {

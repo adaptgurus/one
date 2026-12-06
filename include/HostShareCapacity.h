@@ -19,6 +19,7 @@
 
 #include "Template.h"
 #include "Attribute.h"
+#include "MemoryEncryptionProfile.h"
 
 #include "VirtualMachine.h"
 
@@ -53,6 +54,9 @@ struct HostShareCapacity
 
     bool is_q35;
 
+    memory_encryption::Profile encryption_profile = memory_encryption::Profile::INVALID;
+    bool encryption_classified_standard = false;
+
     std::string vgpu_profile;
 
     std::vector<VectorAttribute *> pci;
@@ -80,6 +84,23 @@ struct HostShareCapacity
         is_q35 = false;
 
         vmid = vid;
+
+        const Template& encryption_template = tmpl;
+        std::vector<const VectorAttribute*> encryption_blocks;
+        std::vector<const SingleAttribute*> encryption_scalars;
+        encryption_template.get("MEMORY_ENCRYPTION", encryption_blocks);
+        encryption_template.get("MEMORY_ENCRYPTION", encryption_scalars);
+        encryption_profile = memory_encryption::from_attributes(encryption_blocks,
+                                                                 encryption_scalars);
+        std::string imported;
+        encryption_template.get("IMPORTED", imported);
+        std::vector<const VectorAttribute*> raw;
+        std::vector<const SingleAttribute*> raw_scalar;
+        encryption_template.get("RAW", raw);
+        encryption_template.get("RAW", raw_scalar);
+        encryption_classified_standard =
+            encryption_profile == memory_encryption::Profile::NONE &&
+            imported.empty() && raw.empty() && raw_scalar.empty();
 
         if ((tmpl.get("MEMORY", mem) == false) ||
             (tmpl.get("CPU", fcpu) == false))

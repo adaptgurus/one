@@ -422,6 +422,7 @@ string& Host::to_xml(string& xml) const
 
     ostringstream oss;
     string        vm_collection_xml;
+    string        standard_xml, sev_xml, sev_es_xml;
 
     oss <<
         "<HOST>"
@@ -435,6 +436,9 @@ string& Host::to_xml(string& xml) const
         "<CLUSTER>"       << cluster          << "</CLUSTER>"         <<
         host_share.to_xml(share_xml)  <<
         vm_collection.to_xml(vm_collection_xml) <<
+        encryption_standard.to_xml(standard_xml) <<
+        encryption_sev.to_xml(sev_xml) <<
+        encryption_sev_es.to_xml(sev_es_xml) <<
         obj_template->to_xml(template_xml) <<
         monitoring.to_xml();
 
@@ -511,6 +515,24 @@ int Host::from_xml(const string& xml)
 
     // ------------ VMS collection ---------------
     rc += vm_collection.from_xml(this, "/HOST/");
+
+    // Old records have no classification. A partial or unreadable ledger
+    // becomes wholly unknown; never infer that preexisting guests are plain.
+    encryption_standard.clear();
+    encryption_sev.clear();
+    encryption_sev_es.clear();
+    if (encryption_standard.from_xml(this, "/HOST/") != 0 ||
+        encryption_sev.from_xml(this, "/HOST/") != 0 ||
+        encryption_sev_es.from_xml(this, "/HOST/") != 0)
+    {
+        encryption_standard.clear();
+        encryption_sev.clear();
+        encryption_sev_es.clear();
+    }
+    // Only members of the authoritative VMS set can reserve capacity.
+    encryption_standard.del_not_present(vm_collection);
+    encryption_sev.del_not_present(vm_collection);
+    encryption_sev_es.del_not_present(vm_collection);
 
     if (rc != 0)
     {
@@ -682,13 +704,98 @@ bool Host::add_pci(HostShareCapacity &sr)
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void Host::add_capacity(HostShareCapacity &sr)
+bool Host::test_encryption_capacity(memory_encryption::Profile profile, int vmid,
+                                    std::string& error, bool require_existing) const
 {
+    using memory_encryption::Profile;
+    if (profile == Profile::NONE)
+        return true;
+
+    if (vmid < 0 || profile == Profile::INVALID || state != MONITORED ||
+            !memory_encryption::host_reports_profile(*this, profile, std::time(nullptr)))
+    {
+        error = "Invalid, unavailable or stale native encryption context capability";
+        return false;
+    }
+
+    const bool assigned = vm_collection.contains(vmid);
+    const auto& standard = encryption_standard.get_collection();
+    const auto& sev = encryption_sev.get_collection();
+    const auto& sev_es = encryption_sev_es.get_collection();
+    if ((require_existing && !assigned) ||
+        (assigned && memory_encryption::reservation_profile(vmid, standard, sev, sev_es) != profile))
+    {
+        error = "Native encryption context reservation is missing or inconsistent";
+        return false;
+    }
+
+    const char* field = profile == Profile::SEV ?
+                        "MEMORY_ENCRYPTION_SEV_MAX_GUESTS" :
+                        "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
+    long long limit = 0;
+    long long wild = 0;
+    long long zombie = 0;
+    if (!get_template_attribute(field, limit))
+    {
+        error = "Native encryption context limit unavailable";
+        return false;
+    }
+    // Unmanaged or unexpected native VM identities may hold either kind of
+    // context. Count them conservatively in both pools; no capacity is freed
+    // merely because a guest is powered off.
+    get_template_attribute("TOTAL_WILDS", wild);
+    get_template_attribute("TOTAL_ZOMBIES", zombie);
+    if (wild < 0 || zombie < 0 || wild > 4294967295LL || zombie > 4294967295LL)
+    {
+        error = "Invalid unmanaged domain accounting";
+        return false;
+    }
+    const long long used = memory_encryption::contexts_in_use(profile,
+        vm_collection.get_collection(), standard, sev, sev_es);
+
+    if (!memory_encryption::context_limit_allows(used, wild + zombie, limit, assigned))
+    {
+        error = "Native encryption context capacity exhausted";
+        return false;
+    }
+    return true;
+}
+
+/* -------------------------------------------------------------------------- */
+
+int Host::add_capacity(HostShareCapacity &sr)
+{
+    std::string error;
+    if (!test_encryption_capacity(sr.encryption_profile, sr.vmid, error))
+    {
+        NebulaLog::log("ONE", Log::ERROR, error);
+        return -1;
+    }
+
+    const bool protected_vm = memory_encryption::requires_protection(sr.encryption_profile);
+    const long long extra = protected_vm ? memory_encryption::LEGACY_OVERHEAD_KIB : 0;
+    if (protected_vm && !vm_collection.contains(sr.vmid) &&
+            !host_share.test(sr, error, true, extra))
+    {
+        NebulaLog::log("ONE", Log::ERROR, error);
+        return -1;
+    }
+
     get_hostcluster_attr("PCI_GPU_PROFILE", sr.vgpu_profile);
 
     if ( vm_collection.add(sr.vmid) == 0 )
     {
-        host_share.add(sr);
+        // Clear any orphan classification before publishing the new allocation.
+        encryption_standard.del(sr.vmid);
+        encryption_sev.del(sr.vmid);
+        encryption_sev_es.del(sr.vmid);
+        if (sr.encryption_profile == memory_encryption::Profile::SEV)
+            encryption_sev.add(sr.vmid);
+        else if (sr.encryption_profile == memory_encryption::Profile::SEV_ES)
+            encryption_sev_es.add(sr.vmid);
+        else if (sr.encryption_classified_standard)
+            encryption_standard.add(sr.vmid);
+        host_share.add(sr, extra);
     }
     else
     {
@@ -697,4 +804,5 @@ void Host::add_capacity(HostShareCapacity &sr)
 
         NebulaLog::log("ONE", Log::ERROR, oss);
     }
+    return 0;
 };

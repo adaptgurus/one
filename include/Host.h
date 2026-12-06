@@ -240,7 +240,12 @@ public:
      *    @param sr the capacity request of the VM
      *    @return 0 on success
      */
-    void add_capacity(HostShareCapacity &sr);
+    int add_capacity(HostShareCapacity &sr);
+
+    // Must be evaluated under the existing host object lock. An initial
+    // placement is a read-only check; add_capacity repeats it atomically.
+    bool test_encryption_capacity(memory_encryption::Profile profile, int vmid,
+                                  std::string& error, bool require_existing = false) const;
 
     bool add_pci(HostShareCapacity &sr);
 
@@ -253,7 +258,16 @@ public:
     {
         if ( vm_collection.del(sr.vmid) == 0 )
         {
-            host_share.del(sr);
+            const auto reserved = memory_encryption::reservation_profile(sr.vmid,
+                encryption_standard.get_collection(), encryption_sev.get_collection(),
+                encryption_sev_es.get_collection());
+            const long long extra = (reserved == memory_encryption::Profile::SEV ||
+                reserved == memory_encryption::Profile::SEV_ES) ?
+                memory_encryption::LEGACY_OVERHEAD_KIB : 0;
+            encryption_standard.del(sr.vmid);
+            encryption_sev.del(sr.vmid);
+            encryption_sev_es.del(sr.vmid);
+            host_share.del(sr, extra);
         }
         else
         {
@@ -287,7 +301,10 @@ public:
      */
     bool test_capacity(HostShareCapacity &sr, std::string& error, bool enforce)
     {
-        return host_share.test(sr, error, enforce);
+        const bool protected_vm = memory_encryption::requires_protection(sr.encryption_profile);
+        return test_encryption_capacity(sr.encryption_profile, sr.vmid, error) &&
+               host_share.test(sr, error, enforce || protected_vm,
+                   protected_vm ? memory_encryption::LEGACY_OVERHEAD_KIB : 0);
     }
 
     /**
@@ -390,6 +407,12 @@ private:
      *  Stores a collection with the VMs running in the host
      */
     ObjectCollection vm_collection;
+
+    // Controller-owned reservation classification, serialized in the same
+    // host record as VMS. Not editable through host template APIs.
+    ObjectCollection encryption_standard{"ENCRYPTION_STANDARD_VMS"};
+    ObjectCollection encryption_sev{"ENCRYPTION_SEV_VMS"};
+    ObjectCollection encryption_sev_es{"ENCRYPTION_SEV_ES_VMS"};
 
     /**
      *  Stores monitor information for the host

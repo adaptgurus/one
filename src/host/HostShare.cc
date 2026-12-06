@@ -336,10 +336,10 @@ bool HostShare::test_numa(HostShareCapacity &sr, string& error) const
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void HostShare::add(HostShareCapacity &sr)
+void HostShare::add(HostShareCapacity &sr, long long extra_mem)
 {
     cpu_usage  += sr.cpu;
-    mem_usage  += sr.mem;
+    mem_usage  += sr.mem + extra_mem;
 
     ds.add(sr);
 
@@ -352,10 +352,10 @@ void HostShare::add(HostShareCapacity &sr)
 
 /* -------------------------------------------------------------------------- */
 
-void HostShare::del(HostShareCapacity &sr)
+void HostShare::del(HostShareCapacity &sr, long long extra_mem)
 {
     cpu_usage  -= sr.cpu;
-    mem_usage  -= sr.mem;
+    mem_usage  -= sr.mem + extra_mem;
 
     ds.del(sr);
 
@@ -375,9 +375,10 @@ void HostShare::revert_pci(HostShareCapacity &sr)
 
 /* -------------------------------------------------------------------------- */
 
-bool HostShare::test(HostShareCapacity& sr, string& error, bool enforce) const
+bool HostShare::test(HostShareCapacity& sr, string& error, bool enforce,
+                     long long extra_mem) const
 {
-    if ( enforce && !test_compute(sr.cpu, sr.mem, error) )
+    if ( enforce && !test_compute(sr.cpu, sr.mem + extra_mem, error) )
     {
         return false;
     }
