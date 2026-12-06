@@ -4186,6 +4186,9 @@ int VirtualMachine::get_vmgroup(string& error)
         return 0;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*this, "VM group placement", error))
+        return -1;
+
     VectorAttribute * thegroup = vmgroups.begin()->release();
 
     VMGroupPool * vmgrouppool = Nebula::instance().get_vmgrouppool();

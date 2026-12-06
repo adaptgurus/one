@@ -533,8 +533,8 @@ int LibVirtDriver::validate_memory_encryption(const VirtualMachine* vm, const Ho
     }
 
     int overhead = memory_encryption::LEGACY_OVERHEAD_MIB;
-    get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", overhead);
-    if (overhead != memory_encryption::LEGACY_OVERHEAD_MIB)
+    if (get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", overhead) &&
+            overhead != memory_encryption::LEGACY_OVERHEAD_MIB)
     {
         error = "Unqualified memory-encryption memory overhead";
         return -1;
@@ -554,6 +554,12 @@ int LibVirtDriver::validate_memory_encryption(const VirtualMachine* vm, const Ho
             arch != "x86_64" || cpu != "host-passthrough" || !evc.empty())
     {
         error = "Memory encryption requires the observed x86_64/q35/UEFI/host-passthrough tuple without EVC override";
+        return -1;
+    }
+
+    if (vm->get_template_attribute("VMGROUP") != nullptr)
+    {
+        error = "Unqualified memory-encrypted VM group placement";
         return -1;
     }
 

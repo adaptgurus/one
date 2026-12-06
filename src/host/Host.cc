@@ -439,6 +439,8 @@ string& Host::to_xml(string& xml) const
         encryption_standard.to_xml(standard_xml) <<
         encryption_sev.to_xml(sev_xml) <<
         encryption_sev_es.to_xml(sev_es_xml) <<
+        "<ENCRYPTION_SEV_FREE_CONTEXTS>" << available_encryption_contexts(memory_encryption::Profile::SEV) << "</ENCRYPTION_SEV_FREE_CONTEXTS>" <<
+        "<ENCRYPTION_SEV_ES_FREE_CONTEXTS>" << available_encryption_contexts(memory_encryption::Profile::SEV_ES) << "</ENCRYPTION_SEV_ES_FREE_CONTEXTS>" <<
         obj_template->to_xml(template_xml) <<
         monitoring.to_xml();
 
@@ -729,6 +731,22 @@ bool Host::test_encryption_capacity(memory_encryption::Profile profile, int vmid
         return false;
     }
 
+    const long long available = available_encryption_contexts(profile);
+    if (available < 0 || (!assigned && available == 0))
+    {
+        error = "Native encryption context capacity unavailable or exhausted";
+        return false;
+    }
+    return true;
+}
+
+long long Host::available_encryption_contexts(memory_encryption::Profile profile) const
+{
+    using memory_encryption::Profile;
+    if (state != MONITORED ||
+            !memory_encryption::host_reports_profile(*this, profile, std::time(nullptr)))
+        return -1;
+
     const char* field = profile == Profile::SEV ?
                         "MEMORY_ENCRYPTION_SEV_MAX_GUESTS" :
                         "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
@@ -736,29 +754,17 @@ bool Host::test_encryption_capacity(memory_encryption::Profile profile, int vmid
     long long wild = 0;
     long long zombie = 0;
     if (!get_template_attribute(field, limit))
-    {
-        error = "Native encryption context limit unavailable";
-        return false;
-    }
-    // Unmanaged or unexpected native VM identities may hold either kind of
-    // context. Count them conservatively in both pools; no capacity is freed
-    // merely because a guest is powered off.
+        return -1;
     get_template_attribute("TOTAL_WILDS", wild);
     get_template_attribute("TOTAL_ZOMBIES", zombie);
     if (wild < 0 || zombie < 0 || wild > 4294967295LL || zombie > 4294967295LL)
-    {
-        error = "Invalid unmanaged domain accounting";
-        return false;
-    }
+        return -1;
     const long long used = memory_encryption::contexts_in_use(profile,
-        vm_collection.get_collection(), standard, sev, sev_es);
-
-    if (!memory_encryption::context_limit_allows(used, wild + zombie, limit, assigned))
-    {
-        error = "Native encryption context capacity exhausted";
-        return false;
-    }
-    return true;
+        vm_collection.get_collection(), encryption_standard.get_collection(),
+        encryption_sev.get_collection(), encryption_sev_es.get_collection());
+    if (!memory_encryption::context_limit_allows(used, wild + zombie, limit, true))
+        return -1;
+    return limit - used - wild - zombie;
 }
 
 /* -------------------------------------------------------------------------- */

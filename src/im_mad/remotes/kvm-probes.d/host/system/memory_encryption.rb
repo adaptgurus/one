@@ -45,7 +45,15 @@ begin
         'timeout', '--kill-after=2s', '15s', 'virsh', '-c', 'qemu:///system',
         'domcapabilities', '--virttype', 'kvm', '--arch', 'x86_64', '--machine', 'q35'
     )
-    result = MemoryEncryptionCapabilities.parse(xml, observed_at) if status.success?
+    if status.success?
+        result = MemoryEncryptionCapabilities.parse(xml, observed_at)
+        MemoryEncryptionCapabilities.apply_runtime_gate(
+            result,
+            MemoryEncryptionCapabilities.kernel_parameter('sev'),
+            MemoryEncryptionCapabilities.kernel_parameter('sev_es'),
+            File.chardev?('/dev/kvm') && File.chardev?('/dev/sev')
+        )
+    end
 rescue StandardError
     result = MemoryEncryptionCapabilities.unknown(observed_at)
 end

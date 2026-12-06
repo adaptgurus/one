@@ -41,6 +41,24 @@ class MemoryEncryptionCapabilitiesTest < Minitest::Test
         assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED']
     end
 
+    def test_runtime_gate_requires_kernel_enablement_and_devices
+        result = MemoryEncryptionCapabilities.parse(xml(20, 5), 123)
+        MemoryEncryptionCapabilities.apply_runtime_gate(result, true, false, true)
+        assert_equal 'V1', result['MEMORY_ENCRYPTION_RUNTIME_CHECK']
+        assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'NO', result['MEMORY_ENCRYPTION_SEV_ES']
+
+        result = MemoryEncryptionCapabilities.parse(xml(20, 5), 123)
+        MemoryEncryptionCapabilities.apply_runtime_gate(result, nil, true, true)
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV_ES']
+
+        result = MemoryEncryptionCapabilities.parse(xml(20, 5), 123)
+        MemoryEncryptionCapabilities.apply_runtime_gate(result, true, true, false)
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV_ES']
+    end
+
     def test_bad_tuple_and_bad_xml_are_fail_closed
         result = MemoryEncryptionCapabilities.parse(xml(20, 5).sub('pc-q35-9.0','pc-i440fx'), 123)
         assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']

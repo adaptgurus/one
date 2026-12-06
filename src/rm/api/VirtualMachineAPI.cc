@@ -4397,6 +4397,9 @@ Request::ErrorCode VirtualMachineAPI::vmgroup_add(int vid,
         return Request::NO_EXISTS;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "VM group placement", att.resp_msg))
+        return Request::ACTION;
+
     // Check the VM is not a member of VM Group
     if ( vm->get_template_attribute("VMGROUP") != nullptr )
     {

@@ -144,6 +144,8 @@
         <xs:element name="ENCRYPTION_STANDARD_VMS" type="IDS" minOccurs="0"/>
         <xs:element name="ENCRYPTION_SEV_VMS" type="IDS" minOccurs="0"/>
         <xs:element name="ENCRYPTION_SEV_ES_VMS" type="IDS" minOccurs="0"/>
+        <xs:element name="ENCRYPTION_SEV_FREE_CONTEXTS" type="xs:long" minOccurs="0"/>
+        <xs:element name="ENCRYPTION_SEV_ES_FREE_CONTEXTS" type="xs:long" minOccurs="0"/>
         <xs:element name="TEMPLATE" type="xs:anyType"/>
         <xs:element name="MONITORING">
           <xs:complexType>

@@ -41,6 +41,10 @@ void HostShareXML::init_attributes(ObjectXML * host)
 
     host->xpath<long long>(free_disk, "/HOST/HOST_SHARE/DATASTORES/FREE_DISK", 0);
     host->xpath<long long>(running_vms, "/HOST/HOST_SHARE/RUNNING_VMS", 0);
+    host->xpath<long long>(sev_free_contexts, "/HOST/ENCRYPTION_SEV_FREE_CONTEXTS", -1);
+    host->xpath<long long>(sev_es_free_contexts, "/HOST/ENCRYPTION_SEV_ES_FREE_CONTEXTS", -1);
+    host->xpath<long long>(encryption_observed, "/HOST/TEMPLATE/MEMORY_ENCRYPTION_PROBED_AT", 0);
+    host->xpath<long long>(encryption_received, "/HOST/TEMPLATE/MEMORY_ENCRYPTION_RECEIVED_AT", 0);
 
     //-------------------- HostShare Datastores ------------------------------
     std::vector<int> ds_ids;
@@ -91,7 +95,22 @@ bool HostShareXML::test_capacity(HostShareCapacity &sr,
     bool pci_fit  = pci.test(sr.pci);
     bool numa_fit = numa.test(sr);
     bool cpu_fit  = (max_cpu  - cpu_usage ) >= sr.cpu;
-    bool mem_fit  = (max_mem  - mem_usage ) >= sr.mem;
+    const auto profile = sr.encryption_profile;
+    const bool protected_vm = memory_encryption::requires_protection(profile);
+    if (protected_vm)
+    {
+        const long long available = profile == memory_encryption::Profile::SEV ? sev_free_contexts :
+            profile == memory_encryption::Profile::SEV_ES ? sev_es_free_contexts : -1;
+        if (available <= 0 || available > 4294967295LL ||
+            !memory_encryption::fresh_observation(encryption_observed, encryption_received, std::time(nullptr)))
+        {
+            ft = SchedulerFailure::HOST_REQUIREMENTS;
+            error = "No fresh compatible native encryption context available";
+            return false;
+        }
+    }
+    const long long needed = sr.mem + (protected_vm ? memory_encryption::LEGACY_OVERHEAD_KIB : 0);
+    bool mem_fit  = (max_mem  - mem_usage ) >= needed;
 
     bool fits = cpu_fit && mem_fit && numa_fit && pci_fit;
 
@@ -110,7 +129,7 @@ bool HostShareXML::test_capacity(HostShareCapacity &sr,
     else if (!mem_fit)
     {
         ft = SchedulerFailure::HOST_MEMORY;
-        oss << "Not enough memory: " << sr.mem << "/" << max_mem  - mem_usage;
+        oss << "Not enough memory: " << needed << "/" << max_mem  - mem_usage;
     }
     else if (!numa_fit)
     {

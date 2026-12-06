@@ -83,6 +83,16 @@ bool lifecycle_unqualified(const VM& vm, const std::string& operation,
 }
 
 template<typename T>
+Profile from_template(const T& tmpl)
+{
+    std::vector<const VectorAttribute*> blocks;
+    std::vector<const SingleAttribute*> scalars;
+    tmpl.get("MEMORY_ENCRYPTION", blocks);
+    tmpl.get("MEMORY_ENCRYPTION", scalars);
+    return from_attributes(blocks, scalars);
+}
+
+template<typename T>
 bool has_encryption_attribute(const T& tmpl)
 {
     std::vector<const VectorAttribute*> blocks;
@@ -103,6 +113,7 @@ constexpr long long MAX_CLOCK_SKEW = 30;
 
 constexpr const char* HOST_OBSERVATION_FIELDS[] = {
     "MEMORY_ENCRYPTION", "MEMORY_ENCRYPTION_PROBE_STATUS",
+    "MEMORY_ENCRYPTION_RUNTIME_CHECK",
     "MEMORY_ENCRYPTION_SEV", "MEMORY_ENCRYPTION_SEV_ES",
     "MEMORY_ENCRYPTION_SEV_SNP_DETECTED", "MEMORY_ENCRYPTION_TDX_DETECTED",
     "MEMORY_ENCRYPTION_SEV_MAX_GUESTS", "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS",
@@ -135,6 +146,7 @@ bool host_reports_profile(const Host& host, Profile profile, long long now)
         return false;
     std::string status;
     std::string capability;
+    std::string runtime_check;
     long long observed = 0;
     long long received = 0;
     long long maximum = 0;
@@ -143,6 +155,8 @@ bool host_reports_profile(const Host& host, Profile profile, long long now)
                            "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
     return host.get_template_attribute("MEMORY_ENCRYPTION_PROBE_STATUS", status) &&
            status == "OK" &&
+           host.get_template_attribute("MEMORY_ENCRYPTION_RUNTIME_CHECK", runtime_check) &&
+           runtime_check == "V1" &&
            host.get_template_attribute(field, capability) && capability == "YES" &&
            host.get_template_attribute(capacity, maximum) &&
            maximum > 0 && maximum <= 4294967295LL &&

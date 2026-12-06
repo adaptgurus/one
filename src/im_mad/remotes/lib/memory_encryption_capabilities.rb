@@ -9,6 +9,7 @@ module MemoryEncryptionCapabilities
         {
             'MEMORY_ENCRYPTION' => 'NONE',
             'MEMORY_ENCRYPTION_PROBE_STATUS' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_RUNTIME_CHECK' => 'UNKNOWN',
             'MEMORY_ENCRYPTION_SEV' => 'UNKNOWN',
             'MEMORY_ENCRYPTION_SEV_ES' => 'UNKNOWN',
             'MEMORY_ENCRYPTION_SEV_SNP_DETECTED' => 'UNKNOWN',
@@ -33,6 +34,37 @@ module MemoryEncryptionCapabilities
         return 'UNKNOWN' unless tuple && count >= 0
 
         count.positive? ? 'YES' : 'NO'
+    end
+
+    # domcapabilities can report hardware limits even if the kernel has not
+    # enabled the corresponding mode. Never treat those limits as launch readiness.
+    def self.apply_runtime_gate(result, sev, sev_es, devices_present)
+        result['MEMORY_ENCRYPTION_RUNTIME_CHECK'] = 'V1'
+        {'MEMORY_ENCRYPTION_SEV' => sev,
+         'MEMORY_ENCRYPTION_SEV_ES' => sev_es}.each do |field, enabled|
+            next unless result[field] == 'YES'
+
+            enabled = false if field == 'MEMORY_ENCRYPTION_SEV_ES' && sev == false
+            enabled = nil if field == 'MEMORY_ENCRYPTION_SEV_ES' && sev.nil?
+            result[field] = if !devices_present || enabled.nil?
+                                'UNKNOWN'
+                            elsif enabled == false
+                                'NO'
+                            else
+                                'YES'
+                            end
+        end
+        result
+    end
+
+    def self.kernel_parameter(name)
+        value = File.read("/sys/module/kvm_amd/parameters/#{name}").strip.downcase
+        return true if %w[y yes 1].include?(value)
+        return false if %w[n no 0].include?(value)
+
+        nil
+    rescue SystemCallError, IOError
+        nil
     end
 
     def self.parse(xml, observed_at)

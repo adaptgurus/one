@@ -247,6 +247,9 @@ public:
     bool test_encryption_capacity(memory_encryption::Profile profile, int vmid,
                                   std::string& error, bool require_existing = false) const;
 
+    // Derived snapshot only; allocation remains authoritative under the host lock.
+    long long available_encryption_contexts(memory_encryption::Profile profile) const;
+
     bool add_pci(HostShareCapacity &sr);
 
     /**

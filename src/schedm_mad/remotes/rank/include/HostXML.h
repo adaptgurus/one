@@ -56,6 +56,14 @@ public:
     {
         cpu_usage  += sr.cpu;
         mem_usage  += sr.mem;
+        if (memory_encryption::requires_protection(sr.encryption_profile))
+        {
+            mem_usage += memory_encryption::LEGACY_OVERHEAD_KIB;
+            if (sr.encryption_profile == memory_encryption::Profile::SEV)
+                --sev_free_contexts;
+            else if (sr.encryption_profile == memory_encryption::Profile::SEV_ES)
+                --sev_es_free_contexts;
+        }
 
         //Empty vGPU profile - can be used to check profile availability
         pci.add(sr);
@@ -76,6 +84,9 @@ public:
     {
         cpu_usage  -= sr.cpu;
         mem_usage  -= sr.mem;
+        // Keep context credit conservative until the next authoritative host snapshot.
+        if (memory_encryption::requires_protection(sr.encryption_profile))
+            mem_usage -= memory_encryption::LEGACY_OVERHEAD_KIB;
 
         running_vms--;
     };
@@ -122,6 +133,10 @@ private:
     long long max_cpu = 0;
 
     long long running_vms = 0;
+    long long sev_free_contexts = -1;
+    long long sev_es_free_contexts = -1;
+    long long encryption_observed = 0;
+    long long encryption_received = 0;
 
     // PCI devices
     HostSharePCI pci;
