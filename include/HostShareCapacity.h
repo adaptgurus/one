@@ -82,6 +82,7 @@ struct HostShareCapacity
         vgpu_profile = "";
 
         is_q35 = false;
+        topology = nullptr;
 
         vmid = vid;
 

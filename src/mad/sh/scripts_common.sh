@@ -436,6 +436,46 @@ function force_shutdown {
     fi
 }
 
+# KVM domain lookup: 0 exact identity absent, 1 present,
+# 2 inventory/identity unavailable or inconsistent.
+# Do not infer absence from a failed dominfo command.
+function kvm_domain_absence {
+    local identifier="$1" expected_name="$2" inventory names actual_name
+    [ -n "$identifier" ] || return 2
+    if [[ "$identifier" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+        inventory=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --uuid) || return 2
+        local found=0 item
+        while IFS= read -r item; do
+            [ "${item,,}" = "${identifier,,}" ] && found=1
+        done <<< "$inventory"
+        if [ -n "$expected_name" ]; then
+            names=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --name) || return 2
+            if [ "$found" -eq 0 ]; then
+                while IFS= read -r item; do
+                    [ "$item" = "$expected_name" ] && return 2
+                done <<< "$names"
+                return 0
+            fi
+            actual_name=$(virsh --connect "$LIBVIRT_URI" --readonly domname "$identifier") || return 2
+            [ "$actual_name" = "$expected_name" ] || return 2
+        fi
+        [ "$found" -eq 0 ] && return 0
+        return 1
+    fi
+    [ -z "$expected_name" ] || return 2
+    # A reusable numeric runtime ID cannot prove domain absence.
+    if [[ "$identifier" =~ ^[0-9]+$ ]]; then
+        virsh --connect "$LIBVIRT_URI" --readonly dominfo "$identifier" >/dev/null 2>&1 && return 1
+        return 2
+    fi
+    names=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --name) || return 2
+    local item
+    while IFS= read -r item; do
+        [ "$item" = "$identifier" ] && return 1
+    done <<< "$names"
+    return 0
+}
+
 function contains {
     LIST=$1
     ELEMENT=$2

@@ -25,6 +25,7 @@
 #include "VirtualMachinePool.h"
 #include "VirtualNetworkPool.h"
 #include "Request.h"
+#include "MemoryEncryptionProfile.h"
 
 using namespace std;
 
@@ -533,6 +534,22 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
         else if (vm->get_state() == VirtualMachine::SUSPENDED ||
                  vm->get_state() == VirtualMachine::POWEROFF)
         {
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // Revalidate physical absence on the original host before
+                // storage cleanup and host reservation release.
+                vm->set_state(VirtualMachine::ACTIVE);
+                vm->set_state(VirtualMachine::SHUTDOWN);
+                vm->set_action(VMActions::TERMINATE_ACTION, uid, gid, req_id);
+                vm->set_resched(false);
+                vmpool->update_history(vm.get());
+                vmpool->update(vm.get());
+                vm.reset();
+                Quotas::vm_add(uid, gid, &quota_tmpl);
+                vmm->trigger_shutdown(vid);
+                return;
+            }
+
             vm->set_state(VirtualMachine::ACTIVE);
             vm->set_state(VirtualMachine::EPILOG);
 
@@ -659,6 +676,22 @@ void LifeCycleManager::trigger_undeploy(int vid, bool hard,
             vm->get_template_attribute("CPU", cpu);
 
             vm->get_quota_template(quota_tmpl, false, true);
+
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // Same-site cold undeploy is a positive path to retire the
+                // original reservation and return to native placement.
+                vm->set_state(VirtualMachine::ACTIVE);
+                vm->set_state(VirtualMachine::SHUTDOWN_UNDEPLOY);
+                vm->set_action(VMActions::UNDEPLOY_ACTION, uid, gid, req_id);
+                vm->set_resched(false);
+                vmpool->update_history(vm.get());
+                vmpool->update(vm.get());
+                vm.reset();
+                Quotas::vm_add(quota_uid, quota_gid, &quota_tmpl);
+                vmm->trigger_shutdown(vid);
+                return;
+            }
 
             vm->set_state(VirtualMachine::ACTIVE);
             vm->set_state(VirtualMachine::EPILOG_UNDEPLOY);
@@ -849,6 +882,24 @@ void LifeCycleManager::trigger_restart(int vid, const RequestAttributes& ra)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            std::string error;
+            auto profile = memory_encryption::from_vm(*vm);
+            if (profile == memory_encryption::Profile::INVALID ||
+                vm->get_state() != VirtualMachine::POWEROFF || !vm->hasHistory())
+            {
+                vm->log("LCM", Log::ERROR, "Unresolved protected restart rejected at effect boundary");
+                return;
+            }
+            auto host = hpool->get_ro(vm->get_hid());
+            if (!host || !host->test_encryption_capacity(profile, vid, error, true))
+            {
+                vm->log("LCM", Log::ERROR, "Protected restart lacks its durable host reservation");
+                return;
+            }
+        }
+
         if (vm->get_state() == VirtualMachine::ACTIVE &&
             vm->get_lcm_state() == VirtualMachine::UNKNOWN)
         {
@@ -911,6 +962,12 @@ void LifeCycleManager::trigger_delete(int vid, const RequestAttributes& ra)
             {
                 vm->log("LCM", Log::ERROR, "clean_action, VM in a wrong state.");
 
+                return;
+            }
+
+            if (memory_encryption::requires_protection(*vm))
+            {
+                vm->log("LCM", Log::ERROR, "Protected cleanup requires verified termination");
                 return;
             }
 

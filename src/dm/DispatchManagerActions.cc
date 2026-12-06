@@ -366,6 +366,11 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
                 case VirtualMachine::PROLOG_RESUME_FAILURE:
                 case VirtualMachine::PROLOG_UNDEPLOY_FAILURE:
                 case VirtualMachine::PROLOG_MIGRATE_UNKNOWN_FAILURE:
+                    if (memory_encryption::requires_protection(*vm))
+                    {
+                        error_str = "Protected VM failure requires reconciled containment before deletion";
+                        return -2;
+                    }
                     lcm->trigger_delete(vid, ra);
                     break;
 
@@ -1039,6 +1044,23 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
 
     oss << "Deleting VM " << vm->get_oid();
     NebulaLog::log("DiM", Log::DEBUG, oss);
+
+    if (memory_encryption::requires_protection(*vm))
+    {
+        if (vm->get_state() == VirtualMachine::ACTIVE ||
+            vm->get_state() == VirtualMachine::SUSPENDED)
+        {
+            error = "Protected VM requires verified shutdown/termination before capacity release";
+            return -2;
+        }
+        if (vm->get_state() == VirtualMachine::POWEROFF)
+        {
+            // The ordinary force-delete path releases capacity immediately.
+            // Use original termination instead; it rechecks domain absence.
+            lcm->trigger_shutdown(vid, false, ra);
+            return 0;
+        }
+    }
 
     switch (vm->get_state())
     {

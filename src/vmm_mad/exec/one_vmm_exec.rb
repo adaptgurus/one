@@ -156,6 +156,24 @@ class VmmAction
             info << @data["#{@main_action}_info".to_sym]
         end
 
+        # Preserve deploy_info as a UUID for the existing VNM post hook.
+        # Correlate the final controller response only, after all steps finish.
+        if [:deploy, :shutdown, :cancel].include?(@main_action) &&
+           @xml_data.elements['VM/TEMPLATE/MEMORY_ENCRYPTION']
+            records = @xml_data.get_elements('VM/HISTORY_RECORDS/HISTORY')
+            history = records.last
+            seq = history && history.elements['SEQ']&.text
+            hid = history && history.elements['HID']&.text
+            stime = history && history.elements['STIME']&.text
+            if seq && hid && stime && seq.match?(/\A(?:0|[1-9][0-9]*)\z/) &&
+               hid.match?(/\A(?:0|[1-9][0-9]*)\z/) && stime.match?(/\A[1-9][0-9]*\z/)
+                info = "CCV1:#{seq}:#{hid}:#{stime} #{info}"
+            else
+                result = DriverExecHelper::RESULT[:failure]
+                info = 'Protected deploy generation unavailable'
+            end
+        end
+
         @vmm.send_message(VirtualMachineDriver::ACTION[@main_action],
                           result, @id, info)
     end
@@ -273,6 +291,30 @@ class VmmAction
             else
                 result = DriverExecHelper.const_get(:RESULT)[:failure]
                 info   = "No driver in #{step[:action]}"
+            end
+
+            # Candidate remote scripts must establish their own evidence.
+            # The Ruby execution wrapper cannot manufacture a success marker.
+            if step[:driver] == :vmm && step[:action] == @main_action &&
+               !DriverExecHelper.failed?(result) &&
+               @xml_data.elements['VM/TEMPLATE/MEMORY_ENCRYPTION']
+                case @main_action
+                when :deploy
+                    match = info.strip.lines.last.to_s.strip.match(/\A([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}) CCV1_LAUNCH\z/)
+                    if match
+                        info = match[1] # VNM still receives the original UUID
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'Protected launch acknowledgement unavailable'
+                    end
+                when :shutdown, :cancel
+                    if info.strip.lines.last&.strip == 'CCV1_ABSENT'
+                        info = 'CCV1_ABSENT'
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'Protected domain absence acknowledgement unavailable'
+                    end
+                end
             end
 
             # Save the step info
@@ -397,9 +439,8 @@ class ExecDriver < VirtualMachineDriver
         # ----------------------------------------------------------------------
         local_dfile = action.data[:local_dfile]
 
-        if !local_dfile || File.empty?(local_dfile)
-            send_message(ACTION[:deploy], RESULT[:failure], id,
-                         "Cannot open deployment file #{local_dfile}")
+        if !local_dfile || !File.file?(local_dfile) || File.empty?(local_dfile)
+            action.run([], 'Cannot open deployment file')
             return
         end
 
@@ -1519,13 +1560,26 @@ class ExecDriver < VirtualMachineDriver
 
     def destroy(id, drv_message, signal)
         action = VmmAction.new(self, id, signal, drv_message)
+        parameters = [:deploy_id, :host]
+        record = decode(drv_message)
+        if @hypervisor == 'kvm' && record.elements['VM/TEMPLATE/MEMORY_ENCRYPTION']
+            uuid = record.elements['VM/TEMPLATE/OS/UUID']&.text
+            if !uuid || !uuid.match?(/\A[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z/) ||
+               !id.to_s.match?(/\A(?:0|[1-9][0-9]*)\z/)
+                action.run([], 'Protected shutdown identity unavailable')
+                return
+            end
+            # Use native configured UUID even after a lost deploy acknowledgement.
+            action.data[:deploy_id] = uuid
+            parameters += ['CCV1', "one-#{id}"]
+        end
 
         steps = [
             # Shutdown the Virtual Machine
             {
                 :driver     => :vmm,
                 :action     => signal,
-                :parameters => [:deploy_id, :host]
+                :parameters => parameters
             },
             # Execute networking clean up operations
             {

@@ -482,6 +482,14 @@ public:
         return (previous_history!=0);
     };
 
+    std::string confidential_launch_generation() const
+    {
+        if (!history || history->seq < 0 || history->hid < 0 || history->stime <= 0)
+            return "";
+        return "CCV1:" + std::to_string(history->seq) + ":" +
+               std::to_string(history->hid) + ":" + std::to_string(history->stime);
+    }
+
     bool is_history_open() const
     {
         return (history != 0) && (history->etime == 0);

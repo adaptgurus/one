@@ -21,6 +21,8 @@
 #include "LifeCycleManager.h"
 #include "Nebula.h"
 #include "NebulaLog.h"
+#include "MemoryEncryptionProfile.h"
+#include "NebulaUtil.h"
 
 using namespace std;
 
@@ -129,6 +131,55 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
         return;
     }
 
+    // The ordinary driver protocol is unchanged. A protected completion
+    // must name the current placement and the exact native VM UUID.
+    {
+        auto vm = vmpool->get(id);
+        if (!vm)
+            return;
+        if (memory_encryption::requires_protection(*vm))
+        {
+            istringstream input(msg->payload());
+            string generation, deploy_id, trailing;
+            input >> generation;
+            const auto state = vm->get_lcm_state();
+            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+                (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
+                 state != VirtualMachine::BOOT_UNDEPLOY))
+            {
+                vm->log("VMM", Log::ERROR, "Ignored unmatched protected deploy result");
+                return;
+            }
+            auto lcm = Nebula::instance().get_lcm();
+            if (msg->status() != "SUCCESS")
+            {
+                log_error(vm.get(), "", "Protected deployment failed or outcome unknown");
+                vm.reset();
+                lcm->trigger_deploy_failure(id);
+                return;
+            }
+            input >> deploy_id;
+            const auto* os = vm->get_template_attribute("OS");
+            if (!os || deploy_id.empty() || (input >> trailing) ||
+                !one_util::icasecmp(os->vector_value("UUID"), deploy_id))
+            {
+                log_error(vm.get(), "", "Protected deployment UUID acknowledgement mismatch");
+                vm.reset();
+                lcm->trigger_deploy_failure(id);
+                return;
+            }
+            vm->set_deploy_id(deploy_id);
+            if (vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected deployment acknowledgement could not be persisted");
+                return;
+            }
+            vm.reset();
+            lcm->trigger_deploy_verified(id, generation);
+            return;
+        }
+    }
+
     void (LifeCycleManager::*action)(int) = &LifeCycleManager::trigger_deploy_success;
 
     if (msg->status() == "SUCCESS")
@@ -177,6 +228,35 @@ void VirtualMachineManager::_shutdown(unique_ptr<vm_msg_t> msg)
     if (!check_vm_state(id, msg.get()))
     {
         return;
+    }
+
+    {
+        auto vm = vmpool->get_ro(id);
+        if (!vm)
+            return;
+        if (memory_encryption::requires_protection(*vm))
+        {
+            istringstream input(msg->payload());
+            string generation, evidence, trailing;
+            input >> generation;
+            const auto state = vm->get_lcm_state();
+            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+                (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
+                 state != VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("VMM", Log::ERROR, "Ignored unmatched protected shutdown result");
+                return;
+            }
+            input >> evidence;
+            const bool verified = msg->status() == "SUCCESS" &&
+                                  evidence == "CCV1_ABSENT" && !(input >> trailing);
+            vm.reset();
+            if (verified)
+                lcm->trigger_shutdown_verified(id, generation);
+            else
+                lcm->trigger_shutdown_failure(id);
+            return;
+        }
     }
 
     if (msg->status() == "SUCCESS")
@@ -257,6 +337,35 @@ void VirtualMachineManager::_cancel(unique_ptr<vm_msg_t> msg)
     if (!check_vm_state(id, msg.get()))
     {
         return;
+    }
+
+    {
+        auto vm = vmpool->get_ro(id);
+        if (!vm)
+            return;
+        if (memory_encryption::requires_protection(*vm))
+        {
+            istringstream input(msg->payload());
+            string generation, evidence, trailing;
+            input >> generation;
+            const auto state = vm->get_lcm_state();
+            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+                (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
+                 state != VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("VMM", Log::ERROR, "Ignored unmatched protected shutdown result");
+                return;
+            }
+            input >> evidence;
+            const bool verified = msg->status() == "SUCCESS" &&
+                                  evidence == "CCV1_ABSENT" && !(input >> trailing);
+            vm.reset();
+            if (verified)
+                lcm->trigger_shutdown_verified(id, generation);
+            else
+                lcm->trigger_shutdown_failure(id);
+            return;
+        }
     }
 
     if (msg->status() == "SUCCESS")

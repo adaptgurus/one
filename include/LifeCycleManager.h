@@ -91,9 +91,11 @@ public:
     void trigger_save_failure(int vid);
 
     void trigger_deploy_success(int vid);
+    void trigger_deploy_verified(int vid, const std::string& generation);
     void trigger_deploy_failure(int vid);
 
     void trigger_shutdown_success(int vid);
+    void trigger_shutdown_verified(int vid, const std::string& generation);
     void trigger_shutdown_failure(int vid);
 
     void trigger_monitor_suspend(int vid);

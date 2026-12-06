@@ -20,23 +20,30 @@ source $(dirname $0)/../../etc/vmm/kvm/kvmrc
 source $(dirname $0)/../../scripts_common.sh
 
 deploy_id=$1
+expected_name=""
+if [ "$3" = "CCV1" ]; then
+    expected_name="$4"
+    [[ "$expected_name" =~ ^one-[0-9]+$ ]] || exit 1
+fi
 
 TIMEOUT=60
 
 function destroy_and_monitor
 {
+    kvm_domain_absence "$deploy_id" "$expected_name"
+    local presence=$?
+    [ "$presence" -eq 0 ] && return 0
+    [ "$presence" -eq 1 ] || return 1
+
     # Get datastore path to get vm.xml
     DATASTORE="$(/var/tmp/one/vgpu "DATASTORE" "$deploy_id")"
 
-    virsh --connect $LIBVIRT_URI --readonly dominfo $deploy_id > /dev/null 2>&1 || return 0
+    virsh --connect "$LIBVIRT_URI" destroy "$deploy_id" || return 1
+    kvm_domain_absence "$deploy_id" "$expected_name" || return 1
 
-    virsh --connect $LIBVIRT_URI destroy $deploy_id
-
-    # Destroy vGPU (only if suported by node)
+    # Destroy vGPU (only if supported by node)
     (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$DATASTORE/vm.xml"
-
-    virsh --connect $LIBVIRT_URI --readonly dominfo $deploy_id > /dev/null 2>&1
-    [ "x$?" != "x0" ]
+    return 0
 }
 
 retry $TIMEOUT destroy_and_monitor
@@ -49,4 +56,9 @@ fi
 # Compact memory
 if [ "x$CLEANUP_MEMORY_ON_STOP" = "xyes" ]; then
     (sudo -l | grep -q sysctl) && (sudo -n sysctl vm.drop_caches=3 vm.compact_memory=1 &>/dev/null &) || true
+fi
+
+if [ -n "$expected_name" ]; then
+    kvm_domain_absence "$deploy_id" "$expected_name" || exit 1
+    printf 'CCV1_ABSENT\n'
 fi

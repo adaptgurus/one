@@ -32,6 +32,7 @@
 #include "VirtualMachinePool.h"
 #include "SchedulerManager.h"
 #include "PlanManager.h"
+#include "MemoryEncryptionProfile.h"
 
 using namespace std;
 
@@ -295,13 +296,30 @@ void LifeCycleManager::trigger_save_failure(int vid)
 
 void LifeCycleManager::trigger_deploy_success(int vid)
 {
-    trigger([this, vid]
+    trigger_deploy_verified(vid, "");
+}
+
+void LifeCycleManager::trigger_deploy_verified(int vid, const std::string& generation)
+{
+    trigger([this, vid, generation]
     {
         auto vm = vmpool->get(vid);
 
         if ( vm == nullptr )
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+                (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
+                 state != VirtualMachine::BOOT_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Protected deploy completion lacks the current launch acknowledgement");
+                return;
+            }
         }
 
         Template quota_tmpl;
@@ -421,7 +439,8 @@ void LifeCycleManager::trigger_deploy_failure(int vid)
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT)
         {
-            vm->set_state(VirtualMachine::BOOT_FAILURE);
+            vm->set_state(memory_encryption::requires_protection(*vm) ?
+                          VirtualMachine::UNKNOWN : VirtualMachine::BOOT_FAILURE);
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_MIGRATE)
         {
@@ -433,8 +452,17 @@ void LifeCycleManager::trigger_deploy_failure(int vid)
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_POWEROFF)
         {
-            vm->set_state(VirtualMachine::POWEROFF);
-            vm->set_state(VirtualMachine::LCM_INIT);
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // A lost create/resume acknowledgement is not absence proof.
+                // Keep the reservation and allow an explicit containment action.
+                vm->set_state(VirtualMachine::UNKNOWN);
+            }
+            else
+            {
+                vm->set_state(VirtualMachine::POWEROFF);
+                vm->set_state(VirtualMachine::LCM_INIT);
+            }
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_SUSPENDED)
         {
@@ -449,9 +477,13 @@ void LifeCycleManager::trigger_deploy_failure(int vid)
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_UNDEPLOY)
         {
-            vm->set_state(VirtualMachine::BOOT_UNDEPLOY_FAILURE);
-
-            vm->set_etime(the_time);
+            if (memory_encryption::requires_protection(*vm))
+                vm->set_state(VirtualMachine::UNKNOWN);
+            else
+            {
+                vm->set_state(VirtualMachine::BOOT_UNDEPLOY_FAILURE);
+                vm->set_etime(the_time);
+            }
         }
         //wrong state + recover failure from failure state
         else if ( vm->get_lcm_state() != VirtualMachine::BOOT_FAILURE &&
@@ -481,7 +513,12 @@ void LifeCycleManager::trigger_deploy_failure(int vid)
 
 void LifeCycleManager::trigger_shutdown_success(int vid)
 {
-    trigger([this, vid]
+    trigger_shutdown_verified(vid, "");
+}
+
+void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& generation)
+{
+    trigger([this, vid, generation]
     {
         time_t              the_time = time(0);
 
@@ -490,6 +527,18 @@ void LifeCycleManager::trigger_shutdown_success(int vid)
         if ( vm == nullptr )
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+                (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
+                 state != VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Protected shutdown lacks current domain absence acknowledgement");
+                return;
+            }
         }
 
         Template quota_tmpl;
@@ -625,7 +674,8 @@ void LifeCycleManager::trigger_shutdown_failure(int vid)
             //    RUNNING STATE FROM SHUTDOWN
             //----------------------------------------------------
 
-            vm->set_state(VirtualMachine::RUNNING);
+            vm->set_state(memory_encryption::requires_protection(*vm) ?
+                          VirtualMachine::UNKNOWN : VirtualMachine::RUNNING);
 
             vm->clear_action();
 
@@ -633,8 +683,9 @@ void LifeCycleManager::trigger_shutdown_failure(int vid)
 
             vmpool->update(vm.get());
 
-            vm->log("LCM", Log::INFO, "Fail to shutdown VM."
-                    " Assuming that the VM is still RUNNING.");
+            vm->log("LCM", Log::INFO, memory_encryption::requires_protection(*vm) ?
+                    "Protected shutdown not established; reservation retained." :
+                    "Fail to shutdown VM. Assuming that the VM is still RUNNING.");
         }
         else if (vm->get_lcm_state() == VirtualMachine::SAVE_MIGRATE)
         {
@@ -1107,6 +1158,19 @@ void LifeCycleManager::trigger_monitor_suspend(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // Only the original shutdown/cancel effect may confirm absence.
+            // A monitor report must not release capacity or authorize restart.
+            if (vm->get_lcm_state() == VirtualMachine::RUNNING)
+            {
+                vm->set_state(VirtualMachine::UNKNOWN);
+                vm->set_resched(false);
+                vmpool->update(vm.get());
+            }
+            return;
+        }
+
         Template quota_tmpl;
         int uid = vm->get_uid();
         int gid = vm->get_gid();
@@ -1199,6 +1263,19 @@ void LifeCycleManager::trigger_monitor_poweroff(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // Only the original shutdown/cancel effect may confirm absence.
+            // A monitor report must not release capacity or authorize restart.
+            if (vm->get_lcm_state() == VirtualMachine::RUNNING)
+            {
+                vm->set_state(VirtualMachine::UNKNOWN);
+                vm->set_resched(false);
+                vmpool->update(vm.get());
+            }
+            return;
+        }
+
         Template quota_tmpl;
         int uid = vm->get_uid();
         int gid = vm->get_gid();
@@ -1261,6 +1338,13 @@ void LifeCycleManager::trigger_monitor_poweron(int vid)
 
         if ( vm == nullptr )
         {
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // A generic power-state observation lacks verified launch identity
+            // and policy. Never promote UNKNOWN/BOOT/POWEROFF to RUNNING here.
             return;
         }
 

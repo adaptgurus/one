@@ -82,6 +82,37 @@ if ! verify_launch_policy "$(cat "$DEP_FILE")"; then
     exit 1
 fi
 
+DOMAIN_ID=$(xmllint --nonet --xpath '/domain/name/text()' "$DEP_FILE") || exit 1
+
+if [ -n "$expected_policy" ]; then
+    # A confidential guest must not execute until its effective libvirt
+    # domain XML has been read back and checked. Never pause ordinary VMs.
+    vm_id=$(xmllint --nonet --xpath 'string(/VM/ID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    if ! [[ "$vm_id" =~ ^[0-9]+$ ]] || [ "$DOMAIN_ID" != "one-$vm_id" ]; then
+        error_message "Confidential domain identity does not match native VM record"
+        exit 1
+    fi
+    native_uuid=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/OS/UUID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    native_uuid_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/OS/UUID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    configured_uuid=$(xmllint --nonet --xpath 'string(/domain/uuid)' "$DEP_FILE" 2>/dev/null) || exit 1
+    configured_uuid_count=$(xmllint --nonet --xpath 'count(/domain/uuid)' "$DEP_FILE" 2>/dev/null) || exit 1
+    if [ "$native_uuid_count" != "1" ] || [ "$configured_uuid_count" != "1" ] ||
+       ! [[ "$native_uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] ||
+       [ "${native_uuid,,}" != "${configured_uuid,,}" ]; then
+        error_message "Confidential domain UUID does not match native VM record"
+        exit 1
+    fi
+    # An unsuccessful lookup is not proof of absence. A successful inventory
+    # of both identity namespaces is required, even after a previous failure.
+    domain_uuids=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --uuid) || exit 1
+    domain_names=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --name) || exit 1
+    if printf '%s\n' "$domain_uuids" | grep -Fxiq -- "$native_uuid" ||
+       printf '%s\n' "$domain_names" | grep -Fxq -- "$DOMAIN_ID"; then
+        error_message "Confidential domain identity already exists; reconcile before retry"
+        exit 1
+    fi
+fi
+
 #-------------------------------------------------------------------------------
 # Resolve disk.<disk_id> links for file-based disks
 #-------------------------------------------------------------------------------
@@ -150,8 +181,18 @@ fi
 # Recover vTPM directory
 #---------------------------------------------------------------------------
 
+# Confidential restore is not yet qualified. Native same-site state already
+# on disk is distinct from a user-supplied serialized TPM archive.
+if [ -n "$expected_policy" ]; then
+    injected_tpm=$(xmllint --nonet --xpath 'count(/VM/USER_TEMPLATE/TPM_STATE)' "$VM_RECORD" 2>/dev/null) || exit 1
+    if [ "$injected_tpm" != "0" ]; then
+        error_message "Unqualified confidential TPM state import"
+        exit 1
+    fi
+fi
+
 # If there's no saved TPM, try to get it from template (after backup restores)
-if [ ! -d "$DEP_FILE_LOCATION/tpm" ]; then
+if [ -z "$expected_policy" ] && [ ! -d "$DEP_FILE_LOCATION/tpm" ]; then
     {
         xmllint --nocdata --xpath 'VM/USER_TEMPLATE/TPM_STATE/text()' "$DEP_FILE_LOCATION/vm.xml" \
             | base64 -d | tar zxf - -C "$DEP_FILE_LOCATION";
@@ -164,18 +205,9 @@ if [ -d "$DEP_FILE_LOCATION/tpm" ]; then
     (sudo -l | grep -q vtpm_setup) && sudo /var/tmp/one/vtpm_setup recover "$DOM_UUID" "$DEP_FILE_LOCATION"
 fi
 
-DOMAIN_ID=$(xmllint --nonet --xpath '/domain/name/text()' "$DEP_FILE") || exit 1
-
 if [ -n "$expected_policy" ]; then
-    # A confidential guest must not execute until its effective libvirt
-    # domain XML has been read back and checked. Never pause ordinary VMs.
-    vm_id=$(xmllint --nonet --xpath 'string(/VM/ID)' "$VM_RECORD" 2>/dev/null) || exit 1
-    if ! [[ "$vm_id" =~ ^[0-9]+$ ]] || [ "$DOMAIN_ID" != "one-$vm_id" ]; then
-        error_message "Confidential domain identity does not match native VM record"
-        exit 1
-    fi
-    if virsh --connect "$LIBVIRT_URI" domuuid "$DOMAIN_ID" >/dev/null 2>&1; then
-        error_message "Confidential domain already exists; reconcile before retry"
+    if ! kvm_domain_absence "$native_uuid" "$DOMAIN_ID"; then
+        error_message "Confidential domain absence is not established at launch"
         exit 1
     fi
     if ! virsh --connect "$LIBVIRT_URI" create "$DEP_FILE" --paused >/dev/null; then
@@ -195,12 +227,13 @@ if [ -n "$expected_policy" ]; then
     effective_uuid=$(printf '%s' "$effective_xml" | xmllint --nonet --xpath 'string(/domain/uuid)' - 2>/dev/null)
     paused_state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" domstate "$UUID" 2>/dev/null)
     if [ "$effective_name" != "$DOMAIN_ID" ] || [ "$effective_uuid" != "$UUID" ] ||
+       [ "${UUID,,}" != "${native_uuid,,}" ] ||
        [ "$paused_state" != "paused" ] || ! verify_launch_policy "$effective_xml"; then
         # Only clean up the newly created domain when its identity can be
         # confirmed. Never resume an unverified domain or delete an
         # ambiguously owned resource.
         if [ "$effective_name" = "$DOMAIN_ID" ] && [ "$effective_uuid" = "$UUID" ] &&
-           [ "$paused_state" = "paused" ]; then
+           [ "${UUID,,}" = "${native_uuid,,}" ] && [ "$paused_state" = "paused" ]; then
             virsh --connect "$LIBVIRT_URI" destroy "$UUID" >/dev/null ||
                 error_message "Confidential domain cleanup failed; reconcile manually"
         fi
@@ -209,6 +242,11 @@ if [ -n "$expected_policy" ]; then
     fi
     if ! virsh --connect "$LIBVIRT_URI" resume "$UUID" >/dev/null; then
         error_message "Verified confidential domain resume outcome unknown; reconcile before retry"
+        exit 1
+    fi
+    running_state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" --readonly domstate "$UUID") || exit 1
+    if [ "$running_state" != "running" ]; then
+        error_message "Confidential domain running state not established"
         exit 1
     fi
 else
@@ -222,6 +260,12 @@ else
     UUID=$(virsh --connect $LIBVIRT_URI dominfo $DOMAIN_ID | awk '/UUID:/ {print $2}')
 fi
 
+if [ -n "$expected_policy" ]; then
+    # The execution driver consumes this marker before passing the UUID to
+    # the existing VNM post hook. Old remote scripts cannot supply it.
+    printf '%s CCV1_LAUNCH\n' "$UUID"
+    exit 0
+fi
 echo $UUID
 
 #---------------------------------------------------------------------------

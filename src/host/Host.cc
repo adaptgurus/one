@@ -780,6 +780,11 @@ int Host::add_capacity(HostShareCapacity &sr)
 
     const bool protected_vm = memory_encryption::requires_protection(sr.encryption_profile);
     const long long extra = protected_vm ? memory_encryption::LEGACY_OVERHEAD_KIB : 0;
+    if (protected_vm && (sr.cpu <= 0 || sr.mem <= 0 || sr.vcpu == 0))
+    {
+        NebulaLog::log("ONE", Log::ERROR, "Invalid confidential capacity request");
+        return -1;
+    }
     if (protected_vm && !vm_collection.contains(sr.vmid) &&
             !host_share.test(sr, error, true, extra))
     {
