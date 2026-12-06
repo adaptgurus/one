@@ -23,7 +23,64 @@ DEP_FILE=$1
 DEP_FILE_LOCATION=$(dirname $DEP_FILE)
 
 mkdir -p $DEP_FILE_LOCATION
-cat > $DEP_FILE
+cat > "$DEP_FILE" || exit 1
+
+#-------------------------------------------------------------------------------
+# Bind the launch policy to the native VM record, not raw deployment XML.
+# The exec driver writes vm.xml before invoking deploy.
+#-------------------------------------------------------------------------------
+VM_RECORD="$DEP_FILE_LOCATION/vm.xml"
+profile_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION)' "$VM_RECORD" 2>/dev/null) || {
+    error_message "Cannot read native VM memory-encryption request"
+    exit 1
+}
+record_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE)' "$VM_RECORD" 2>/dev/null) || exit 1
+if [ "$record_count" != "1" ]; then
+    error_message "Native VM template missing or ambiguous"
+    exit 1
+fi
+expected_policy=""
+case "$profile_count" in
+    0) ;;
+    1)
+        field_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION/*)' "$VM_RECORD" 2>/dev/null) || exit 1
+        profile=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE)' "$VM_RECORD" 2>/dev/null) || exit 1
+        if [ "$field_count" != "1" ]; then
+            error_message "Invalid native memory-encryption request"
+            exit 1
+        fi
+        case "$profile" in
+            SEV) expected_policy=3 ;;
+            SEV-ES) expected_policy=7 ;;
+            *) error_message "Unsupported native memory-encryption request"; exit 1 ;;
+        esac
+        ;;
+    *) error_message "Ambiguous native memory-encryption request"; exit 1 ;;
+esac
+
+# Accept exactly the native legacy policy, including the no-debug and
+# no-key-sharing bits. Do not interpret arbitrary XML as attestation.
+verify_launch_policy() {
+    local xml="$1" count type policy fields
+    count=$(printf '%s' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity)' - 2>/dev/null) || return 1
+    if [ -z "$expected_policy" ]; then
+        [ "$count" = "0" ]
+        return
+    fi
+    [ "$count" = "1" ] || return 1
+    type=$(printf '%s' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/@type)' - 2>/dev/null) || return 1
+    [ "$type" = "sev" ] || return 1
+    fields=$(printf '%s' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
+    [ "$fields" = "1" ] || return 1
+    policy=$(printf '%s' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
+    local policy_pattern="^0[xX]0*$expected_policy$"
+    [[ "$policy" =~ $policy_pattern ]]
+}
+
+if ! verify_launch_policy "$(cat "$DEP_FILE")"; then
+    error_message "Deployment XML does not match the native memory-encryption request"
+    exit 1
+fi
 
 #-------------------------------------------------------------------------------
 # Resolve disk.<disk_id> links for file-based disks
@@ -107,15 +164,63 @@ if [ -d "$DEP_FILE_LOCATION/tpm" ]; then
     (sudo -l | grep -q vtpm_setup) && sudo /var/tmp/one/vtpm_setup recover "$DOM_UUID" "$DEP_FILE_LOCATION"
 fi
 
-DATA=`virsh --connect $LIBVIRT_URI create $DEP_FILE`
+DOMAIN_ID=$(xmllint --nonet --xpath '/domain/name/text()' "$DEP_FILE") || exit 1
 
-if [ "x$?" != "x0" ]; then
-    error_message "Could not create domain from $DEP_FILE"
-    exit -1
+if [ -n "$expected_policy" ]; then
+    # A confidential guest must not execute until its effective libvirt
+    # domain XML has been read back and checked. Never pause ordinary VMs.
+    vm_id=$(xmllint --nonet --xpath 'string(/VM/ID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    if ! [[ "$vm_id" =~ ^[0-9]+$ ]] || [ "$DOMAIN_ID" != "one-$vm_id" ]; then
+        error_message "Confidential domain identity does not match native VM record"
+        exit 1
+    fi
+    if virsh --connect "$LIBVIRT_URI" domuuid "$DOMAIN_ID" >/dev/null 2>&1; then
+        error_message "Confidential domain already exists; reconcile before retry"
+        exit 1
+    fi
+    if ! virsh --connect "$LIBVIRT_URI" create "$DEP_FILE" --paused >/dev/null; then
+        error_message "Could not create paused confidential domain"
+        exit 1
+    fi
+    UUID=$(virsh --connect "$LIBVIRT_URI" domuuid "$DOMAIN_ID") || {
+        error_message "Paused confidential domain identity unavailable; manual reconciliation required"
+        exit 1
+    }
+    if ! [[ "$UUID" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+        error_message "Paused confidential domain UUID invalid; manual reconciliation required"
+        exit 1
+    fi
+    effective_xml=$(virsh --connect "$LIBVIRT_URI" dumpxml "$UUID") || effective_xml=""
+    effective_name=$(printf '%s' "$effective_xml" | xmllint --nonet --xpath 'string(/domain/name)' - 2>/dev/null)
+    effective_uuid=$(printf '%s' "$effective_xml" | xmllint --nonet --xpath 'string(/domain/uuid)' - 2>/dev/null)
+    paused_state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" domstate "$UUID" 2>/dev/null)
+    if [ "$effective_name" != "$DOMAIN_ID" ] || [ "$effective_uuid" != "$UUID" ] ||
+       [ "$paused_state" != "paused" ] || ! verify_launch_policy "$effective_xml"; then
+        # Only clean up the newly created domain when its identity can be
+        # confirmed. Never resume an unverified domain or delete an
+        # ambiguously owned resource.
+        if [ "$effective_name" = "$DOMAIN_ID" ] && [ "$effective_uuid" = "$UUID" ] &&
+           [ "$paused_state" = "paused" ]; then
+            virsh --connect "$LIBVIRT_URI" destroy "$UUID" >/dev/null ||
+                error_message "Confidential domain cleanup failed; reconcile manually"
+        fi
+        error_message "Effective confidential launch policy could not be verified"
+        exit 1
+    fi
+    if ! virsh --connect "$LIBVIRT_URI" resume "$UUID" >/dev/null; then
+        error_message "Verified confidential domain resume outcome unknown; reconcile before retry"
+        exit 1
+    fi
+else
+    DATA=$(virsh --connect $LIBVIRT_URI create $DEP_FILE)
+
+    if [ "x$?" != "x0" ]; then
+        error_message "Could not create domain from $DEP_FILE"
+        exit -1
+    fi
+
+    UUID=$(virsh --connect $LIBVIRT_URI dominfo $DOMAIN_ID | awk '/UUID:/ {print $2}')
 fi
-
-DOMAIN_ID=$(xmllint --xpath '/domain/name/text()' "$DEP_FILE")
-UUID=$(virsh --connect $LIBVIRT_URI dominfo $DOMAIN_ID | awk '/UUID:/ {print $2}')
 
 echo $UUID
 
