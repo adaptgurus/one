@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "VirtualMachinePool.h"
+#include "MemoryEncryptionProfile.h"
 
 #include "NebulaLog.h"
 #include "Nebula.h"
@@ -93,6 +94,16 @@ int VirtualMachinePool::allocate(
         string&        error_str,
         bool           on_hold)
 {
+    // Recheck the final native template at allocation, not an earlier
+    // template preview. Protected VMs require an explicit held allocation.
+    const auto profile = memory_encryption::from_template(*vm_template);
+    if (!memory_encryption::allocation_allowed(profile, on_hold))
+    {
+        *oid = -1;
+        error_str = "Invalid memory-encryption profile or explicit HOLD required";
+        return -1;
+    }
+
     // ------------------------------------------------------------------------
     // Build a new Virtual Machine object
     // ------------------------------------------------------------------------

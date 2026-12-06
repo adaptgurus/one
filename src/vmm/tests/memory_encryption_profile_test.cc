@@ -24,6 +24,16 @@ int main()
     assert(!valid_for_driver(Profile::SEV, "qemu"));
     assert(!valid_for_driver(Profile::SEV_ES, "xen"));
     assert(!valid_for_driver(Profile::INVALID, "kvm"));
+    assert(memory_encryption::allocation_allowed(Profile::NONE, false));
+    assert(memory_encryption::allocation_allowed(Profile::NONE, true));
+    assert(!memory_encryption::allocation_allowed(Profile::SEV, false));
+    assert(!memory_encryption::allocation_allowed(Profile::SEV_ES, false));
+    assert(memory_encryption::allocation_allowed(Profile::SEV, true));
+    assert(memory_encryption::allocation_allowed(Profile::SEV_ES, true));
+    assert(!memory_encryption::allocation_allowed(Profile::INVALID, true));
+    assert(std::string(memory_encryption::configured_name(Profile::NONE)) == "STANDARD");
+    assert(std::string(memory_encryption::configured_name(Profile::SEV_ES)) == "SEV-ES");
+    assert(std::string(memory_encryption::configured_name(Profile::INVALID)) == "UNKNOWN");
     std::string error;
     assert(!memory_encryption::lifecycle_unqualified(Profile::NONE, "save", error));
     assert(memory_encryption::lifecycle_unqualified(Profile::SEV, "save", error));

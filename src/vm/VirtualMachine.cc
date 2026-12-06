@@ -2732,7 +2732,10 @@ string& VirtualMachine::to_xml_short(string& xml)
         << "<RESCHED>"   << resched   << "</RESCHED>"
         << "<STIME>"     << stime     << "</STIME>"
         << "<ETIME>"     << etime     << "</ETIME>"
-        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>";
+        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>"
+        << "<CONFIDENTIAL_CONFIGURED_PROFILE>"
+        << memory_encryption::configured_name(memory_encryption::from_vm(*this))
+        << "</CONFIDENTIAL_CONFIGURED_PROFILE>";
 
     if (locked != PoolObjectSQL::ST_NONE)
     {

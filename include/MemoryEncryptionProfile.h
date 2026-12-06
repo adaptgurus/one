@@ -65,6 +65,23 @@ bool requires_protection(const VM& vm)
     return requires_protection(from_vm(vm));
 }
 
+inline const char* configured_name(Profile profile)
+{
+    switch (profile)
+    {
+        case Profile::NONE: return "STANDARD";
+        case Profile::SEV: return "SEV";
+        case Profile::SEV_ES: return "SEV-ES";
+        default: return "UNKNOWN";
+    }
+}
+
+inline bool allocation_allowed(Profile profile, bool on_hold)
+{
+    return profile == Profile::NONE ||
+           ((profile == Profile::SEV || profile == Profile::SEV_ES) && on_hold);
+}
+
 inline bool lifecycle_unqualified(Profile profile, const std::string& operation,
                                   std::string& error)
 {
