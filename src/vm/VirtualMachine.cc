@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 #include "VirtualMachine.h"
+#include "MemoryEncryptionProfile.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -1817,31 +1818,17 @@ int VirtualMachine::automatic_requirements(set<int>& cluster_ids,
         }
     }
 
-    const VectorAttribute * memory_encryption = obj_template->get("MEMORY_ENCRYPTION");
-
-    if (memory_encryption != nullptr)
+    const auto encryption = memory_encryption::from_vm(*this);
+    const char* capability = memory_encryption::capability_field(encryption);
+    if (capability)
     {
-        std::string type = memory_encryption->vector_value("TYPE");
-
-        if (!type.empty())
-        {
-            std::string requirement;
-
-            if (type == "SEV")
-            {
-                requirement = "SEV*";
-            }
-            else if (type == "SEV-ES")
-            {
-                requirement = "SEV-*";
-            }
-            else // SEV-SNP, TDX
-            {
-                requirement = type;
-            }
-
-            oss << " & (MEMORY_ENCRYPTION = \"" << requirement << "\")";
-        }
+        // The selected host is revalidated for freshness at the actual
+        // deployment boundary; no inference from a highest-mode label.
+        oss << " & (" << capability << " = \"YES\")";
+    }
+    else if (encryption == memory_encryption::Profile::INVALID)
+    {
+        oss << " & (ID = -1)";
     }
 
     obj_template->add("AUTOMATIC_REQUIREMENTS", oss.str());

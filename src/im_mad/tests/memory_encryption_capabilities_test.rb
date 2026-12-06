@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+require 'minitest/autorun'
+require_relative '../remotes/lib/memory_encryption_capabilities'
+
+class MemoryEncryptionCapabilitiesTest < Minitest::Test
+    def xml(max_guests, es_guests, modes = '<value>sev</value><value>sev-snp</value>')
+        <<~XML
+            <domainCapabilities>
+              <domain>kvm</domain><machine>pc-q35-9.0</machine><arch>x86_64</arch>
+              <os supported='yes'><enum name='firmware'><value>efi</value></enum></os>
+              <cpu><mode name='host-passthrough' supported='yes'/></cpu>
+              <features>
+                <sev supported='yes'><maxGuests>#{max_guests}</maxGuests>
+                  <maxESGuests>#{es_guests}</maxESGuests></sev>
+                <launchSecurity supported='yes'><enum name='sectype'>#{modes}</enum></launchSecurity>
+              </features>
+            </domainCapabilities>
+        XML
+    end
+
+    def test_exact_legacy_capabilities_are_independent_of_snp
+        result = MemoryEncryptionCapabilities.parse(xml(20, 5), 123)
+        assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV_ES']
+        assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED']
+    end
+
+    def test_zero_or_missing_contexts_do_not_authorize_profile
+        result = MemoryEncryptionCapabilities.parse(xml(20, 0), 123)
+        assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'NO', result['MEMORY_ENCRYPTION_SEV_ES']
+        result = MemoryEncryptionCapabilities.parse(xml('', ''), 123)
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV_ES']
+    end
+
+    def test_snp_detection_does_not_imply_legacy_launch
+        result = MemoryEncryptionCapabilities.parse(xml(20, 5, '<value>sev-snp</value>'), 123)
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV_ES']
+        assert_equal 'YES', result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED']
+    end
+
+    def test_bad_tuple_and_bad_xml_are_fail_closed
+        result = MemoryEncryptionCapabilities.parse(xml(20, 5).sub('pc-q35-9.0','pc-i440fx'), 123)
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_PROBE_STATUS']
+        result = MemoryEncryptionCapabilities.parse('<broken>', 123)
+        assert_equal 'UNKNOWN', result['MEMORY_ENCRYPTION_SEV']
+    end
+end

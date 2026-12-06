@@ -80,6 +80,9 @@ private:
     int deployment_description_kvm(const VirtualMachine * v,
                                    const std::string& f) const;
 
+    int validate_memory_encryption(const VirtualMachine* vm, const Host* host,
+                                   const Cluster* cluster, std::string& error) const;
+
     const std::string emulator;
 };
 

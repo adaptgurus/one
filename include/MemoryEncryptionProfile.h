@@ -5,6 +5,7 @@
 #include "Attribute.h"
 
 #include <cstddef>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,61 @@ Profile from_vm(const VM& vm)
     vm.get_template_attribute("MEMORY_ENCRYPTION", blocks);
     vm.get_template_attribute("MEMORY_ENCRYPTION", scalars);
     return from_attributes(blocks, scalars);
+}
+
+// System-host probes run every 600 seconds by default. A bounded 900-second
+// validity window allows ordinary probe jitter but fails closed on stale data.
+constexpr long long MAX_OBSERVATION_AGE = 900;
+constexpr long long MAX_CLOCK_SKEW = 30;
+
+constexpr const char* HOST_OBSERVATION_FIELDS[] = {
+    "MEMORY_ENCRYPTION", "MEMORY_ENCRYPTION_PROBE_STATUS",
+    "MEMORY_ENCRYPTION_SEV", "MEMORY_ENCRYPTION_SEV_ES",
+    "MEMORY_ENCRYPTION_SEV_SNP_DETECTED", "MEMORY_ENCRYPTION_TDX_DETECTED",
+    "MEMORY_ENCRYPTION_SEV_MAX_GUESTS", "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS",
+    "MEMORY_ENCRYPTION_PROBED_AT", "MEMORY_ENCRYPTION_RECEIVED_AT"
+};
+
+inline const char* capability_field(Profile profile)
+{
+    if (profile == Profile::SEV)
+        return "MEMORY_ENCRYPTION_SEV";
+    if (profile == Profile::SEV_ES)
+        return "MEMORY_ENCRYPTION_SEV_ES";
+    return nullptr;
+}
+
+inline bool fresh_observation(long long observed, long long received, long long now)
+{
+    return observed > 0 && received > 0 && now > 0 &&
+           observed <= now + MAX_CLOCK_SKEW && received <= now &&
+           now - observed <= MAX_OBSERVATION_AGE &&
+           now - received <= MAX_OBSERVATION_AGE &&
+           observed <= received + MAX_CLOCK_SKEW;
+}
+
+template<typename Host>
+bool host_reports_profile(const Host& host, Profile profile, long long now)
+{
+    const char* field = capability_field(profile);
+    if (!field)
+        return false;
+    std::string status;
+    std::string capability;
+    long long observed = 0;
+    long long received = 0;
+    long long maximum = 0;
+    const char* capacity = profile == Profile::SEV ?
+                           "MEMORY_ENCRYPTION_SEV_MAX_GUESTS" :
+                           "MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS";
+    return host.get_template_attribute("MEMORY_ENCRYPTION_PROBE_STATUS", status) &&
+           status == "OK" &&
+           host.get_template_attribute(field, capability) && capability == "YES" &&
+           host.get_template_attribute(capacity, maximum) &&
+           maximum > 0 && maximum <= 4294967295LL &&
+           host.get_template_attribute("MEMORY_ENCRYPTION_PROBED_AT", observed) &&
+           host.get_template_attribute("MEMORY_ENCRYPTION_RECEIVED_AT", received) &&
+           fresh_observation(observed, received, now);
 }
 
 inline bool valid_for_driver(Profile profile, const std::string& driver)

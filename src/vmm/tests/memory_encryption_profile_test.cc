@@ -24,4 +24,14 @@ int main()
     assert(!valid_for_driver(Profile::SEV, "qemu"));
     assert(!valid_for_driver(Profile::SEV_ES, "xen"));
     assert(!valid_for_driver(Profile::INVALID, "kvm"));
+    using memory_encryption::fresh_observation;
+    assert(fresh_observation(1000, 1005, 1100));
+    assert(!fresh_observation(1000, 1005, 2000));
+    assert(!fresh_observation(1200, 1100, 1100));
+    assert(!fresh_observation(1000, 1200, 1100));
+    assert(!fresh_observation(0, 1000, 1100));
+    assert(std::string(memory_encryption::capability_field(Profile::SEV)) ==
+           "MEMORY_ENCRYPTION_SEV");
+    assert(std::string(memory_encryption::capability_field(Profile::SEV_ES)) ==
+           "MEMORY_ENCRYPTION_SEV_ES");
 }

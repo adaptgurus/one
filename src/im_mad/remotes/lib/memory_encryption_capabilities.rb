@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+require 'rexml/document'
+require 'rexml/xpath'
+
+# Parse the native KVM/q35 domcapabilities response. These are observed
+# capabilities, not attestation, free context capacity or hardware qualification.
+module MemoryEncryptionCapabilities
+    def self.unknown(observed_at)
+        {
+            'MEMORY_ENCRYPTION' => 'NONE',
+            'MEMORY_ENCRYPTION_PROBE_STATUS' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_SEV' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_SEV_ES' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_SEV_SNP_DETECTED' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_TDX_DETECTED' => 'UNKNOWN',
+            'MEMORY_ENCRYPTION_SEV_MAX_GUESTS' => -1,
+            'MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS' => -1,
+            'MEMORY_ENCRYPTION_PROBED_AT' => observed_at
+        }
+    end
+
+    def self.count(element)
+        value = element&.text.to_s.strip
+        return -1 unless value.match?(/\A[0-9]+\z/)
+
+        parsed = Integer(value, 10)
+        parsed <= 4_294_967_295 ? parsed : -1
+    rescue ArgumentError
+        -1
+    end
+
+    def self.support(count, tuple)
+        return 'UNKNOWN' unless tuple && count >= 0
+
+        count.positive? ? 'YES' : 'NO'
+    end
+
+    def self.parse(xml, observed_at)
+        result = unknown(observed_at)
+        root = REXML::Document.new(xml).root
+        return result unless root&.name == 'domainCapabilities'
+
+        features = root.elements['features']
+        return result unless features
+
+        machine = root.elements['machine']&.text.to_s
+        firmware = REXML::XPath.match(root, "os/enum[@name='firmware']/value").map(&:text)
+        cpu = REXML::XPath.first(root, "cpu/mode[@name='host-passthrough']")
+        tuple = root.elements['domain']&.text == 'kvm' &&
+                root.elements['arch']&.text == 'x86_64' &&
+                (machine == 'q35' || machine.start_with?('pc-q35-')) &&
+                firmware.include?('efi') && cpu && cpu['supported'] == 'yes'
+
+        launch = features.elements['launchSecurity']
+        types = REXML::XPath.match(features, "launchSecurity/enum[@name='sectype']/value").map(&:text)
+        legacy_launch = launch.nil? || (launch['supported'] == 'yes' && types.include?('sev'))
+        sev = features.elements['sev']
+        sev_supported = sev && sev['supported'] == 'yes' && legacy_launch
+        if sev_supported
+            guests = count(sev.elements['maxGuests'])
+            es_guests = count(sev.elements['maxESGuests'])
+            result['MEMORY_ENCRYPTION_SEV_MAX_GUESTS'] = guests
+            result['MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS'] = es_guests
+            result['MEMORY_ENCRYPTION_SEV'] = support(guests, tuple)
+            result['MEMORY_ENCRYPTION_SEV_ES'] = support(es_guests, tuple)
+        elsif sev && sev['supported'] == 'no'
+            result['MEMORY_ENCRYPTION_SEV'] = 'NO'
+            result['MEMORY_ENCRYPTION_SEV_ES'] = 'NO'
+        end
+
+        # Detection of an advanced mode is separate from permission to launch it.
+        if launch && launch['supported'] == 'yes'
+            result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED'] = types.include?('sev-snp') ? 'YES' : 'NO'
+            result['MEMORY_ENCRYPTION_TDX_DETECTED'] = types.include?('tdx') ? 'YES' : 'NO'
+        end
+        tdx = features.elements['tdx']
+        result['MEMORY_ENCRYPTION_TDX_DETECTED'] = 'YES' if tdx && tdx['supported'] == 'yes'
+
+        # Retain the historical display attribute; admission never uses it.
+        result['MEMORY_ENCRYPTION'] =
+            if result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED'] == 'YES'
+                'SEV-SNP'
+            elsif result['MEMORY_ENCRYPTION_SEV_ES'] == 'YES'
+                'SEV-ES'
+            elsif result['MEMORY_ENCRYPTION_SEV'] == 'YES'
+                'SEV'
+            elsif result['MEMORY_ENCRYPTION_TDX_DETECTED'] == 'YES'
+                'TDX'
+            else
+                'NONE'
+            end
+        result['MEMORY_ENCRYPTION_PROBE_STATUS'] = tuple ? 'OK' : 'UNKNOWN'
+        result
+    rescue REXML::ParseException
+        unknown(observed_at)
+    end
+end

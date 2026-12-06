@@ -34,36 +34,19 @@ require 'load_opennebula_paths'
 $LOAD_PATH << RUBY_LIB_LOCATION
 
 require 'open3'
-require 'rexml/document'
+require_relative '../../../lib/memory_encryption_capabilities'
 
-cmd = 'virsh -c qemu:///system domcapabilities'
-domcapabilities, _e, s = Open3.capture3(cmd)
-
-exit 0 unless s.success?
-
+# A failed probe must overwrite previous positive observations, never leave
+# an old capability authorized. The native monitor is intentionally read-only.
+observed_at = Time.now.to_i
+result = MemoryEncryptionCapabilities.unknown(observed_at)
 begin
-    domcap_xml = REXML::Document.new(domcapabilities)
-    domcap_xml = domcap_xml.root
-
-    features = REXML::XPath.first(domcap_xml, '/domainCapabilities/features')
-
-    memory_encryption = 'NONE'
-
-    if (sev = features.elements['sev'])
-        if sev['supported'] == 'yes'
-            if (snp = sev.elements['sevsnp']) && snp['supported'] == 'yes'
-                memory_encryption = 'SEV-SNP'
-            else
-                es_guests = sev.elements['maxESGuests'].text
-                memory_encryption = es_guests == '0' ? 'SEV' : 'SEV-ES'
-            end
-        end
-    elsif (tdx = features.elements['tdx'])
-        memory_encryption = 'TDX' if tdx['supported'] == 'yes'
-    end
+    xml, _stderr, status = Open3.capture3(
+        'timeout', '--kill-after=2s', '15s', 'virsh', '-c', 'qemu:///system',
+        'domcapabilities', '--virttype', 'kvm', '--arch', 'x86_64', '--machine', 'q35'
+    )
+    result = MemoryEncryptionCapabilities.parse(xml, observed_at) if status.success?
 rescue StandardError
-    puts 'MEMORY_ENCRYPTION=NONE'
-    exit 0
+    result = MemoryEncryptionCapabilities.unknown(observed_at)
 end
-
-puts "MEMORY_ENCRYPTION=#{memory_encryption}"
+result.each { |key, value| puts "#{key}=#{value}" }

@@ -513,6 +513,57 @@ int LibVirtDriver::validate_raw(const string& raw_section, string& error) const
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+int LibVirtDriver::validate_memory_encryption(const VirtualMachine* vm, const Host* host,
+                                                const Cluster* cluster, std::string& error) const
+{
+    const auto profile = memory_encryption::from_vm(*vm);
+    if (!memory_encryption::valid_for_driver(profile, emulator))
+    {
+        error = "Unsupported or invalid MEMORY_ENCRYPTION profile";
+        return -1;
+    }
+    if (profile == memory_encryption::Profile::NONE)
+        return 0;
+
+    if (!host || host->get_state() != Host::MONITORED ||
+            !memory_encryption::host_reports_profile(*host, profile, std::time(nullptr)))
+    {
+        error = "Selected host lacks a fresh exact memory-encryption capability observation";
+        return -1;
+    }
+
+    string firmware, machine, arch, cpu, evc;
+    get_attribute(vm, host, cluster, "OS", "FIRMWARE", firmware);
+    get_attribute(vm, host, cluster, "OS", "MACHINE", machine);
+    get_attribute(vm, host, cluster, "OS", "ARCH", arch);
+    get_attribute(vm, host, cluster, "CPU_MODEL", "MODEL", cpu);
+    get_attribute(nullptr, nullptr, cluster, "EVC_MODE", evc);
+
+    // Initial native profile deliberately admits only the same tuple probed
+    // by domcapabilities. Named firmware and other machine/CPU tuples need
+    // their own compatibility contract, not an implicit fallback.
+    if (!one_util::icasecmp(firmware, "UEFI") || machine != "q35" ||
+            arch != "x86_64" || cpu != "host-passthrough" || !evc.empty())
+    {
+        error = "Memory encryption requires the observed x86_64/q35/UEFI/host-passthrough tuple without EVC override";
+        return -1;
+    }
+
+    vector<const VectorAttribute*> raw;
+    string default_raw;
+    vm->get_template_attribute("RAW", raw);
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+    if (!raw.empty() || !default_raw.empty())
+    {
+        error = "RAW overrides are unsupported for memory-encrypted VMs";
+        return -1;
+    }
+
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+
 int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
                                      int cluster_id, std::string& error) const
 {
@@ -523,6 +574,9 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
 
     auto host    = host_ptr.get();
     auto cluster = cluster_ptr.get();
+
+    if (validate_memory_encryption(vm, host, cluster, error) != 0)
+        return -1;
 
     string firmware;
 
@@ -746,7 +800,6 @@ int LibVirtDriver::deployment_description_kvm(
     string virtio_scsi_queues;
     string hyperv_options;
 
-
     vector<const VectorAttribute *> raw;
     string default_raw;
     string data;
@@ -773,23 +826,16 @@ int LibVirtDriver::deployment_description_kvm(
     // any deployment description. Never fall back to a plaintext domain.
     const auto encryption_profile = memory_encryption::from_vm(*vm);
 
-    if (!memory_encryption::valid_for_driver(encryption_profile, emulator))
+    string encryption_error;
+    if (validate_memory_encryption(vm, host, cluster, encryption_error) != 0)
     {
-        vm->log("VMM", Log::ERROR, "Unsupported or invalid MEMORY_ENCRYPTION profile");
+        vm->log("VMM", Log::ERROR, encryption_error);
         return -1;
     }
 
-    // RAW may change the actual launch-security contract; it is not a typed
-    // confidential VM configuration. This includes host/cluster defaults.
-    num = vm->get_template_attribute("RAW", raw);
+    // Use the same resolved configuration for generation.
+    vm->get_template_attribute("RAW", raw);
     get_attribute(nullptr, host, cluster, "RAW", default_raw);
-
-    if (encryption_profile != memory_encryption::Profile::NONE &&
-            (!raw.empty() || !default_raw.empty()))
-    {
-        vm->log("VMM", Log::ERROR, "RAW overrides are unsupported for memory-encrypted VMs");
-        return -1;
-    }
 
     // ------------------------------------------------------------------------
 

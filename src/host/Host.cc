@@ -15,6 +15,7 @@
 /* ------------------------------------------------------------------------ */
 
 #include "Host.h"
+#include "MemoryEncryptionProfile.h"
 #include "HostPool.h"
 #include "Nebula.h"
 #include "ClusterPool.h"
@@ -180,10 +181,26 @@ int Host::update_info(Template &tmpl)
     remove_template_attribute("VM");
     remove_template_attribute("VM_POLL");
 
+    // These are observations from the native host system probe, not static
+    // administrator settings. Missing fields invalidate older observations.
+    for (const char* field : memory_encryption::HOST_OBSERVATION_FIELDS)
+    {
+        remove_template_attribute(field);
+    }
+    // Only the controller may assign its receipt timestamp.
+    tmpl.erase("MEMORY_ENCRYPTION_RECEIVED_AT");
+
     // -------------------------------------------------------------------------
     // Copy monitor, extract share info & update state
     // -------------------------------------------------------------------------
     obj_template->merge(&tmpl);
+
+    long long probed_at = 0;
+    if (tmpl.get("MEMORY_ENCRYPTION_PROBED_AT", probed_at) && probed_at > 0)
+    {
+        replace_template_attribute("MEMORY_ENCRYPTION_RECEIVED_AT",
+                                   std::to_string(std::time(nullptr)));
+    }
 
     if ( state != OFFLINE && state != DISABLED )
     {
@@ -589,6 +606,19 @@ bool Host::update_reserved_capacity(const string& ccpu, const string& cmem)
 
 int Host::post_update_template(string& error, Template *_old_tmpl)
 {
+    // Preserve monitor-owned observations across host template updates and
+    // reject API-injected positive capabilities or receipt timestamps.
+    for (const char* field : memory_encryption::HOST_OBSERVATION_FIELDS)
+    {
+        string observed;
+        const bool previous = _old_tmpl && _old_tmpl->get(field, observed);
+        remove_template_attribute(field);
+        if (previous)
+        {
+            replace_template_attribute(field, observed);
+        }
+    }
+
     string new_im_mad;
     string new_vm_mad;
 
