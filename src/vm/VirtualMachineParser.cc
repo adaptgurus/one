@@ -14,6 +14,7 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 #include "VirtualMachine.h"
+#include "MemoryEncryptionProfile.h"
 #include "VirtualMachineManager.h"
 #include "LibVirtDriver.h"
 #include "VirtualNetworkPool.h"
@@ -1036,6 +1037,19 @@ int VirtualMachine::parse_tpm(std::string& error)
 
 int VirtualMachine::parse_memory_encryption(std::string& error)
 {
+    const auto* tmpl = user_obj_template.get();
+    std::vector<const VectorAttribute*> blocks;
+    std::vector<const SingleAttribute*> scalars;
+    tmpl->get("MEMORY_ENCRYPTION", blocks);
+    tmpl->get("MEMORY_ENCRYPTION", scalars);
+
+    if (memory_encryption::from_attributes(blocks, scalars) ==
+            memory_encryption::Profile::INVALID)
+    {
+        error = "MEMORY_ENCRYPTION must be one vector with exactly TYPE=SEV or TYPE=SEV-ES";
+        return -1;
+    }
+
     return parse_vector_attribute("MEMORY_ENCRYPTION", {"TYPE"}, error);
 }
 

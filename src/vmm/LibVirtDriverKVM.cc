@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "LibVirtDriver.h"
+#include "MemoryEncryptionProfile.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -745,7 +746,6 @@ int LibVirtDriver::deployment_description_kvm(
     string virtio_scsi_queues;
     string hyperv_options;
 
-    vector<const VectorAttribute *> memory_encryption;
 
     vector<const VectorAttribute *> raw;
     string default_raw;
@@ -768,6 +768,28 @@ int LibVirtDriver::deployment_description_kvm(
 
     auto host    = host_ptr.get();
     auto cluster = cluster_ptr.get();
+
+    // Refuse unsupported, duplicate or ambiguous requests before emitting
+    // any deployment description. Never fall back to a plaintext domain.
+    const auto encryption_profile = memory_encryption::from_vm(*vm);
+
+    if (!memory_encryption::valid_for_driver(encryption_profile, emulator))
+    {
+        vm->log("VMM", Log::ERROR, "Unsupported or invalid MEMORY_ENCRYPTION profile");
+        return -1;
+    }
+
+    // RAW may change the actual launch-security contract; it is not a typed
+    // confidential VM configuration. This includes host/cluster defaults.
+    num = vm->get_template_attribute("RAW", raw);
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+
+    if (encryption_profile != memory_encryption::Profile::NONE &&
+            (!raw.empty() || !default_raw.empty()))
+    {
+        vm->log("VMM", Log::ERROR, "RAW overrides are unsupported for memory-encrypted VMs");
+        return -1;
+    }
 
     // ------------------------------------------------------------------------
 
@@ -2734,52 +2756,37 @@ int LibVirtDriver::deployment_description_kvm(
     // Memory encryption
     // ------------------------------------------------------------------------
 
-    num = vm->get_template_attribute("MEMORY_ENCRYPTION", memory_encryption);
-
-    for (int i = 0; i < num; i++)
+    if (encryption_profile == memory_encryption::Profile::SEV ||
+            encryption_profile == memory_encryption::Profile::SEV_ES)
     {
-        type = memory_encryption[i]->vector_value("TYPE");
+        // AMD SEV/SEV-ES: no debug, no key sharing, exact requested policy.
+        uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
 
-        // AMD SEV/SEV-ES
-        if (type.find("SEV") != string::npos && !one_util::icasecmp(type, "SEV-SNP"))
+        if (encryption_profile == memory_encryption::Profile::SEV_ES)
         {
-            // https://libvirt.org/formatdomain.html#launch-security.
-            // Setup policy bitmask, debug disallowed, key_sharing_disallowed
-            uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
-
-            if (one_util::icasecmp(type, "SEV-ES"))
-            {
-                policy |= POLICY_SEV_ES_REQUIRED;
-            }
-
-            file << "\t<launchSecurity type='sev'>" << endl
-                 << "\t\t<policy>0x"
-                 << hex << setw(8) << setfill('0') << policy
-                 << "</policy>" << endl
-                 << "\t</launchSecurity>" << endl;
-
-            // Prevent qemu failing to allocate memory
-            int mem_tune_offset = 256;
-
-            get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", mem_tune_offset);
-
-            file << "\t<memtune>\n"
-                 << "\t\t<hard_limit unit='MiB'>"
-                 << (memory + mem_tune_offset)
-                 << "</hard_limit>\n"
-                 << "\t</memtune>\n";
+            policy |= POLICY_SEV_ES_REQUIRED;
         }
-        else  // SEV-SNP, Intel TDX...
-        {
-            vm->log("VMM", Log::WARNING,
-                "Memory encryption " + type + " is not supported or undefined, ignored.");
-        }
+
+        file << "\t<launchSecurity type='sev'>" << endl
+             << "\t\t<policy>0x"
+             << hex << setw(8) << setfill('0') << policy << dec
+             << "</policy>" << endl
+             << "\t</launchSecurity>" << endl;
+
+        int mem_tune_offset = 256;
+        get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", mem_tune_offset);
+
+        file << "\t<memtune>\n"
+             << "\t\t<hard_limit unit='MiB'>"
+             << (memory + mem_tune_offset)
+             << "</hard_limit>\n"
+             << "\t</memtune>\n";
     }
 
     // ------------------------------------------------------------------------
     // Raw KVM attributes
     // ------------------------------------------------------------------------
-    num = vm->get_template_attribute("RAW", raw);
+    num = static_cast<int>(raw.size());
 
     for (int i=0; i<num; i++)
     {
@@ -2791,8 +2798,6 @@ int LibVirtDriver::deployment_description_kvm(
             file << "\t" << data << endl;
         }
     }
-
-    get_attribute(nullptr, host, cluster, "RAW", default_raw);
 
     if ( !default_raw.empty() )
     {

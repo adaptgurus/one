@@ -19,6 +19,7 @@
 #include "XenDriver.h"
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
+#include "MemoryEncryptionProfile.h"
 #include "NebulaUtil.h"
 #include "TransferManager.h"
 #include "LifeCycleManager.h"
@@ -205,6 +206,12 @@ int VirtualMachineManager::validate_template(const string& vmm_mad,
     {
         error = "Cannot find vmm driver: " + vmm_mad;
 
+        return -1;
+    }
+
+    if (!memory_encryption::valid_for_driver(memory_encryption::from_vm(*vm), vmm_mad))
+    {
+        error = "Unsupported or invalid MEMORY_ENCRYPTION profile for selected VMM driver";
         return -1;
     }
 
@@ -420,6 +427,13 @@ void VirtualMachineManager::trigger_deploy(int vid)
         if ( vmd == nullptr )
         {
             goto error_driver;
+        }
+
+        if (!memory_encryption::valid_for_driver(memory_encryption::from_vm(*vm),
+                                                  vm->get_vmm_mad()))
+        {
+            os << "Unsupported or invalid MEMORY_ENCRYPTION profile for selected VMM driver";
+            goto error_common;
         }
 
         //Generate VM description file
