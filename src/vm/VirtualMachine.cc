@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 #include "VirtualMachine.h"
 #include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -900,6 +901,18 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
 
     //Decrypt attributes before parsing them
     decrypt();
+
+    // The final optional GPU precondition is consumed into the native
+    // internal template, not trusted from an arbitrary USER_TEMPLATE.
+    // A legacy core that ignores it cannot produce this native receipt.
+    if (!accelerator_admission::validate(*user_obj_template, get_gid(),
+            state == HOLD, error_str) ||
+        parse_vector_attribute(accelerator_admission::FIELD,
+            {"VERSION", "MODE", "CLASS", "VENDOR", "DEVICE", "COUNT",
+             "TEMPLATE_ID", "GROUP_ID"}, error_str) != 0)
+    {
+        return -1;
+    }
 
     // ------------------------------------------------------------------------
     // Set a name if the VM has not got one and VM_ID

@@ -21,6 +21,7 @@
 #include "DatastorePool.h"
 #include "VirtualMachineManager.h"
 #include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
 #include "TransferManager.h"
 #include "ImageManager.h"
 #include "LifeCycleManager.h"
@@ -578,6 +579,14 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (accelerator_admission::enrolled(*vm) &&
+        (vm->get_state() != VirtualMachine::HOLD || vm->hasHistory() ||
+         !accelerator_admission::validate_vm(*vm, false, error_str)))
+    {
+        error_str = "Enrolled GPU release requires original qualified held allocation";
+        return -2;
+    }
+
     oss << "Releasing VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -644,7 +653,7 @@ int DispatchManager::stop(int vid, const RequestAttributes& ra,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "stop (memory checkpoint)", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "stop (memory checkpoint)", error_str))
     {
         return -2;
     }
@@ -693,7 +702,7 @@ int DispatchManager::suspend(int vid, const RequestAttributes& ra,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "suspend", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "suspend", error_str))
     {
         return -2;
     }
@@ -750,6 +759,15 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
            vm->get_lcm_state() == VirtualMachine::UNKNOWN))))
     {
         error_str = "Unqualified memory-encrypted VM resume/recovery; fresh verified launch required";
+        return -2;
+    }
+
+    if (accelerator_admission::enrolled(*vm) &&
+        (vm->get_state() != VirtualMachine::POWEROFF ||
+         vm->get_lcm_state() != VirtualMachine::LCM_INIT ||
+         !vm->hasHistory() || !accelerator_admission::validate_vm(*vm, true, error_str)))
+    {
+        error_str = "Enrolled GPU resume requires qualified original cold assignment";
         return -2;
     }
 
@@ -830,6 +848,12 @@ int DispatchManager::reboot(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (accelerator_admission::enrolled(*vm))
+    {
+        error_str = "GPU reset/reboot is not qualified; use the original cold restart path";
+        return -2;
+    }
+
     oss << "Rebooting VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -885,7 +909,7 @@ int DispatchManager::resched(int vid, bool do_resched,
     }
 
     if (do_resched &&
-        memory_encryption::lifecycle_unqualified(*vm, "reschedule", error_str))
+        accelerator_admission::restricted_lifecycle(*vm, "reschedule", error_str))
     {
         return -2;
     }
@@ -956,7 +980,7 @@ error_state:
 int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
                              const RequestAttributes& ra, string& error_str)
 {
-    if (memory_encryption::lifecycle_unqualified(*vm, "manual lifecycle recovery", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "manual lifecycle recovery", error_str))
     {
         return -1;
     }
@@ -1002,7 +1026,7 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
                            const RequestAttributes& ra,
                            string& error_str)
 {
-    if (memory_encryption::lifecycle_unqualified(*vm, "retry of unqualified lifecycle operation", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "retry of unqualified lifecycle operation", error_str))
     {
         return -1;
     }
@@ -1124,7 +1148,7 @@ int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
 int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error)
 {
-    if (memory_encryption::lifecycle_unqualified(*vm, "delete/recreate", error))
+    if (accelerator_admission::restricted_lifecycle(*vm, "delete/recreate", error))
     {
         return -1;
     }
@@ -1220,7 +1244,7 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
 int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
                                   const RequestAttributes& ra, string& error_str)
 {
-    if (memory_encryption::lifecycle_unqualified(*vm, "database-only deletion", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "database-only deletion", error_str))
     {
         return -1;
     }
@@ -1324,7 +1348,7 @@ int DispatchManager::attach(int vid, VirtualMachineTemplate * tmpl,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "attach disk", err))
+    if (accelerator_admission::restricted_lifecycle(*vm, "attach disk", err))
     {
         return -1;
     }
@@ -1405,7 +1429,7 @@ int DispatchManager::detach(int vid, int disk_id, const RequestAttributes& ra,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "detach disk", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "detach disk", error_str))
     {
         return -1;
     }
@@ -1477,7 +1501,7 @@ int DispatchManager::snapshot_create(int vid, string& name, int& snap_id,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "memory snapshot create", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot create", error_str))
     {
         return -1;
     }
@@ -1530,7 +1554,7 @@ int DispatchManager::snapshot_revert(int vid, int snap_id,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "memory snapshot revert", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot revert", error_str))
     {
         return -1;
     }
@@ -1594,7 +1618,7 @@ int DispatchManager::snapshot_delete(int vid, int snap_id,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "memory snapshot delete", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot delete", error_str))
     {
         return -1;
     }
@@ -1665,7 +1689,7 @@ int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "attach NIC", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "attach NIC", error_str))
     {
         return -1;
     }
@@ -1788,7 +1812,7 @@ int DispatchManager::detach_nic(int vid, int nic_id, const RequestAttributes& ra
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "detach NIC", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "detach NIC", error_str))
     {
         return -1;
     }
@@ -1896,7 +1920,7 @@ int DispatchManager::update_nic(int vid, int nic_id, VirtualMachineTemplate* tmp
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "update NIC", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "update NIC", error_str))
     {
         return -1;
     }
@@ -2093,7 +2117,7 @@ int DispatchManager::disk_snapshot_create(int vid, int did, const string& name,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "disk snapshot create", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk snapshot create", error_str))
     {
         return -1;
     }
@@ -2178,7 +2202,7 @@ int DispatchManager::disk_snapshot_revert(int vid, int did, int snap_id,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "disk snapshot revert", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk snapshot revert", error_str))
     {
         return -1;
     }
@@ -2251,7 +2275,7 @@ int DispatchManager::disk_snapshot_delete(int vid, int did, int snap_id,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "disk snapshot delete", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk snapshot delete", error_str))
     {
         return -1;
     }
@@ -2349,7 +2373,7 @@ int DispatchManager::disk_resize(int vid, int did, long long new_size,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "disk resize", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk resize", error_str))
     {
         return -1;
     }
@@ -2422,7 +2446,7 @@ int DispatchManager::disk_resize(int vid, int did, long long new_size,
 int DispatchManager::live_updateconf(std::unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error_str)
 {
-    if (memory_encryption::lifecycle_unqualified(*vm, "live configuration replacement", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "live configuration replacement", error_str))
     {
         return -1;
     }
@@ -2749,7 +2773,7 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "backup", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "backup", error_str))
     {
         return -1;
     }
@@ -2882,7 +2906,7 @@ int DispatchManager::restore(int vid, int img_id, int inc_id, int disk_id,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "restore", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "restore", error_str))
     {
         return -1;
     }
@@ -2977,7 +3001,7 @@ int DispatchManager::resize(int vid, float cpu, int vcpu, long memory, bool enfo
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "CPU/RAM resize", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "CPU/RAM resize", error_str))
     {
         return -1;
     }
@@ -3089,7 +3113,7 @@ int DispatchManager::attach_pci(int vid, VectorAttribute * pci,
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "attach PCI", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "attach PCI", error_str))
     {
         return -1;
     }
@@ -3180,7 +3204,7 @@ int DispatchManager::detach_pci(int vid, int pci_id, const RequestAttributes& ra
         return -1;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "detach PCI", error_str))
+    if (accelerator_admission::restricted_lifecycle(*vm, "detach PCI", error_str))
     {
         return -1;
     }

@@ -16,6 +16,7 @@
 
 #include "VirtualMachineAPI.h"
 #include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
 #include "ClusterPool.h"
@@ -603,7 +604,7 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
     }
 
     if (vm->get_state() == VirtualMachine::STOPPED &&
-        memory_encryption::lifecycle_unqualified(*vm, "deploy from memory checkpoint", att.resp_msg))
+        accelerator_admission::restricted_lifecycle(*vm, "deploy from memory checkpoint", att.resp_msg))
     {
         return Request::ACTION;
     }
@@ -958,7 +959,7 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         return Request::NO_EXISTS;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "migrate", att.resp_msg))
+    if (accelerator_admission::restricted_lifecycle(*vm, "migrate", att.resp_msg))
     {
         return Request::ACTION;
     }
@@ -4397,7 +4398,7 @@ Request::ErrorCode VirtualMachineAPI::vmgroup_add(int vid,
         return Request::NO_EXISTS;
     }
 
-    if (memory_encryption::lifecycle_unqualified(*vm, "VM group placement", att.resp_msg))
+    if (accelerator_admission::restricted_lifecycle(*vm, "VM group placement", att.resp_msg))
         return Request::ACTION;
 
     // Check the VM is not a member of VM Group

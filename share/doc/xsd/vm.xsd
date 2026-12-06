@@ -119,6 +119,7 @@
               </xs:element>
               <xs:element name="IMPORTED" type="xs:string" minOccurs="0" maxOccurs="1"/>
               <xs:element name="INPUT" minOccurs="0" maxOccurs="1"/>
+              <xs:element name="LS_BFF_ACCELERATOR_EXPECTATION" minOccurs="0" maxOccurs="1"/>
               <xs:element name="MEMORY" type="xs:string" minOccurs="0" maxOccurs="1"/>
               <xs:element name="MEMORY_COST" type="xs:string" minOccurs="0" maxOccurs="1"/>
               <xs:element name="MEMORY_MAX" type="xs:string" minOccurs="0" maxOccurs="1"/>

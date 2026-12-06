@@ -20,6 +20,7 @@
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
 #include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
 #include "NebulaUtil.h"
 #include "TransferManager.h"
 #include "LifeCycleManager.h"
@@ -212,6 +213,13 @@ int VirtualMachineManager::validate_template(const string& vmm_mad,
     if (!memory_encryption::valid_for_driver(memory_encryption::from_vm(*vm), vmm_mad))
     {
         error = "Unsupported or invalid MEMORY_ENCRYPTION profile for selected VMM driver";
+        return -1;
+    }
+
+    if (accelerator_admission::enrolled(*vm) &&
+        (vmm_mad != "kvm" || !accelerator_admission::validate_vm(*vm, false, error)))
+    {
+        error = "Native GPU allocation receipt requires matching KVM configuration";
         return -1;
     }
 

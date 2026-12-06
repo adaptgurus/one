@@ -16,6 +16,7 @@
 
 #include "VirtualMachinePool.h"
 #include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
 
 #include "NebulaLog.h"
 #include "Nebula.h"
@@ -101,6 +102,15 @@ int VirtualMachinePool::allocate(
     {
         *oid = -1;
         error_str = "Invalid memory-encryption profile or explicit HOLD required";
+        return -1;
+    }
+
+    // Native template instantiation can race with a prior BFF preview.
+    // Check the optional original portable GPU request against the final
+    // effective native template before any allocation or guest effect.
+    if (!accelerator_admission::validate(*vm_template, gid, on_hold, error_str))
+    {
+        *oid = -1;
         return -1;
     }
 

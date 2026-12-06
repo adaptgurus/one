@@ -16,6 +16,7 @@
 
 #include "LibVirtDriver.h"
 #include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -616,6 +617,18 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
     if (validate_memory_encryption(vm, host, cluster, error) != 0)
         return -1;
 
+    if (accelerator_admission::enrolled(*vm))
+    {
+        string inherited_raw;
+        get_attribute(nullptr, host, cluster, "RAW", inherited_raw);
+        if (!host || emulator != "kvm" || !inherited_raw.empty() ||
+            !accelerator_admission::validate_vm(*vm, false, error))
+        {
+            error = "Unqualified native GPU template or inherited RAW";
+            return -1;
+        }
+    }
+
     string firmware;
 
     get_attribute(vm, nullptr, nullptr, "OS", "FIRMWARE", firmware);
@@ -882,6 +895,16 @@ int LibVirtDriver::deployment_description_kvm(
     // Use the same resolved configuration for generation.
     vm->get_template_attribute("RAW", raw);
     get_attribute(nullptr, host, cluster, "RAW", default_raw);
+
+    // The allocator's original receipt must also match the actual native
+    // assigned devices before any deployment XML is emitted.
+    if (accelerator_admission::enrolled(*vm) &&
+        (!host || emulator != "kvm" || !default_raw.empty() ||
+         !accelerator_admission::validate_vm(*vm, true, encryption_error)))
+    {
+        vm->log("VMM", Log::ERROR, "Unqualified native GPU assignment or inherited RAW");
+        return -1;
+    }
 
     // ------------------------------------------------------------------------
 
