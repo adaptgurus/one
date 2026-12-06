@@ -252,6 +252,11 @@ class Domain < BaseDomain
 
         doc = REXML::Document.new(xml)
 
+        # A wild encrypted domain cannot be faithfully represented by the
+        # ordinary import template below. Retain inventory, but never offer
+        # a generated plaintext import template for it.
+        return '' unless REXML::XPath.match(doc, '/domain/launchSecurity').empty?
+
         name = REXML::XPath.first(doc, '/domain/name').text
         uuid = REXML::XPath.first(doc, '/domain/uuid').text
         vcpu = REXML::XPath.first(doc, '/domain/vcpu').text

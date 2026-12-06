@@ -1242,7 +1242,8 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     if (!value.empty() &&
         memory_encryption::lifecycle_unqualified(*this, "import", error_str))
     {
-        goto error_common;
+        // Disk and network reservations have already been acquired.
+        goto error_rollback;
     }
     user_obj_template->erase("DEPLOY_ID");
 

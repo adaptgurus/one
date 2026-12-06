@@ -563,11 +563,35 @@ int LibVirtDriver::validate_memory_encryption(const VirtualMachine* vm, const Ho
         return -1;
     }
 
-    vector<const VectorAttribute*> raw;
+    // The baseline reservation and launch policy are qualified for a fixed
+    // memory/vCPU topology only. Resolve inherited vCPU limits as the XML
+    // generator does; do not allow an inherited limit to bypass accounting.
+    string vcpu_max;
+    get_attribute(vm, host, cluster, "VCPU_MAX", vcpu_max);
+    vector<const SingleAttribute*> memory_max, vcpu_max_fields;
+    vm->get_template_attribute("MEMORY_MAX", memory_max);
+    vm->get_template_attribute("VCPU_MAX", vcpu_max_fields);
+    vector<const VectorAttribute*> pci, raw, raw_memory_max, raw_vcpu_max, graphics;
+    vector<const SingleAttribute*> raw_scalar, pci_scalar, graphics_scalar;
+    vm->get_template_attribute("PCI", pci);
+    vm->get_template_attribute("PCI", pci_scalar);
+    vm->get_template_attribute("MEMORY_MAX", raw_memory_max);
+    vm->get_template_attribute("VCPU_MAX", raw_vcpu_max);
+    vm->get_template_attribute("GRAPHICS", graphics);
+    vm->get_template_attribute("GRAPHICS", graphics_scalar);
+    if (!vcpu_max.empty() || !vcpu_max_fields.empty() || !memory_max.empty() ||
+        !raw_memory_max.empty() || !raw_vcpu_max.empty() || !pci.empty() ||
+        !pci_scalar.empty() || !graphics.empty() || !graphics_scalar.empty())
+    {
+        error = "Memory-encrypted VM requires fixed capacity, no PCI and no host graphical console";
+        return -1;
+    }
+
     string default_raw;
     vm->get_template_attribute("RAW", raw);
+    vm->get_template_attribute("RAW", raw_scalar);
     get_attribute(nullptr, host, cluster, "RAW", default_raw);
-    if (!raw.empty() || !default_raw.empty())
+    if (!raw.empty() || !raw_scalar.empty() || !default_raw.empty())
     {
         error = "RAW overrides are unsupported for memory-encrypted VMs";
         return -1;
