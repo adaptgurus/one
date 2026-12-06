@@ -676,6 +676,33 @@ class ILPOptimizer(Mapper):
                 f"mem_constraint_for_host_{host_id}"
             )
 
+        # Protected contexts are consumable native reservations, not merely
+        # per-VM compatibility flags. A single solve may place several pending
+        # guests; sum their independent context demand and check actual native
+        # committed RAM instead of predictive utilization for that batch.
+        # No capacity credit is returned for a speculative migration.
+        for host_id, vm_reqs in self._host_vm_matches.items():
+            host_cap = all_host_caps[host_id]
+            protected = [
+                req for req in vm_reqs if req.state is VMState.PENDING
+                and req.confidential_profile != "STANDARD"
+            ]
+            if not protected:
+                continue
+            for profile in {req.confidential_profile for req in protected}:
+                model += (
+                    sum_(x_next[req.id, host_id] for req in protected
+                         if req.confidential_profile == profile)
+                    <= host_cap.encryption_contexts.get(profile, 0),
+                    f"encryption_contexts_{profile.replace('-', '_')}_{host_id}",
+                )
+            model += (
+                sum_(req.memory * x_next[req.id, host_id] for req in vm_reqs
+                     if req.state is VMState.PENDING)
+                <= host_cap.encryption_free_memory_mib,
+                f"encryption_committed_memory_{host_id}",
+            )
+
         # The number of CPU cores demanded by all VMs allocated to a
         # host cannot exceed the number of CPU cores of that host.
         # .. math::

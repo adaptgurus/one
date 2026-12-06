@@ -41,10 +41,47 @@ void HostShareXML::init_attributes(ObjectXML * host)
 
     host->xpath<long long>(free_disk, "/HOST/HOST_SHARE/DATASTORES/FREE_DISK", 0);
     host->xpath<long long>(running_vms, "/HOST/HOST_SHARE/RUNNING_VMS", 0);
-    host->xpath<long long>(sev_free_contexts, "/HOST/ENCRYPTION_SEV_FREE_CONTEXTS", -1);
-    host->xpath<long long>(sev_es_free_contexts, "/HOST/ENCRYPTION_SEV_ES_FREE_CONTEXTS", -1);
-    host->xpath<long long>(encryption_observed, "/HOST/TEMPLATE/MEMORY_ENCRYPTION_PROBED_AT", 0);
-    host->xpath<long long>(encryption_received, "/HOST/TEMPLATE/MEMORY_ENCRYPTION_RECEIVED_AT", 0);
+    // Only exact controller-derived, current reservation counters may admit
+    // protected rank placement; historical/malformed ledgers stay unknown.
+    const auto scalar = [host](const char* path, const char* expected)
+    {
+        vector<string> values;
+        host->xpaths<string>(values, path);
+        return values.size() == 1 && values.front() == expected;
+    };
+    const auto integer = [host](const char* path, long long bound, long long fallback)
+    {
+        vector<string> values;
+        host->xpaths<string>(values, path);
+        long long parsed = 0;
+        return values.size() == 1 && memory_encryption::bounded_decimal(values.front(), bound, parsed)
+            ? parsed : fallback;
+    };
+    sev_free_contexts = sev_es_free_contexts = -1;
+    encryption_observed = encryption_received = 0;
+    if (scalar("/HOST/STATE", "2") &&
+        scalar("/HOST/ENCRYPTION_LEDGER_STATUS", "CONSISTENT") &&
+        scalar("/HOST/TEMPLATE/MEMORY_ENCRYPTION_PROBE_STATUS", "OK") &&
+        scalar("/HOST/TEMPLATE/MEMORY_ENCRYPTION_RUNTIME_CHECK", "V1") &&
+        scalar("/HOST/TEMPLATE/MEMORY_ENCRYPTION_INVENTORY_STATUS", "OK"))
+    {
+        encryption_observed = integer("/HOST/TEMPLATE/MEMORY_ENCRYPTION_PROBED_AT", 253402300799LL, 0);
+        encryption_received = integer("/HOST/TEMPLATE/MEMORY_ENCRYPTION_RECEIVED_AT", 253402300799LL, 0);
+        const long long unmanaged = integer("/HOST/ENCRYPTION_UNMANAGED_ACTIVE_DOMAINS", 65536, -1);
+        const long long unclassified = integer("/HOST/ENCRYPTION_UNCLASSIFIED_RESERVATIONS", 2147483647LL, -1);
+        const auto contexts = [&](const char* enabled, const char* limit_path, const char* free_path)
+        {
+            if (unmanaged < 0 || unclassified < 0 || !scalar(enabled, "YES"))
+                return -1LL;
+            const long long limit = integer(limit_path, 4294967295LL, -1);
+            const long long free = integer(free_path, 4294967295LL, -1);
+            return limit > 0 && free >= 0 && free <= limit - unmanaged - unclassified ? free : -1LL;
+        };
+        sev_free_contexts = contexts("/HOST/TEMPLATE/MEMORY_ENCRYPTION_SEV",
+            "/HOST/TEMPLATE/MEMORY_ENCRYPTION_SEV_MAX_GUESTS", "/HOST/ENCRYPTION_SEV_FREE_CONTEXTS");
+        sev_es_free_contexts = contexts("/HOST/TEMPLATE/MEMORY_ENCRYPTION_SEV_ES",
+            "/HOST/TEMPLATE/MEMORY_ENCRYPTION_SEV_ES_MAX_GUESTS", "/HOST/ENCRYPTION_SEV_ES_FREE_CONTEXTS");
+    }
 
     //-------------------- HostShare Datastores ------------------------------
     std::vector<int> ds_ids;

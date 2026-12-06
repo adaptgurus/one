@@ -42,6 +42,10 @@ from lib.mapper.model import (
     VNetCapacity,
 )
 from lib.models.scheduler_driver_action import SchedulerDriverAction
+from lib.confidential_placement import (
+    STANDARD, UNKNOWN, PROFILES, OVERHEAD_MIB, HostEncryptionCapacity,
+    native_placement_inventory, constrain_protected_storage, validate_solution,
+)
 from lib.resilience import (
     ResiliencePolicy,
     migration_cooldown_holds,
@@ -120,6 +124,11 @@ class OptimizerParser:
     )
 
     def __init__(self, stdin_data: bytes, mode: str):
+        (
+            self._confidential_profiles,
+            self._confidential_capacity,
+            self._restricted_native_movement,
+        ) = native_placement_inventory(stdin_data, int(time.time()))
         self.parser = XmlParser()
         self.parser.config.fail_on_unknown_properties = False
         self.scheduler_driver_action: SchedulerDriverAction = self.parser.parse(
@@ -358,7 +367,7 @@ class OptimizerParser:
         def apply_host_constraints(requirements, host_affined, host_anti_affined):
             for vm_req in self.scheduler_driver_action.requirements.vm:
                 if vm_req.id in host_affined:
-                    new_host_ids = host_affined[vm_req.id]
+                    new_host_ids = requirements[vm_req.id].host_ids & host_affined[vm_req.id]
                 elif vm_req.id in host_anti_affined:
                     current_ids = requirements[vm_req.id].host_ids
                     new_host_ids = current_ids - host_anti_affined[vm_req.id]
@@ -506,6 +515,20 @@ class OptimizerParser:
         resilience_vm_requirements = []
         for vm_req in resilience_vm_reqs_dict.values():
             vm_obj = vm_pool_by_id.get(vm_req.id)
+            if vm_req.native_movement_restricted and vm_req.state is VMState.PENDING:
+                exempt = vm_obj is not None and self._vm_resilience_exempt(vm_obj)
+                # No qualified automatic protected failover exists. A pending
+                # guest cannot consume a positive HA promise without explicit
+                # existing scope exemption. Keep ordinary requests eligible.
+                if (
+                    not vm_reqs_dict[vm_req.id].host_ids
+                    or (resilience_policy.enabled and
+                        (resilience_policy.host_failure_tolerance or
+                         resilience_policy.failure_domain_tolerance) and not exempt)
+                ):
+                    vm_reqs_dict[vm_req.id] = replace(vm_reqs_dict[vm_req.id], host_ids=set())
+                    self.log_vm("WARN", vm_req.id, "Protected placement requires compatible capacity and qualified recovery scope")
+                    continue
             if vm_obj is not None and self._vm_resilience_exempt(vm_obj):
                 self.log_vm(
                     "INFO",
@@ -530,6 +553,7 @@ class OptimizerParser:
             f"domain_failures={report.failure_domain_tolerance}",
         )
 
+        self._confidential_requirements = vm_reqs_dict
         return ILPOptimizer(
             current_placement=curr_placement,
             vm_requirements=list(vm_reqs_dict.values()),
@@ -553,6 +577,9 @@ class OptimizerParser:
             max_group_migrations=resilience_policy.max_group_migrations,
             solver=self.config["SOLVER"],
         )
+
+    def validate_confidential_solution(self, current, proposed):
+        validate_solution(self._confidential_requirements, current, proposed, self._confidential_capacity)
 
     def _parse_vm_requirements(self) -> dict[int, VMRequirements]:
         vm_requirements = {}
@@ -607,10 +634,33 @@ class OptimizerParser:
                             host_ids &= {curr_host_id}
                             break
 
+                state = self._map_vm_state(vm.state, vm.lcm_state)
+                profile = self._confidential_profiles.get(int(vm.id), UNKNOWN)
+                memory = int(vm.template.memory)
+                restricted = profile != STANDARD or int(vm.id) in self._restricted_native_movement
+                if profile in PROFILES:
+                    memory += OVERHEAD_MIB
+                if profile != STANDARD and state is VMState.PENDING:
+                    host_ids = {
+                        host_id for host_id in host_ids
+                        if profile in PROFILES
+                        and self._confidential_capacity.get(host_id, HostEncryptionCapacity()).contexts.get(profile, 0) > 0
+                        and self._confidential_capacity[host_id].free_memory_mib >= memory
+                    }
+                if restricted and state is not VMState.PENDING:
+                    current = self._curr_alloc.get(vm.id)
+                    host_ids &= {current}
+                    sys_storage = constrain_protected_storage(
+                        sys_storage, current, self._used_local_dstores.get(vm.id),
+                        self._used_shared_dstores.get(vm.id), replace,
+                    )
+
                 vm_requirements[int(vm_req.id)] = VMRequirements(
                     id=int(vm_req.id),
-                    state=self._map_vm_state(vm.state, vm.lcm_state),
-                    memory=int(vm.template.memory),
+                    state=state,
+                    memory=memory,
+                    confidential_profile=profile,
+                    native_movement_restricted=restricted,
                     cpu_ratio=float(vm.template.cpu),
                     cpu_usage=cpu_usage,
                     storage=sys_storage,
@@ -854,6 +904,12 @@ class OptimizerParser:
                     ),
                     committed_memory=float(host.host_share.mem_usage or 0) / 1000,
                     committed_cpu=float(host.host_share.cpu_usage or 0) / 100,
+                    encryption_contexts=self._confidential_capacity.get(
+                        int(host.id), HostEncryptionCapacity()
+                    ).contexts,
+                    encryption_free_memory_mib=self._confidential_capacity.get(
+                        int(host.id), HostEncryptionCapacity()
+                    ).free_memory_mib,
                 )
             )
         return result

@@ -42,6 +42,7 @@ def main():
     optimizer.map()
     elapsed = time.time() - start_time
     placement = optimizer._opt_placement
+    parser.validate_confidential_solution(optimizer._curr_placement, placement)
 
     # Serialize Optimizer response
     serializer = OptimizerSerializer(parser.plan_id)

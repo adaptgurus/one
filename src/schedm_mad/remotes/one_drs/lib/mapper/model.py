@@ -58,6 +58,8 @@ class HostCapacity:
     healthy: bool = True
     committed_memory: Optional[float] = None
     committed_cpu: Optional[float] = None
+    encryption_contexts: dict[str, int] = field(default_factory=dict)
+    encryption_free_memory_mib: int = 0
 
 
 # @dataclass(frozen=True, slots=True)
@@ -165,6 +167,8 @@ class VMRequirements:
     nic_matches: dict[int, list[int]] = field(default_factory=dict)
     # Net usage.
     net_usage: float = float('nan')
+    confidential_profile: str = "STANDARD"
+    native_movement_restricted: bool = False
 
     def find_host_matches(
         self,
