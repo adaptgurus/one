@@ -50,6 +50,47 @@ Profile from_vm(const VM& vm)
     return from_attributes(blocks, scalars);
 }
 
+// NONE is ordinary only when the authoritative native template has no
+// encryption vector. Invalid or unsupported encryption requests must not
+// enter an unqualified lifecycle path.
+inline bool requires_protection(Profile profile)
+{
+    return profile != Profile::NONE;
+}
+
+template<typename VM>
+bool requires_protection(const VM& vm)
+{
+    return requires_protection(from_vm(vm));
+}
+
+inline bool lifecycle_unqualified(Profile profile, const std::string& operation,
+                                  std::string& error)
+{
+    if (!requires_protection(profile))
+        return false;
+    error = "Operation " + operation +
+            " is not qualified for the native memory-encryption profile";
+    return true;
+}
+
+template<typename VM>
+bool lifecycle_unqualified(const VM& vm, const std::string& operation,
+                           std::string& error)
+{
+    return lifecycle_unqualified(from_vm(vm), operation, error);
+}
+
+template<typename T>
+bool has_encryption_attribute(const T& tmpl)
+{
+    std::vector<const VectorAttribute*> blocks;
+    std::vector<const SingleAttribute*> scalars;
+    tmpl.get("MEMORY_ENCRYPTION", blocks);
+    tmpl.get("MEMORY_ENCRYPTION", scalars);
+    return !blocks.empty() || !scalars.empty();
+}
+
 // System-host probes run every 600 seconds by default. A bounded 900-second
 // validity window allows ordinary probe jitter but fails closed on stale data.
 constexpr long long MAX_OBSERVATION_AGE = 900;

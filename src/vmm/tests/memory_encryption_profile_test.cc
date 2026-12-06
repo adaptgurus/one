@@ -24,6 +24,12 @@ int main()
     assert(!valid_for_driver(Profile::SEV, "qemu"));
     assert(!valid_for_driver(Profile::SEV_ES, "xen"));
     assert(!valid_for_driver(Profile::INVALID, "kvm"));
+    std::string error;
+    assert(!memory_encryption::lifecycle_unqualified(Profile::NONE, "save", error));
+    assert(memory_encryption::lifecycle_unqualified(Profile::SEV, "save", error));
+    assert(memory_encryption::lifecycle_unqualified(Profile::SEV_ES, "migrate", error));
+    assert(memory_encryption::lifecycle_unqualified(Profile::INVALID, "restore", error));
+
     using memory_encryption::fresh_observation;
     assert(fresh_observation(1000, 1005, 1100));
     assert(!fresh_observation(1000, 1005, 2000));

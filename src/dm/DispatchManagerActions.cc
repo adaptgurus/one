@@ -20,6 +20,7 @@
 
 #include "DatastorePool.h"
 #include "VirtualMachineManager.h"
+#include "MemoryEncryptionProfile.h"
 #include "TransferManager.h"
 #include "ImageManager.h"
 #include "LifeCycleManager.h"
@@ -97,6 +98,12 @@ int DispatchManager::migrate(VirtualMachine * vm, int poff_migrate,
         return -1;
     }
 
+    if (memory_encryption::requires_protection(*vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified migration of memory-encrypted VM");
+        return -1;
+    }
+
     vid = vm->get_oid();
 
     oss << "Migrating VM " << vid;
@@ -152,6 +159,12 @@ int DispatchManager::live_migrate(VirtualMachine * vm,
 
     if ( vm == nullptr )
     {
+        return -1;
+    }
+
+    if (memory_encryption::requires_protection(*vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified migration of memory-encrypted VM");
         return -1;
     }
 
@@ -626,6 +639,11 @@ int DispatchManager::stop(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "stop (memory checkpoint)", error_str))
+    {
+        return -2;
+    }
+
     oss << "Stopping VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -670,6 +688,11 @@ int DispatchManager::suspend(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "suspend", error_str))
+    {
+        return -2;
+    }
+
     oss << "Suspending VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -711,6 +734,18 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    const auto profile = memory_encryption::from_vm(*vm);
+    if (profile == memory_encryption::Profile::INVALID ||
+        (memory_encryption::requires_protection(profile) &&
+         (vm->get_state() == VirtualMachine::STOPPED ||
+          vm->get_state() == VirtualMachine::SUSPENDED ||
+          (vm->get_state() == VirtualMachine::ACTIVE &&
+           vm->get_lcm_state() == VirtualMachine::UNKNOWN))))
+    {
+        error_str = "Unqualified memory-encrypted VM resume/recovery; fresh verified launch required";
+        return -2;
     }
 
     oss << "Resuming VM " << vid;
@@ -844,6 +879,12 @@ int DispatchManager::resched(int vid, bool do_resched,
         return -1;
     }
 
+    if (do_resched &&
+        memory_encryption::lifecycle_unqualified(*vm, "reschedule", error_str))
+    {
+        return -2;
+    }
+
     oss << "Setting rescheduling flag on VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -910,6 +951,11 @@ error_state:
 int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
                              const RequestAttributes& ra, string& error_str)
 {
+    if (memory_encryption::lifecycle_unqualified(*vm, "manual lifecycle recovery", error_str))
+    {
+        return -1;
+    }
+
     int rc = 0;
     int vid = vm->get_oid();
 
@@ -951,6 +997,11 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
                            const RequestAttributes& ra,
                            string& error_str)
 {
+    if (memory_encryption::lifecycle_unqualified(*vm, "retry of unqualified lifecycle operation", error_str))
+    {
+        return -1;
+    }
+
     int rc = 0;
 
     switch (vm->get_state())
@@ -1051,6 +1102,11 @@ int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
 int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error)
 {
+    if (memory_encryption::lifecycle_unqualified(*vm, "delete/recreate", error))
+    {
+        return -1;
+    }
+
     int rc = 0;
 
     Template vm_quotas_snp;
@@ -1142,6 +1198,11 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
 int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
                                   const RequestAttributes& ra, string& error_str)
 {
+    if (memory_encryption::lifecycle_unqualified(*vm, "database-only deletion", error_str))
+    {
+        return -1;
+    }
+
     HostShareCapacity sr;
 
     ostringstream oss;
@@ -1241,6 +1302,11 @@ int DispatchManager::attach(int vid, VirtualMachineTemplate * tmpl,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "attach disk", err))
+    {
+        return -1;
+    }
+
     if ( vm->get_state()     == VirtualMachine::ACTIVE &&
          vm->get_lcm_state() == VirtualMachine::RUNNING )
     {
@@ -1317,6 +1383,11 @@ int DispatchManager::detach(int vid, int disk_id, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "detach disk", error_str))
+    {
+        return -1;
+    }
+
     if (( vm->get_state()     != VirtualMachine::ACTIVE ||
           vm->get_lcm_state() != VirtualMachine::RUNNING ) &&
         vm->get_state()       != VirtualMachine::POWEROFF)
@@ -1384,6 +1455,11 @@ int DispatchManager::snapshot_create(int vid, string& name, int& snap_id,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "memory snapshot create", error_str))
+    {
+        return -1;
+    }
+
     if ( vm->get_state()     != VirtualMachine::ACTIVE ||
          vm->get_lcm_state() != VirtualMachine::RUNNING )
     {
@@ -1429,6 +1505,11 @@ int DispatchManager::snapshot_revert(int vid, int snap_id,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "memory snapshot revert", error_str))
+    {
         return -1;
     }
 
@@ -1488,6 +1569,11 @@ int DispatchManager::snapshot_delete(int vid, int snap_id,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "memory snapshot delete", error_str))
+    {
         return -1;
     }
 
@@ -1554,6 +1640,11 @@ int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "attach NIC", error_str))
+    {
         return -1;
     }
 
@@ -1675,6 +1766,11 @@ int DispatchManager::detach_nic(int vid, int nic_id, const RequestAttributes& ra
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "detach NIC", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state     = vm->get_state();
     VirtualMachine::LcmState lcm_state = vm->get_lcm_state();
 
@@ -1775,6 +1871,11 @@ int DispatchManager::update_nic(int vid, int nic_id, VirtualMachineTemplate* tmp
 
         NebulaLog::error("DiM", error_str);
 
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "update NIC", error_str))
+    {
         return -1;
     }
 
@@ -1970,6 +2071,11 @@ int DispatchManager::disk_snapshot_create(int vid, int did, const string& name,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "disk snapshot create", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state  = vm->get_state();
     VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
@@ -2050,6 +2156,11 @@ int DispatchManager::disk_snapshot_revert(int vid, int did, int snap_id,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "disk snapshot revert", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state  = vm->get_state();
     VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
@@ -2115,6 +2226,11 @@ int DispatchManager::disk_snapshot_delete(int vid, int did, int snap_id,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "disk snapshot delete", error_str))
+    {
         return -1;
     }
 
@@ -2211,6 +2327,11 @@ int DispatchManager::disk_resize(int vid, int did, long long new_size,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "disk resize", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state  = vm->get_state();
     VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
@@ -2279,6 +2400,11 @@ int DispatchManager::disk_resize(int vid, int did, long long new_size,
 int DispatchManager::live_updateconf(std::unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error_str)
 {
+    if (memory_encryption::lifecycle_unqualified(*vm, "live configuration replacement", error_str))
+    {
+        return -1;
+    }
+
     ostringstream oss;
 
     VirtualMachine::VmState  state  = vm->get_state();
@@ -2601,6 +2727,11 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "backup", error_str))
+    {
+        return -1;
+    }
+
     // -------------------------------------------------------------------------
     // Set BACKUP state
     // -------------------------------------------------------------------------
@@ -2729,6 +2860,11 @@ int DispatchManager::restore(int vid, int img_id, int inc_id, int disk_id,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "restore", error_str))
+    {
+        return -1;
+    }
+
     if (vm->get_state() != VirtualMachine::POWEROFF)
     {
         error_str = "Could not restore VM, it must be in poweroff";
@@ -2816,6 +2952,11 @@ int DispatchManager::resize(int vid, float cpu, int vcpu, long memory, bool enfo
     {
         error_str = "Virtual machine does not exist";
 
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "CPU/RAM resize", error_str))
+    {
         return -1;
     }
 
@@ -2926,6 +3067,11 @@ int DispatchManager::attach_pci(int vid, VectorAttribute * pci,
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "attach PCI", error_str))
+    {
+        return -1;
+    }
+
     if ((vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::UNDEPLOYED) ||
         vm->get_lcm_state() != VirtualMachine::LCM_INIT)
@@ -3012,6 +3158,11 @@ int DispatchManager::detach_pci(int vid, int pci_id, const RequestAttributes& ra
         return -1;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "detach PCI", error_str))
+    {
+        return -1;
+    }
+
     if ((vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::UNDEPLOYED) ||
         vm->get_lcm_state() != VirtualMachine::LCM_INIT)
@@ -3092,6 +3243,11 @@ int DispatchManager::exec(int vid, const string& cmd, const string& cmd_stdin,
     if ( vm == nullptr )
     {
         error_str = "Could not execute command, VM does not exist";
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "host-mediated guest command", error_str))
+    {
         return -1;
     }
 

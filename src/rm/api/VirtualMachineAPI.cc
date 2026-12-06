@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "VirtualMachineAPI.h"
+#include "MemoryEncryptionProfile.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
 #include "ClusterPool.h"
@@ -601,6 +602,12 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    if (vm->get_state() == VirtualMachine::STOPPED &&
+        memory_encryption::lifecycle_unqualified(*vm, "deploy from memory checkpoint", att.resp_msg))
+    {
+        return Request::ACTION;
+    }
+
     if ( !check_host(hid, enforce || vm->is_pinned(), vm.get(), att.resp_msg) )
     {
         return Request::ACTION;
@@ -951,6 +958,11 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         return Request::NO_EXISTS;
     }
 
+    if (memory_encryption::lifecycle_unqualified(*vm, "migrate", att.resp_msg))
+    {
+        return Request::ACTION;
+    }
+
     if (vm->is_previous_history_open() ||
         (vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::SUSPENDED &&
@@ -1286,6 +1298,11 @@ Request::ErrorCode VirtualMachineAPI::disk_save_as(int vid,
     // -------------------------------------------------------------------------
     if ( auto vm = vmpool->get(vid) )
     {
+        if (memory_encryption::lifecycle_unqualified(*vm, "disk export", att.resp_msg))
+        {
+            return Request::ACTION;
+        }
+
         if (vm->set_saveas_state() != 0)
         {
             att.resp_msg = "VM has to be RUNNING, POWEROFF or SUSPENDED to save disks.";
@@ -3124,6 +3141,12 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
     if ( rc != 0 )
     {
         return Request::INTERNAL;
+    }
+
+    if (memory_encryption::has_encryption_attribute(tmpl))
+    {
+        att.resp_msg = "MEMORY_ENCRYPTION is immutable native VM configuration";
+        return Request::ACTION;
     }
 
     auto uc_tmpl = tmpl.get_updateconf_template();

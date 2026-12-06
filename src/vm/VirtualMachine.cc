@@ -1238,6 +1238,12 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     // Get and set DEPLOY_ID for imported VMs
     // -------------------------------------------------------------------------
     user_obj_template->get("DEPLOY_ID", value);
+
+    if (!value.empty() &&
+        memory_encryption::lifecycle_unqualified(*this, "import", error_str))
+    {
+        goto error_common;
+    }
     user_obj_template->erase("DEPLOY_ID");
 
     if (!value.empty())
@@ -2973,6 +2979,12 @@ int VirtualMachine::replace_template(
         return -1;
     }
 
+    if (memory_encryption::has_encryption_attribute(*new_tmpl))
+    {
+        error = "MEMORY_ENCRYPTION is native VM configuration, not mutable user metadata";
+        return -1;
+    }
+
     /* ---------------------------------------------------------------------- */
     /* Replace new_tmpl to the current user_template                          */
     /* ---------------------------------------------------------------------- */
@@ -3023,6 +3035,12 @@ int VirtualMachine::append_template(
 
     if ( new_tmpl->parse_str_or_xml(tmpl_str, error) != 0 )
     {
+        return -1;
+    }
+
+    if (memory_encryption::has_encryption_attribute(*new_tmpl))
+    {
+        error = "MEMORY_ENCRYPTION is native VM configuration, not mutable user metadata";
         return -1;
     }
 
@@ -3148,6 +3166,11 @@ static void replace_vector_values(Template *old_tmpl, Template *new_tmpl,
 int VirtualMachine::updateconf(VirtualMachineTemplate* tmpl, string &err,
                                bool append)
 {
+    if (memory_encryption::lifecycle_unqualified(*this, "configuration replacement", err))
+    {
+        return -1;
+    }
+
     bool context_changed = false;
 
     switch (state)

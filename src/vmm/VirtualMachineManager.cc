@@ -526,6 +526,12 @@ void VirtualMachineManager::trigger_save(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory checkpoint";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1192,6 +1198,12 @@ void VirtualMachineManager::trigger_migrate(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: migration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1291,6 +1303,12 @@ void VirtualMachineManager::trigger_restore(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory checkpoint restore";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -1673,6 +1691,12 @@ void VirtualMachineManager::trigger_snapshot_create(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory snapshot create";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1746,6 +1770,12 @@ void VirtualMachineManager::trigger_snapshot_revert(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory snapshot revert";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1817,6 +1847,12 @@ void VirtualMachineManager::trigger_snapshot_delete(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory snapshot delete";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -2731,6 +2767,12 @@ void VirtualMachineManager::trigger_exec(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: host-mediated guest command";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
