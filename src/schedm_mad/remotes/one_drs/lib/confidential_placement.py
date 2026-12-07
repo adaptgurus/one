@@ -92,7 +92,7 @@ def classify_vm(vm):
         # and has no RAW, imported or graphical console overrides.
         if any(_fields(template, name) for name in (
             "RAW", "IMPORTED", "PCI", "GRAPHICS", "VCPU_MAX", "MEMORY_MAX",
-            "VMGROUP",
+            "VMGROUP", "LS_BFF_ACCELERATOR_EXPECTATION",
         )):
             return UNKNOWN
     if _fields(vm, "CONFIDENTIAL_CONFIGURED_PROFILE") and (
@@ -160,13 +160,28 @@ def movement_restricted(vm):
     # portable host/datastore movement evidence. Existing native placement
     # for ordinary PCI workloads remains available; only movement is gated.
     template = _element(vm, "TEMPLATE")
-    return classify_vm(vm) != STANDARD or template is None or any(
+    if classify_vm(vm) != STANDARD or template is None or any(
         _fields(template, name) for name in ("PCI", "IMPORTED", "RAW")
-    )
+    ):
+        return True
+    user = _element(vm, "USER_TEMPLATE")
+    receipt = "LS_BFF_ACCELERATOR_EXPECTATION"
+    if _fields(vm, receipt) or (user is not None and _fields(user, receipt)):
+        return True
+    if _fields(template, receipt):
+        entry = _element(template, receipt)
+        if entry is None or len(entry) != 4 or (entry.text or "").strip():
+            return True
+        return not (
+            _scalar(entry, "VERSION") == "1" and _scalar(entry, "MODE") == "NONE"
+            and _decimal(_scalar(entry, "TEMPLATE_ID"), 2147483647) is not None
+            and _decimal(_scalar(entry, "GROUP_ID"), 2147483647) is not None
+        )
+    return False
 
 
 def native_placement_inventory(raw, now):
-    if len(raw) > 64 * 1024 * 1024 or b"<!DOCTYPE" in raw.upper():
+    if len(raw) > 64 * 1024 * 1024 or b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("invalid native scheduler envelope")
     root = ET.fromstring(raw)
     if root.tag != "SCHEDULER_DRIVER_ACTION" or root.attrib:
@@ -207,7 +222,11 @@ def validate_solution(requirements, current, proposed, capacities):
     for vmid, req in requirements.items():
         alloc = proposed.get(vmid)
         pending = getattr(req.state, "value", None) == "pending"
-        if pending and alloc is not None:
+        old = current.get(vmid)
+        # Include every inbound ordinary allocation as well as PENDING
+        # protected requests. A speculative outbound migration cannot
+        # supply native committed capacity to a new protected allocation.
+        if alloc is not None and (pending or old is None or old.host_id != alloc.host_id):
             pending_memory[alloc.host_id] = pending_memory.get(alloc.host_id, 0) + req.memory
         profile = req.confidential_profile
         if not pending and (profile != STANDARD or req.native_movement_restricted):
@@ -215,6 +234,7 @@ def validate_solution(requirements, current, proposed, capacities):
             if previous is not None and (
                 alloc is None or alloc.host_id != previous.host_id
                 or alloc.dstore_id != previous.dstore_id
+                or getattr(alloc, "dstore_type", None) != getattr(previous, "dstore_type", None)
             ):
                 # A solver must not release fixed allocations implicitly:
                 # its other placements could depend on that imaginary credit.

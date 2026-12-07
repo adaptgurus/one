@@ -115,3 +115,24 @@ class ConfidentialPlacementTests(unittest.TestCase):
             validate_solution({1: ordinary, 2: protected}, {}, {1: alloc, 2: alloc}, caps)
         with self.assertRaises(ValueError):
             validate_solution({1: ordinary}, {}, {99: alloc}, caps)
+
+    def test_enrolled_gpu_receipt_not_portable_even_without_pci(self):
+        gpu = "<LS_BFF_ACCELERATOR_EXPECTATION><VERSION>2</VERSION><MODE>GPU_PASSTHROUGH</MODE></LS_BFF_ACCELERATOR_EXPECTATION>"
+        profiles, _, restricted = native_placement_inventory(self.record(gpu), 1100)
+        self.assertEqual(profiles[1], STANDARD)
+        self.assertEqual(restricted, {1})
+        ordinary = "<LS_BFF_ACCELERATOR_EXPECTATION><VERSION>1</VERSION><MODE>NONE</MODE><TEMPLATE_ID>7</TEMPLATE_ID><GROUP_ID>9</GROUP_ID></LS_BFF_ACCELERATOR_EXPECTATION>"
+        profiles, _, restricted = native_placement_inventory(self.record(ordinary), 1100)
+        self.assertEqual(profiles[1], STANDARD)
+        self.assertEqual(restricted, set())
+
+    def test_inbound_ordinary_reschedule_does_not_supply_speculative_credit(self):
+        req = SimpleNamespace(state=SimpleNamespace(value="pending"),
+            confidential_profile="SEV", native_movement_restricted=True, memory=2256, host_ids={2})
+        ordinary = SimpleNamespace(state=SimpleNamespace(value="resched"),
+            confidential_profile=STANDARD, native_movement_restricted=False, memory=2048, host_ids={2})
+        target = SimpleNamespace(host_id=2, dstore_id=3)
+        original = SimpleNamespace(host_id=4, dstore_id=3)
+        with self.assertRaises(ValueError):
+            validate_solution({1: req, 2: ordinary}, {2: original}, {1: target, 2: target},
+                {2: HostEncryptionCapacity({"SEV": 1}, 4000)})

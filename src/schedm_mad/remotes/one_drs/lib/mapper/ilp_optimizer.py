@@ -696,14 +696,16 @@ class ILPOptimizer(Mapper):
                     <= host_cap.encryption_contexts.get(profile, 0),
                     f"encryption_contexts_{profile.replace('-', '_')}_{host_id}",
                 )
-            pending = [req for req in vm_reqs if req.state is VMState.PENDING]
-            demand = sum_(req.memory * x_next[req.id, host_id] for req in pending)
+            inbound = [
+                req for req in vm_reqs
+                if req.state is VMState.PENDING or prev_alloc.get(req.id) != host_id
+            ]
+            demand = sum_(req.memory * x_next[req.id, host_id] for req in inbound)
             free = max(0, host_cap.encryption_free_memory_mib)
             # Activate the committed-headroom bound only if a protected
-            # placement is selected. The sum of all candidate demand is a
-            # tight upper bound for the otherwise ordinary-only solution.
-            # Never return speculative relocation credit to a protected VM.
-            slack = max(0, sum(req.memory for req in pending) - free)
+            # placement is selected. Count every incoming allocation;
+            # no speculative outgoing relocation credits are permitted.
+            slack = max(0, sum(req.memory for req in inbound) - free)
             for req in protected:
                 model += (
                     demand <= free + slack * (1 - x_next[req.id, host_id]),
