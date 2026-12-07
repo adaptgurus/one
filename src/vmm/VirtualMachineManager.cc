@@ -425,6 +425,26 @@ void VirtualMachineManager::trigger_deploy(int vid)
             return;
         }
 
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        std::string generation;
+        if (protected_vm)
+        {
+            const auto state = vm->get_lcm_state();
+            if (!(state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF ||
+                       state == VirtualMachine::BOOT_UNDEPLOY) ||
+                !vm->begin_confidential_action("DEPLOY"))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native action has no available original dispatch claim");
+                return;
+            }
+            generation = vm->confidential_launch_generation();
+            if (generation.empty() || vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch claim could not be persisted");
+                return;
+            }
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -504,7 +524,13 @@ error_no_tm_command:
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_deploy_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("NO_EFFECT") && vmpool->update(vm.get()) == 0)
+                lcm->trigger_deploy_failed_verified(vid, generation, true);
+        }
+        else
+            lcm->trigger_deploy_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -650,6 +676,26 @@ void VirtualMachineManager::trigger_shutdown(int vid)
             return;
         }
 
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        std::string generation;
+        if (protected_vm)
+        {
+            const auto state = vm->get_lcm_state();
+            if (!(state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF ||
+                       state == VirtualMachine::SHUTDOWN_UNDEPLOY) ||
+                !vm->begin_confidential_action("SHUTDOWN"))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native action has no available original dispatch claim");
+                return;
+            }
+            generation = vm->confidential_launch_generation();
+            if (generation.empty() || vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch claim could not be persisted");
+                return;
+            }
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -713,7 +759,13 @@ error_driver:
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_shutdown_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("NO_EFFECT") && vmpool->update(vm.get()) == 0)
+                lcm->trigger_shutdown_failed_verified(vid, generation, true);
+        }
+        else
+            lcm->trigger_shutdown_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -876,6 +928,26 @@ void VirtualMachineManager::trigger_cancel(int vid)
             return;
         }
 
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        std::string generation;
+        if (protected_vm)
+        {
+            const auto state = vm->get_lcm_state();
+            if (!(state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF ||
+                       state == VirtualMachine::SHUTDOWN_UNDEPLOY) ||
+                !vm->begin_confidential_action("CANCEL"))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native action has no available original dispatch claim");
+                return;
+            }
+            generation = vm->confidential_launch_generation();
+            if (generation.empty() || vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch claim could not be persisted");
+                return;
+            }
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -939,7 +1011,13 @@ error_driver:
 error_common://LCMAction::cancel_failure_action will check state
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_shutdown_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("NO_EFFECT") && vmpool->update(vm.get()) == 0)
+                lcm->trigger_shutdown_failed_verified(vid, generation, true);
+        }
+        else
+            lcm->trigger_shutdown_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -1395,6 +1473,11 @@ void VirtualMachineManager::trigger_driver_cancel(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+        if (memory_encryption::requires_protection(*vm))
+        {
+            vm->log("VMM", Log::ERROR, "Protected original action cannot be superseded by generic driver cancel");
             return;
         }
 

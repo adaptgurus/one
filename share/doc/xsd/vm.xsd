@@ -25,6 +25,7 @@
         <xs:element name="STIME" type="xs:integer"/>
         <xs:element name="ETIME" type="xs:integer"/>
         <xs:element name="DEPLOY_ID" type="xs:string"/>
+        <xs:element name="CONFIDENTIAL_NATIVE_ACTION" type="xs:string" minOccurs="0"/>
         <xs:element name="LOCK" type="LOCK" minOccurs="0" maxOccurs="1"/>
         <xs:element name="MONITORING">
           <xs:complexType>

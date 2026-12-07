@@ -473,6 +473,12 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+        {
+            vm->log("LCM", Log::ERROR, "Original protected native action requires reconciliation");
+            return;
+        }
+
         int uid = vm->get_uid();
         int gid = vm->get_gid();
 
@@ -491,7 +497,8 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
 
         auto lcm_state = vm->get_lcm_state();
 
-        if (hard && (vm->get_state() == VirtualMachine::ACTIVE &&
+        if (hard && !memory_encryption::requires_protection(*vm) &&
+                    (vm->get_state() == VirtualMachine::ACTIVE &&
                      lcm_state == VirtualMachine::SHUTDOWN))
         {
             // Cancel previous shutdown action
@@ -617,9 +624,16 @@ void LifeCycleManager::trigger_undeploy(int vid, bool hard,
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+        {
+            vm->log("LCM", Log::ERROR, "Original protected native action requires reconciliation");
+            return;
+        }
+
         auto lcm_state = vm->get_lcm_state();
 
-        if (hard && (vm->get_state() == VirtualMachine::ACTIVE &&
+        if (hard && !memory_encryption::requires_protection(*vm) &&
+                    (vm->get_state() == VirtualMachine::ACTIVE &&
                      lcm_state == VirtualMachine::SHUTDOWN_UNDEPLOY))
         {
             // Cancel previous undeploy action
@@ -756,9 +770,16 @@ void LifeCycleManager::trigger_poweroff(int vid, bool hard,
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+        {
+            vm->log("LCM", Log::ERROR, "Original protected native action requires reconciliation");
+            return;
+        }
+
         auto lcm_state = vm->get_lcm_state();
 
-        if (hard && (vm->get_state() == VirtualMachine::ACTIVE &&
+        if (hard && !memory_encryption::requires_protection(*vm) &&
+                    (vm->get_state() == VirtualMachine::ACTIVE &&
                      lcm_state == VirtualMachine::SHUTDOWN_POWEROFF))
         {
             // Cancel previous shutdown action
@@ -886,7 +907,7 @@ void LifeCycleManager::trigger_restart(int vid, const RequestAttributes& ra)
         {
             std::string error;
             auto profile = memory_encryption::from_vm(*vm);
-            if (profile == memory_encryption::Profile::INVALID ||
+            if (profile == memory_encryption::Profile::INVALID || vm->confidential_action_pending() ||
                 vm->get_state() != VirtualMachine::POWEROFF || !vm->hasHistory())
             {
                 vm->log("LCM", Log::ERROR, "Unresolved protected restart rejected at effect boundary");

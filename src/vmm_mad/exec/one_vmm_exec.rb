@@ -139,9 +139,11 @@ class VmmAction
     #  @param [Array] of steps
     #  @param [String] additional informartion to prepend to action information
     def run(steps, extra_info = nil)
-        if protected_lifecycle? && !steps.empty? && !prepare_protected_lifecycle
+        if protected_lifecycle? && (steps.empty? || !prepare_protected_lifecycle)
             result = DriverExecHelper::RESULT[:failure]
-            @data[:failed_info] = 'Protected native remote contract or generation unavailable'
+            @vmm.log(@id, 'Protected native action rejected before original effect steps')
+            @data[:failed_info] = 'CCV2_NO_EFFECT'
+            extra_info = nil
         else
             result = execute_steps(steps)
         end
@@ -206,7 +208,14 @@ class VmmAction
                           hid&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
                           stime&.match?(/\A[1-9][0-9]{0,11}\z/)
 
-        "CCV1:#{seq}:#{hid}:#{stime}"
+        claims = @xml_data.get_elements('VM/CONFIDENTIAL_NATIVE_ACTION')
+        return nil unless claims.length == 1 && claims.first.namespace.empty? &&
+                          claims.first.attributes.empty? && claims.first.elements.empty?
+        match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL):PENDING\z/)
+        return nil unless match && match[1].to_i <= 9_007_199_254_740_991 &&
+                          match[2] == @main_action.to_s.upcase
+
+        "CCV2:#{seq}:#{hid}:#{stime}:#{match[1]}:#{match[2]}"
     end
 
     def protected_parameters(values)

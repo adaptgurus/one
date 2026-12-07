@@ -2606,8 +2606,11 @@ string& VirtualMachine::to_xml_extended(string& xml, int n_history, bool sa) con
         << "<RESCHED>"   << resched   << "</RESCHED>"
         << "<STIME>"     << stime     << "</STIME>"
         << "<ETIME>"     << etime     << "</ETIME>"
-        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>"
-        << lock_db_to_xml(lock_str)
+        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>";
+    if (memory_encryption::requires_protection(*this) || confidential_action.pending())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION>" << confidential_action.encode()
+            << "</CONFIDENTIAL_NATIVE_ACTION>";
+    oss << lock_db_to_xml(lock_str)
         << monitoring.to_xml()
         << _sched_actions.to_xml(tmp_xml)
         << obj_template->to_xml(template_xml, sas_xml)
@@ -2828,6 +2831,23 @@ int VirtualMachine::from_xml(const string &xml_str)
     rc += xpath<time_t>(etime, "/VM/ETIME", 0);
     rc += xpath(deploy_id, "/VM/DEPLOY_ID", "");
 
+    // Do not normalize a malformed persisted claim into an idle dispatch.
+    std::vector<xmlNodePtr> action_nodes;
+    ObjectXML::get_nodes("/VM/CONFIDENTIAL_NATIVE_ACTION", action_nodes);
+    const bool legacy_action_record = action_nodes.empty();
+    confidential_action = ConfidentialNativeAction{};
+    if (!action_nodes.empty())
+    {
+        const auto node = action_nodes.front();
+        if (action_nodes.size() != 1 || node->ns != nullptr ||
+            node->properties != nullptr || node->children == nullptr ||
+            node->children->next != nullptr || node->children->type != XML_TEXT_NODE ||
+            node->children->content == nullptr ||
+            !confidential_action.load(reinterpret_cast<const char*>(node->children->content)))
+            confidential_action.quarantine();
+    }
+    ObjectXML::free_nodes(action_nodes);
+
     // Permissions
     rc += perms_from_xml();
 
@@ -2858,6 +2878,15 @@ int VirtualMachine::from_xml(const string &xml_str)
         return -1;
     }
     rc += obj_template->from_xml_node(content[0]);
+
+    // A pre-upgrade transient/UNKNOWN protected VM has no reliable original
+    // action claim. Preserve it for reconciliation, not automatic dispatch.
+    if (legacy_action_record && memory_encryption::requires_protection(*this) &&
+        state == ACTIVE && (lcm_state == UNKNOWN || lcm_state == BOOT ||
+        lcm_state == BOOT_POWEROFF || lcm_state == BOOT_UNDEPLOY ||
+        lcm_state == SHUTDOWN || lcm_state == SHUTDOWN_POWEROFF ||
+        lcm_state == SHUTDOWN_UNDEPLOY))
+        confidential_action.quarantine();
 
     // Bug #6996: Remove Scheduled Action from the template
     obj_template->erase("SCHED_ACTION");

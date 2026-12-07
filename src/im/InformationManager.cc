@@ -504,6 +504,8 @@ void InformationManager::_vm_state(unique_ptr<im_msg_t> msg)
             continue;
         }
 
+        lcm->reconcile_confidential_acknowledgement(*vm);
+
         // Reconcile only ordinary legacy assignments, never an encrypted
         // reservation, with a current exact live-domain observation. Both
         // locks follow the original VM -> host capacity update order.
@@ -622,6 +624,8 @@ void InformationManager::_vm_state(unique_ptr<im_msg_t> msg)
         {
             continue;
         }
+
+        lcm->reconcile_confidential_acknowledgement(*vm);
 
         if (vm->get_state() != VirtualMachine::ACTIVE || (
                     vm->get_lcm_state() != VirtualMachine::UNKNOWN &&

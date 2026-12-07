@@ -321,6 +321,12 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
     oss << "Terminating VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -376,7 +382,7 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
                     break;
 
                 case VirtualMachine::SHUTDOWN:
-                    if (hard)
+                    if (hard && !memory_encryption::requires_protection(*vm))
                     {
                         // Override previous (probably freezed) shutdown action
                         lcm->trigger_shutdown(vid, hard, ra);
@@ -416,6 +422,12 @@ int DispatchManager::undeploy(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
     oss << "Undeploying VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -433,7 +445,7 @@ int DispatchManager::undeploy(int vid, bool hard, const RequestAttributes& ra,
             lcm->trigger_undeploy(vid, ra);
         }
     }
-    else if ( hard &&
+    else if ( hard && !memory_encryption::requires_protection(*vm) &&
               vm->get_state() == VirtualMachine::ACTIVE &&
               vm->get_lcm_state() == VirtualMachine::SHUTDOWN_UNDEPLOY)
     {
@@ -474,6 +486,12 @@ int DispatchManager::poweroff(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
     oss << "Powering off VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -492,7 +510,7 @@ int DispatchManager::poweroff(int vid, bool hard, const RequestAttributes& ra,
             lcm->trigger_poweroff(vid, ra);
         }
     }
-    else if (hard &&
+    else if (hard && !memory_encryption::requires_protection(*vm) &&
              vm->get_state() == VirtualMachine::ACTIVE &&
              lcm_state == VirtualMachine::SHUTDOWN_POWEROFF )
     {
@@ -749,6 +767,12 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
     }
 
     const auto profile = memory_encryption::from_vm(*vm);

@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "DispatchManager.h"
+#include "MemoryEncryptionProfile.h"
 #include "NebulaLog.h"
 #include "Quotas.h"
 #include "Nebula.h"
@@ -206,12 +207,27 @@ void DispatchManager::trigger_undeploy_success(int vid)
 
 void DispatchManager::trigger_poweroff_success(int vid)
 {
-    trigger([this, vid]
+    trigger_poweroff_verified(vid, "");
+}
+
+void DispatchManager::trigger_poweroff_verified(int vid, const std::string& generation)
+{
+    trigger([this, vid, generation]
     {
         auto vm = vmpool->get(vid);
 
         if (!vm)
         {
+            return;
+        }
+
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        if (protected_vm && (!vm->confidential_generation_matches(generation) ||
+            !vm->confidential_action_result("SUCCESS") ||
+            !(vm->confidential_action_matches("SHUTDOWN") || vm->confidential_action_matches("CANCEL")) ||
+            vm->get_lcm_state() != VirtualMachine::SHUTDOWN_POWEROFF))
+        {
+            vm->log("DiM", Log::ERROR, "Ignored unmatched protected poweroff completion");
             return;
         }
 
@@ -234,6 +250,8 @@ void DispatchManager::trigger_poweroff_success(int vid)
             vm->set_state(VirtualMachine::POWEROFF);
 
             vm->set_state(VirtualMachine::LCM_INIT);
+            if (protected_vm)
+                vm->settle_confidential_action();
 
             time_t the_time = time(0);
 
@@ -241,7 +259,8 @@ void DispatchManager::trigger_poweroff_success(int vid)
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && protected_vm)
+                return;
 
             int uid = vm->get_uid();
             int gid = vm->get_gid();

@@ -93,10 +93,16 @@ public:
     void trigger_deploy_success(int vid);
     void trigger_deploy_verified(int vid, const std::string& generation);
     void trigger_deploy_failure(int vid);
+    void trigger_deploy_failed_verified(int vid, const std::string& generation, bool no_effect);
 
     void trigger_shutdown_success(int vid);
     void trigger_shutdown_verified(int vid, const std::string& generation);
     void trigger_shutdown_failure(int vid);
+    void trigger_shutdown_failed_verified(int vid, const std::string& generation, bool no_effect);
+
+    // Requeue only a previously persisted original acknowledgement. The
+    // monitor supplies no new launch, shutdown or absence authority.
+    void reconcile_confidential_acknowledgement(const VirtualMachine& vm);
 
     void trigger_monitor_suspend(int vid);
     void trigger_monitor_done(int vid);

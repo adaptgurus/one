@@ -68,16 +68,16 @@ int VirtualMachinePool::update(PoolObjectSQL * objsql)
         return -1;
     }
 
-    if ( HookStateVM::trigger(vm) )
-    {
-        std::string event = HookStateVM::format_message(vm);
-
-        Nebula::instance().get_hm()->trigger_send_event(event);
-    }
+    const bool changed = HookStateVM::trigger(vm);
+    std::string event = changed ? HookStateVM::format_message(vm) : "";
 
     vm->set_prev_state();
-
-    return vm->update(db);
+    const int rc = vm->update(db);
+    if (rc != 0)
+        return rc;
+    if (changed)
+        Nebula::instance().get_hm()->trigger_send_event(event);
+    return 0;
 };
 
 

@@ -143,7 +143,8 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
             string generation, deploy_id, trailing;
             input >> generation;
             const auto state = vm->get_lcm_state();
-            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("DEPLOY") ||
                 (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
                  state != VirtualMachine::BOOT_UNDEPLOY))
             {
@@ -153,9 +154,15 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
             auto lcm = Nebula::instance().get_lcm();
             if (msg->status() != "SUCCESS")
             {
+                string evidence;
+                input >> evidence;
+                const bool no_effect = evidence == "CCV2_NO_EFFECT" && !(input >> trailing);
                 log_error(vm.get(), "", "Protected deployment failed or outcome unknown");
+                if (!vm->acknowledge_confidential_action(no_effect ? "NO_EFFECT" : "UNKNOWN") ||
+                    vmpool->update(vm.get()) != 0)
+                    return;
                 vm.reset();
-                lcm->trigger_deploy_failure(id);
+                lcm->trigger_deploy_failed_verified(id, generation, no_effect);
                 return;
             }
             input >> deploy_id;
@@ -164,10 +171,14 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
                 !one_util::icasecmp(os->vector_value("UUID"), deploy_id))
             {
                 log_error(vm.get(), "", "Protected deployment UUID acknowledgement mismatch");
+                if (!vm->acknowledge_confidential_action("UNKNOWN") || vmpool->update(vm.get()) != 0)
+                    return;
                 vm.reset();
-                lcm->trigger_deploy_failure(id);
+                lcm->trigger_deploy_failed_verified(id, generation, false);
                 return;
             }
+            if (!vm->acknowledge_confidential_action("SUCCESS"))
+                return;
             vm->set_deploy_id(deploy_id);
             if (vmpool->update(vm.get()) != 0)
             {
@@ -231,7 +242,7 @@ void VirtualMachineManager::_shutdown(unique_ptr<vm_msg_t> msg)
     }
 
     {
-        auto vm = vmpool->get_ro(id);
+        auto vm = vmpool->get(id);
         if (!vm)
             return;
         if (memory_encryption::requires_protection(*vm))
@@ -240,7 +251,8 @@ void VirtualMachineManager::_shutdown(unique_ptr<vm_msg_t> msg)
             string generation, evidence, trailing;
             input >> generation;
             const auto state = vm->get_lcm_state();
-            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("SHUTDOWN") ||
                 (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
                  state != VirtualMachine::SHUTDOWN_UNDEPLOY))
             {
@@ -250,11 +262,16 @@ void VirtualMachineManager::_shutdown(unique_ptr<vm_msg_t> msg)
             input >> evidence;
             const bool verified = msg->status() == "SUCCESS" &&
                                   evidence == "CCV1_ABSENT" && !(input >> trailing);
+            const bool no_effect = msg->status() != "SUCCESS" &&
+                                   evidence == "CCV2_NO_EFFECT" && !(input >> trailing);
+            if (!vm->acknowledge_confidential_action(verified ? "SUCCESS" : (no_effect ? "NO_EFFECT" : "UNKNOWN")) ||
+                vmpool->update(vm.get()) != 0)
+                return;
             vm.reset();
             if (verified)
                 lcm->trigger_shutdown_verified(id, generation);
             else
-                lcm->trigger_shutdown_failure(id);
+                lcm->trigger_shutdown_failed_verified(id, generation, no_effect);
             return;
         }
     }
@@ -340,7 +357,7 @@ void VirtualMachineManager::_cancel(unique_ptr<vm_msg_t> msg)
     }
 
     {
-        auto vm = vmpool->get_ro(id);
+        auto vm = vmpool->get(id);
         if (!vm)
             return;
         if (memory_encryption::requires_protection(*vm))
@@ -349,7 +366,8 @@ void VirtualMachineManager::_cancel(unique_ptr<vm_msg_t> msg)
             string generation, evidence, trailing;
             input >> generation;
             const auto state = vm->get_lcm_state();
-            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("CANCEL") ||
                 (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
                  state != VirtualMachine::SHUTDOWN_UNDEPLOY))
             {
@@ -359,11 +377,16 @@ void VirtualMachineManager::_cancel(unique_ptr<vm_msg_t> msg)
             input >> evidence;
             const bool verified = msg->status() == "SUCCESS" &&
                                   evidence == "CCV1_ABSENT" && !(input >> trailing);
+            const bool no_effect = msg->status() != "SUCCESS" &&
+                                   evidence == "CCV2_NO_EFFECT" && !(input >> trailing);
+            if (!vm->acknowledge_confidential_action(verified ? "SUCCESS" : (no_effect ? "NO_EFFECT" : "UNKNOWN")) ||
+                vmpool->update(vm.get()) != 0)
+                return;
             vm.reset();
             if (verified)
                 lcm->trigger_shutdown_verified(id, generation);
             else
-                lcm->trigger_shutdown_failure(id);
+                lcm->trigger_shutdown_failed_verified(id, generation, no_effect);
             return;
         }
     }

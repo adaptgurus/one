@@ -294,6 +294,39 @@ void LifeCycleManager::trigger_save_failure(int vid)
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+void LifeCycleManager::reconcile_confidential_acknowledgement(const VirtualMachine& vm)
+{
+    if (!memory_encryption::requires_protection(vm) || !vm.confidential_action_pending())
+        return;
+    const auto generation = vm.confidential_launch_generation();
+    const auto state = vm.get_lcm_state();
+    if (generation.empty())
+        return;
+    const bool success = vm.confidential_action_result("SUCCESS");
+    const bool no_effect = vm.confidential_action_result("NO_EFFECT");
+    if (!success && !no_effect && !vm.confidential_action_result("UNKNOWN"))
+        return; // A dispatch alone is not a receipt.
+    const int id = vm.get_oid();
+    if (vm.confidential_action_matches("DEPLOY") &&
+        (state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF ||
+         state == VirtualMachine::BOOT_UNDEPLOY))
+    {
+        if (success)
+            trigger_deploy_verified(id, generation);
+        else
+            trigger_deploy_failed_verified(id, generation, no_effect);
+    }
+    else if ((vm.confidential_action_matches("SHUTDOWN") || vm.confidential_action_matches("CANCEL")) &&
+             (state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF ||
+              state == VirtualMachine::SHUTDOWN_UNDEPLOY))
+    {
+        if (success)
+            trigger_shutdown_verified(id, generation);
+        else
+            trigger_shutdown_failed_verified(id, generation, no_effect);
+    }
+}
+
 void LifeCycleManager::trigger_deploy_success(int vid)
 {
     trigger_deploy_verified(vid, "");
@@ -313,7 +346,9 @@ void LifeCycleManager::trigger_deploy_verified(int vid, const std::string& gener
         if (memory_encryption::requires_protection(*vm))
         {
             const auto state = vm->get_lcm_state();
-            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_result("SUCCESS") ||
+                !vm->confidential_action_matches("DEPLOY") ||
                 (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
                  state != VirtualMachine::BOOT_UNDEPLOY))
             {
@@ -381,6 +416,8 @@ void LifeCycleManager::trigger_deploy_verified(int vid, const std::string& gener
                   vm->get_lcm_state() == VirtualMachine::BOOT_FAILURE )
         {
             vm->set_state(VirtualMachine::RUNNING);
+            if (memory_encryption::requires_protection(*vm))
+                vm->settle_confidential_action();
 
             vm->clear_action();
 
@@ -390,7 +427,11 @@ void LifeCycleManager::trigger_deploy_verified(int vid, const std::string& gener
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+            {
+                vm->log("LCM", Log::ERROR, "Protected launch completion persistence failed");
+                return;
+            }
         }
         else if ( vm->get_lcm_state() != VirtualMachine::RUNNING)
         {
@@ -417,13 +458,34 @@ void LifeCycleManager::trigger_deploy_verified(int vid, const std::string& gener
 
 void LifeCycleManager::trigger_deploy_failure(int vid)
 {
-    trigger([this, vid]
+    trigger_deploy_failed_verified(vid, "", false);
+}
+
+void LifeCycleManager::trigger_deploy_failed_verified(int vid, const std::string& generation, bool no_effect)
+{
+    trigger([this, vid, generation, no_effect]
     {
         auto vm = vmpool->get(vid);
 
         if ( vm == nullptr )
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_result(no_effect ? "NO_EFFECT" : "UNKNOWN") || !vm->confidential_action_matches("DEPLOY") ||
+                !(state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF || state == VirtualMachine::BOOT_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Ignored unmatched protected native failure");
+                return;
+            }
+            // Only a positive pre-effect rejection can settle the original
+            // claim. Unknown remote outcome remains fenced from replay.
+            if (no_effect)
+                vm->settle_confidential_action();
         }
 
         int plan_id   = vm->plan_id();
@@ -498,7 +560,8 @@ void LifeCycleManager::trigger_deploy_failure(int vid)
 
         vmpool->update_history(vm.get());
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+            return;
 
         if (plan_id >= -1)
         {
@@ -532,7 +595,9 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
         if (memory_encryption::requires_protection(*vm))
         {
             const auto state = vm->get_lcm_state();
-            if (generation.empty() || generation != vm->confidential_launch_generation() ||
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_result("SUCCESS") ||
+                !(vm->confidential_action_matches("SHUTDOWN") || vm->confidential_action_matches("CANCEL")) ||
                 (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
                  state != VirtualMachine::SHUTDOWN_UNDEPLOY))
             {
@@ -563,6 +628,8 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
             //                   EPILOG STATE
             //----------------------------------------------------
             vm->set_state(VirtualMachine::EPILOG);
+            if (memory_encryption::requires_protection(*vm))
+                vm->settle_confidential_action();
 
             if ( !vmm->is_keep_snapshots(vm->get_vmm_mad()) )
             {
@@ -575,7 +642,8 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+                return;
 
             //----------------------------------------------------
 
@@ -586,6 +654,15 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
             //----------------------------------------------------
             //                POWEROFF STATE
             //----------------------------------------------------
+
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // The original dispatch callback consumes the still-pending
+                // claim with the POWEROFF row and running quota transition.
+                // Do not touch unqualified historical snapshot state here.
+                dm->trigger_poweroff_verified(vid, generation);
+                return;
+            }
 
             if ( !vmm->is_keep_snapshots(vm->get_vmm_mad()) )
             {
@@ -605,6 +682,8 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
             //----------------------------------------------------
 
             vm->set_state(VirtualMachine::EPILOG_UNDEPLOY);
+            if (memory_encryption::requires_protection(*vm))
+                vm->settle_confidential_action();
 
             if ( !vmm->is_keep_snapshots(vm->get_vmm_mad()) )
             {
@@ -617,7 +696,8 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+                return;
 
             //----------------------------------------------------
 
@@ -657,13 +737,34 @@ void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& gen
 
 void LifeCycleManager::trigger_shutdown_failure(int vid)
 {
-    trigger([this, vid]
+    trigger_shutdown_failed_verified(vid, "", false);
+}
+
+void LifeCycleManager::trigger_shutdown_failed_verified(int vid, const std::string& generation, bool no_effect)
+{
+    trigger([this, vid, generation, no_effect]
     {
         auto vm = vmpool->get(vid);
 
         if ( vm == nullptr )
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_result(no_effect ? "NO_EFFECT" : "UNKNOWN") || !(vm->confidential_action_matches("SHUTDOWN") || vm->confidential_action_matches("CANCEL")) ||
+                !(state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF || state == VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Ignored unmatched protected native failure");
+                return;
+            }
+            // Only a positive pre-effect rejection can settle the original
+            // claim. Unknown remote outcome remains fenced from replay.
+            if (no_effect)
+                vm->settle_confidential_action();
         }
 
         if ( vm->get_lcm_state() == VirtualMachine::SHUTDOWN ||
@@ -681,7 +782,8 @@ void LifeCycleManager::trigger_shutdown_failure(int vid)
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+                return;
 
             vm->log("LCM", Log::INFO, memory_encryption::requires_protection(*vm) ?
                     "Protected shutdown not established; reservation retained." :

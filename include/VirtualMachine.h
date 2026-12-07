@@ -26,6 +26,7 @@
 #include "Image.h"
 #include "NebulaLog.h"
 #include "Backups.h"
+#include "ConfidentialNativeAction.h"
 
 #include <algorithm>
 #include <time.h>
@@ -484,10 +485,38 @@ public:
 
     std::string confidential_launch_generation() const
     {
-        if (!history || history->seq < 0 || history->hid < 0 || history->stime <= 0)
-            return "";
-        return "CCV1:" + std::to_string(history->seq) + ":" +
-               std::to_string(history->hid) + ":" + std::to_string(history->stime);
+        return history ? confidential_action.generation(history->seq, history->hid,
+                                                         history->stime) : "";
+    }
+
+    bool begin_confidential_action(const std::string& action)
+    {
+        return hasHistory() && history->seq >= 0 && history->hid >= 0 &&
+               history->stime > 0 && confidential_action.begin(action);
+    }
+
+    bool confidential_action_pending() const { return confidential_action.pending(); }
+
+    bool confidential_action_matches(const std::string& action) const
+    {
+        return confidential_action.matches(action);
+    }
+
+    bool acknowledge_confidential_action(const std::string& result)
+    {
+        return confidential_action.acknowledge(result);
+    }
+
+    bool confidential_action_result(const std::string& result) const
+    {
+        return confidential_action.has_result(result);
+    }
+
+    void settle_confidential_action() { confidential_action.settle(); }
+
+    bool confidential_generation_matches(const std::string& generation) const
+    {
+        return !generation.empty() && generation == confidential_launch_generation();
     }
 
     bool is_history_open() const
@@ -1997,6 +2026,8 @@ private:
      *  Deployment specific identification string, as returned by the VM driver
      */
     std::string      deploy_id;
+
+    ConfidentialNativeAction confidential_action;
 
     /**
      *  History record, for the current host

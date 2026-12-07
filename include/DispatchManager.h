@@ -596,6 +596,7 @@ public:
     void trigger_undeploy_success(int vid);
 
     void trigger_poweroff_success(int vid);
+    void trigger_poweroff_verified(int vid, const std::string& generation);
 
     void trigger_done(int vid);
 
