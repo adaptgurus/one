@@ -24,6 +24,10 @@ expected_name=""
 if [ "$3" = "CCV1" ]; then
     expected_name="$4"
     [[ "$expected_name" =~ ^one-[0-9]+$ ]] || exit 1
+    if ! kvm_confidential_local_connection; then
+        error_message "Qualified local confidential domain absence cannot be established"
+        exit 1
+    fi
 fi
 
 TIMEOUT=60
@@ -35,14 +39,18 @@ function destroy_and_monitor
     [ "$presence" -eq 0 ] && return 0
     [ "$presence" -eq 1 ] || return 1
 
-    # Get datastore path to get vm.xml
-    DATASTORE="$(/var/tmp/one/vgpu "DATASTORE" "$deploy_id")"
+    # Only ordinary workloads can have native mediated GPU state.
+    if [ -z "$expected_name" ]; then
+        DATASTORE="$(/var/tmp/one/vgpu "DATASTORE" "$deploy_id")"
+    fi
 
     virsh --connect "$LIBVIRT_URI" destroy "$deploy_id" || return 1
     kvm_domain_absence "$deploy_id" "$expected_name" || return 1
 
     # Destroy vGPU (only if supported by node)
-    (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$DATASTORE/vm.xml"
+    if [ -z "$expected_name" ]; then
+        (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$DATASTORE/vm.xml"
+    fi
     return 0
 }
 

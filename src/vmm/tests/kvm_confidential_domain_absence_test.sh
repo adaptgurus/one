@@ -4,7 +4,12 @@
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 source "$ROOT/mad/sh/scripts_common.sh"
+# The ordinary absence helper still supports the configured connection;
+# protected lifecycle must independently require the qualified local URI.
+LIBVIRT_URI="qemu:///system"
+kvm_confidential_local_connection
 LIBVIRT_URI="qemu:///fixture"
+! kvm_confidential_local_connection
 id="12345678-1234-1234-1234-123456789abc"
 expected="one-123"
 mock_mode=absent

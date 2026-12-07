@@ -29,6 +29,10 @@ expected_name=""
 if [ "$3" = "CCV1" ]; then
     expected_name="$4"
     [[ "$expected_name" =~ ^one-[0-9]+$ ]] || exit 1
+    if ! kvm_confidential_local_connection; then
+        error_message "Qualified local confidential domain absence cannot be established"
+        exit 1
+    fi
 fi
 kvm_domain_absence "$deploy_id" "$expected_name"
 case $? in
@@ -114,7 +118,9 @@ if ! kvm_domain_absence "$deploy_id" "$expected_name"; then
 fi
 
 # Destroy vGPU. Only if supported by node
-(sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$VMDIR/vm.xml"
+if [ -z "$expected_name" ]; then
+    (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$VMDIR/vm.xml"
+fi
 
 # Compact memory
 if [ "x$CLEANUP_MEMORY_ON_STOP" = "xyes" ]; then

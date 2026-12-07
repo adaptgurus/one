@@ -41,8 +41,19 @@ require_relative '../../../lib/memory_encryption_capabilities'
 observed_at = Time.now.to_i
 result = MemoryEncryptionCapabilities.unknown(observed_at)
 begin
+    # Load the same trusted KVM remote configuration as the launch scripts.
+    # A failed/missing configuration or nonlocal URI is not a hardware
+    # capability for the V1 local /dev/kvm and /dev/sev observation.
+    kvmrc = File.expand_path('../../../../etc/vmm/kvm/kvmrc', __dir__)
+    uri, _stderr, config_status = Open3.capture3(
+        'timeout', '--kill-after=2s', '10s', 'bash', '-c',
+        'unset LIBVIRT_URI; . "$1" >/dev/null || exit 1; printf "%s" "$LIBVIRT_URI"',
+        'memory-encryption-config', kvmrc
+    )
+    raise 'Unqualified confidential libvirt connection' unless config_status.success? && uri == 'qemu:///system'
+
     xml, _stderr, status = Open3.capture3(
-        'timeout', '--kill-after=2s', '15s', 'virsh', '-c', 'qemu:///system',
+        'timeout', '--kill-after=2s', '15s', 'virsh', '-c', uri,
         'domcapabilities', '--virttype', 'kvm', '--arch', 'x86_64', '--machine', 'q35'
     )
     if status.success?
@@ -54,7 +65,7 @@ begin
             File.chardev?('/dev/kvm') && File.chardev?('/dev/sev')
         )
         names, _stderr, list_status = Open3.capture3(
-            'timeout', '--kill-after=2s', '15s', 'virsh', '-c', 'qemu:///system',
+            'timeout', '--kill-after=2s', '15s', 'virsh', '-c', uri,
             '--readonly', 'list', '--name'
         )
         MemoryEncryptionCapabilities.apply_active_inventory(result, names) if list_status.success?

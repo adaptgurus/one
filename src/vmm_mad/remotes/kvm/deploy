@@ -111,6 +111,20 @@ if [ "$import_count" != "0" ]; then
 fi
 
 if [ -n "$expected_policy" ]; then
+    if ! kvm_confidential_local_connection; then
+        error_message "Confidential V1 requires the qualified local system libvirt connection"
+        exit 1
+    fi
+
+    # Reject serialized state from unqualified recovery before touching
+    # firmware variables, device preparation or the original vTPM directory.
+    # Case aliases and copies in TEMPLATE are not an authorized import.
+    injected_tpm=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="TPM_STATE"] | /VM/USER_TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="TPM_STATE"])' "$VM_RECORD" 2>/dev/null) || exit 1
+    if [ "$injected_tpm" != "0" ]; then
+        error_message "Unqualified confidential TPM state import"
+        exit 1
+    fi
+
     # A confidential guest must not execute until its effective libvirt
     # domain XML has been read back and checked. Never pause ordinary VMs.
     vm_id=$(xmllint --nonet --xpath 'string(/VM/ID)' "$VM_RECORD" 2>/dev/null) || exit 1
@@ -201,22 +215,18 @@ fi
 # Create vGPU following NVIDIA official guide:
 #     https://docs.nvidia.com/grid/latest/pdf/grid-vgpu-user-guide.pdf
 #-------------------------------------------------------------------------------
-(sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "CREATE" "$DEP_FILE_LOCATION/vm.xml"
+# Protected legacy memory profiles exclude PCI/vGPU devices at native
+# admission. Do not invoke an unrelated privileged vGPU preparation helper.
+if [ -z "$expected_policy" ]; then
+    (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "CREATE" "$DEP_FILE_LOCATION/vm.xml"
+fi
 
 #---------------------------------------------------------------------------
 # Recover vTPM directory
 #---------------------------------------------------------------------------
 
-# Confidential restore is not yet qualified. Native same-site state already
-# on disk is distinct from a user-supplied serialized TPM archive.
-if [ -n "$expected_policy" ]; then
-    injected_tpm=$(xmllint --nonet --xpath 'count(/VM/USER_TEMPLATE/TPM_STATE)' "$VM_RECORD" 2>/dev/null) || exit 1
-    if [ "$injected_tpm" != "0" ]; then
-        error_message "Unqualified confidential TPM state import"
-        exit 1
-    fi
-fi
-
+# Confidential serialized state was rejected before firmware/device
+# preparation. Existing same-site state is not an imported recovery archive.
 # If there's no saved TPM, try to get it from template (after backup restores)
 if [ -z "$expected_policy" ] && [ ! -d "$DEP_FILE_LOCATION/tpm" ]; then
     {

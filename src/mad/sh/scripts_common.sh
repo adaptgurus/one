@@ -439,6 +439,13 @@ function force_shutdown {
 # KVM domain lookup: 0 exact identity absent, 1 present,
 # 2 inventory/identity unavailable or inconsistent.
 # Do not infer absence from a failed dominfo command.
+# Confidential V1 hardware and context observations are qualified only
+# against this local system connection. Do not treat an empty inventory
+# from another libvirt connection as protected domain absence.
+kvm_confidential_local_connection() {
+    [ "${LIBVIRT_URI:-}" = "qemu:///system" ]
+}
+
 function kvm_domain_absence {
     local identifier="$1" expected_name="$2" inventory names actual_name
     [ -n "$identifier" ] || return 2
