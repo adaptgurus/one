@@ -34,6 +34,7 @@ def parse(hosts):
     parser=OptimizerParser.__new__(OptimizerParser)
     parser._reserve_input = None
     parser._reserve_state = None
+    parser._confidential_capacity = {}
     parser.scheduler_driver_action=NS(host_pool=NS(host=hosts))
     parser.config={"PREDICTIVE":0}
     with patch.object(OptimizerParser,"_parse_local_dstore_capacities",return_value={}), \

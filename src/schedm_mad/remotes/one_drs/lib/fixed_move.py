@@ -67,6 +67,8 @@ def fixed_plan(parser, request: FixedMove):
     if len(targets) != 1 or len(selected) != 1:
         raise ValueError("Fixed move lacks complete native demand and destination")
     target, vm = targets[0], selected[0]
+    if vm.native_movement_restricted or vm.confidential_profile != "STANDARD":
+        raise ValueError("Explicit movement of protected workload is not qualified")
     # This read-only check also applies to explicit unprotected clusters. The
     # native final test-and-reserve repeats it under the real object locks.
     committed_memory = target.committed_memory if target.committed_memory is not None else target.memory.usage

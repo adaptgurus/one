@@ -35,6 +35,8 @@ def parser():
             # This fixed-move fixture has no production optimization context,
             # exactly as the real parser initializes that legacy input scope.
             self._automation_context = None
+            self._confidential_requirements = {req.id: req for req in requirements}
+            self._confidential_capacity = {}
         def build_optimizer(self):
             return self.optimizer
         # Real unchanged production proof producer; no mock proof/solver.
@@ -59,6 +61,16 @@ class FixedMoveTests(unittest.TestCase):
         self.assertEqual(output.findtext("ADMISSION_PROOF/STEPS"), "1")
         self.assertEqual(native.optimizer._curr_placement, before)
         self.assertEqual(native._reserve_state, material)
+
+    def test_protected_resident_cannot_use_explicit_fixed_move(self):
+        native = parser()
+        hosts, reqs, policy, groups, background, recovery, degraded = native._reserve_state
+        protected = [replace(req, confidential_profile="SEV", native_movement_restricted=True)
+                     if req.id == 42 else req for req in reqs]
+        native._reserve_state = (hosts, protected, policy, groups, background, recovery, degraded)
+        native._confidential_requirements = {req.id: req for req in protected}
+        with self.assertRaisesRegex(ValueError, "protected workload"):
+            fixed_plan(native, FixedMove("a"*64, 42, 1, False))
 
     def test_caller_cannot_supply_destination_outside_native_match(self):
         native = parser()

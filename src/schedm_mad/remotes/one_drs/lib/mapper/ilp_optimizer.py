@@ -698,6 +698,36 @@ class ILPOptimizer(Mapper):
                 f"mem_constraint_for_host_{host_id}"
             )
 
+        # Original native SEV/SEV-ES contexts are independent consumable
+        # reservations. Enforce aggregate allocation, not one per-VM flag.
+        for host_id, vm_reqs in self._host_vm_matches.items():
+            host_cap = all_host_caps[host_id]
+            protected = [
+                req for req in vm_reqs
+                if req.state is VMState.PENDING and req.confidential_profile != "STANDARD"
+            ]
+            if not protected:
+                continue
+            for profile in sorted({req.confidential_profile for req in protected}):
+                model += (
+                    sum_(x_next[req.id, host_id] for req in protected
+                         if req.confidential_profile == profile)
+                    <= host_cap.encryption_contexts.get(profile, 0),
+                    f"encryption_contexts_{profile.replace('-', '_')}_{host_id}",
+                )
+            inbound = [
+                req for req in vm_reqs
+                if req.state is VMState.PENDING or prev_alloc.get(req.id) != host_id
+            ]
+            demand = sum_(req.memory * x_next[req.id, host_id] for req in inbound)
+            free = max(0, host_cap.encryption_free_memory_mib)
+            slack = max(0, sum(req.memory for req in inbound) - free)
+            for req in protected:
+                model += (
+                    demand <= free + slack * (1 - x_next[req.id, host_id]),
+                    f"encryption_committed_memory_{host_id}_{req.id}",
+                )
+
         # The number of CPU cores demanded by all VMs allocated to a
         # host cannot exceed the number of CPU cores of that host.
         # .. math::
