@@ -2752,6 +2752,11 @@ string& VirtualMachine::to_xml_short(string& xml)
         << "<CONFIDENTIAL_CONFIGURED_PROFILE>"
         << memory_encryption::configured_name(memory_encryption::from_vm(*this))
         << "</CONFIDENTIAL_CONFIGURED_PROFILE>";
+    // Preserve the controller-owned claim in short inventory. Browser
+    // consumers project only bounded status, not the original sequence.
+    if (memory_encryption::requires_protection(*this) || confidential_action.pending())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION>" << confidential_action.encode()
+            << "</CONFIDENTIAL_NATIVE_ACTION>";
 
     if (locked != PoolObjectSQL::ST_NONE)
     {
