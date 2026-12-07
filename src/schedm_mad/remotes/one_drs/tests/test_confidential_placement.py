@@ -98,4 +98,20 @@ class ConfidentialPlacementTests(unittest.TestCase):
         constraints = solver._model.constraints
         self.assertIn("encryption_contexts_SEV_2", constraints)
         self.assertIn("encryption_contexts_SEV_ES_2", constraints)
-        self.assertIn("encryption_committed_memory_2", constraints)
+        for req in reqs:
+            self.assertIn(f"encryption_committed_memory_2_{req.id}", constraints)
+
+    def test_ordinary_only_solution_does_not_consume_protected_headroom(self):
+        ordinary = SimpleNamespace(state=SimpleNamespace(value="pending"),
+            confidential_profile=STANDARD, native_movement_restricted=False,
+            memory=4096, host_ids={2})
+        protected = SimpleNamespace(state=SimpleNamespace(value="pending"),
+            confidential_profile="SEV", native_movement_restricted=True,
+            memory=2256, host_ids={2})
+        alloc = SimpleNamespace(host_id=2, dstore_id=3)
+        caps = {2: HostEncryptionCapacity({"SEV": 1}, 3000)}
+        validate_solution({1: ordinary, 2: protected}, {}, {1: alloc, 2: None}, caps)
+        with self.assertRaises(ValueError):
+            validate_solution({1: ordinary, 2: protected}, {}, {1: alloc, 2: alloc}, caps)
+        with self.assertRaises(ValueError):
+            validate_solution({1: ordinary}, {}, {99: alloc}, caps)

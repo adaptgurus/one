@@ -1,4 +1,5 @@
 #!/bin/bash
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
 
 # -------------------------------------------------------------------------- #
 # Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #
@@ -111,6 +112,10 @@ if [ "$import_count" != "0" ]; then
 fi
 
 if [ -n "$expected_policy" ]; then
+    if [ "${LAYERSENTRY_CCV1_REMOTE_CHECKED:-}" != "2" ]; then
+        error_message "Protected launch requires the matched native remote entrypoint"
+        exit 1
+    fi
     if ! kvm_confidential_local_connection; then
         error_message "Confidential V1 requires the qualified local system libvirt connection"
         exit 1

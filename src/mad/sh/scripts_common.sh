@@ -1,3 +1,4 @@
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
 # -------------------------------------------------------------------------- #
 # Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #
 #                                                                            #

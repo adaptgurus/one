@@ -47,6 +47,7 @@ require 'getoptlong'
 require 'ssh_stream'
 require 'rexml/document'
 require 'shellwords'
+require 'digest'
 
 # VmmAction
 class VmmAction
@@ -138,7 +139,12 @@ class VmmAction
     #  @param [Array] of steps
     #  @param [String] additional informartion to prepend to action information
     def run(steps, extra_info = nil)
-        result = execute_steps(steps)
+        if protected_lifecycle? && !steps.empty? && !prepare_protected_lifecycle
+            result = DriverExecHelper::RESULT[:failure]
+            @data[:failed_info] = 'Protected native remote contract or generation unavailable'
+        else
+            result = execute_steps(steps)
+        end
 
         @ssh_src.close if @ssh_src
         @ssh_dst.close if @ssh_dst
@@ -158,16 +164,10 @@ class VmmAction
 
         # Preserve deploy_info as a UUID for the existing VNM post hook.
         # Correlate the final controller response only, after all steps finish.
-        if [:deploy, :shutdown, :cancel].include?(@main_action) &&
-           @xml_data.elements['VM/TEMPLATE/MEMORY_ENCRYPTION']
-            records = @xml_data.get_elements('VM/HISTORY_RECORDS/HISTORY')
-            history = records.last
-            seq = history && history.elements['SEQ']&.text
-            hid = history && history.elements['HID']&.text
-            stime = history && history.elements['STIME']&.text
-            if seq && hid && stime && seq.match?(/\A(?:0|[1-9][0-9]*)\z/) &&
-               hid.match?(/\A(?:0|[1-9][0-9]*)\z/) && stime.match?(/\A[1-9][0-9]*\z/)
-                info = "CCV1:#{seq}:#{hid}:#{stime} #{info}"
+        if protected_lifecycle?
+            generation = protected_generation
+            if generation
+                info = "#{generation} #{info}"
             else
                 result = DriverExecHelper::RESULT[:failure]
                 info = 'Protected deploy generation unavailable'
@@ -179,6 +179,109 @@ class VmmAction
     end
 
     private
+
+    PROTECTED_LIFECYCLE = [:deploy, :shutdown, :cancel].freeze
+    PROTECTED_REMOTE_FILES = %w[ccv1_lifecycle deploy shutdown cancel ../../scripts_common.sh].freeze
+    PROTECTED_REMOTE_MARKER = '# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2'.freeze
+
+    def protected_lifecycle?
+        PROTECTED_LIFECYCLE.include?(@main_action) &&
+            @xml_data.get_elements('VM/TEMPLATE/*').any? do |element|
+                element.name.casecmp?('MEMORY_ENCRYPTION')
+            end
+    end
+
+    def protected_generation
+        records = @xml_data.get_elements('VM/HISTORY_RECORDS')
+        return nil unless records.length == 1
+        history = records.first.get_elements('HISTORY').last
+        return nil unless history
+
+        values = %w[SEQ HID STIME].map do |key|
+            nodes = history.get_elements(key)
+            nodes.length == 1 ? nodes.first.text : nil
+        end
+        seq, hid, stime = values
+        return nil unless seq&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
+                          hid&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
+                          stime&.match?(/\A[1-9][0-9]{0,11}\z/)
+
+        "CCV1:#{seq}:#{hid}:#{stime}"
+    end
+
+    def protected_parameters(values)
+        values.map { |value| Shellwords.escape(value.is_a?(Symbol) ? @data[value].to_s : value.to_s) }.join(' ')
+    end
+
+    def prepare_protected_lifecycle
+        return false unless protected_generation &&
+                            File.basename(@vmm.local_scripts_path) == 'kvm' &&
+                            @id.to_s.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
+                            @xml_data.get_elements('VM/ID').length == 1 &&
+                            @xml_data.elements['VM/ID']&.text == @id.to_s
+
+        # Do not route the protected effect through a local/custom alias.
+        # The admitted capability and physical reservation belong to the
+        # selected remote KVM host, not to the management frontend.
+        return false if (PROTECTED_LIFECYCLE + [:ccv1_lifecycle]).any? { |action| @vmm.action_is_local?(action) }
+
+        templates = @xml_data.get_elements('VM/TEMPLATE')
+        return false unless templates.length == 1
+        profiles = templates.first.get_elements('*').select { |element| element.name.casecmp?('MEMORY_ENCRYPTION') }
+        return false unless profiles.length == 1 && profiles.first.name == 'MEMORY_ENCRYPTION' &&
+                            profiles.first.namespace.empty? && profiles.first.attributes.empty? &&
+                            profiles.first.get_elements('*').length == 1
+        types = profiles.first.get_elements('TYPE')
+        return false unless types.length == 1 && types.first.namespace.empty? &&
+                            types.first.attributes.empty? && types.first.elements.empty? &&
+                            %w[SEV SEV-ES].include?(types.first.text)
+        records = @xml_data.get_elements('VM/TEMPLATE/OS/UUID')
+        return false unless records.length == 1
+        @protected_uuid = records.first.text.to_s
+        return false unless @protected_uuid.match?(/\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/)
+
+        # Use the actual locally installed remotes candidate, rather than
+        # accepting an old remote's success marker after it has executed.
+        bundle = PROTECTED_REMOTE_FILES.map do |name|
+            path = File.expand_path(name, @vmm.local_scripts_path)
+            return false unless File.file?(path) && File.size(path).between?(1, 1_048_576)
+            body = File.binread(path)
+            return false unless body.lines.any? { |line| line.chomp == PROTECTED_REMOTE_MARKER }
+            Digest::SHA256.hexdigest(body)
+        end
+        result, info = @vmm.do_action(
+            protected_parameters(['check', @main_action.to_s] + bundle),
+            @id, @data[:host], :ccv1_lifecycle,
+            :respond => false, :ssh_stream => @ssh_src, :stdin => '',
+            :no_extra_params => true, :is_local => false
+        )
+        return false unless result == DriverExecHelper::RESULT[:success] && info.strip == 'CCV1_REMOTE_READY'
+
+        @protected_bundle = bundle
+        true
+    rescue StandardError
+        false
+    end
+
+    def protected_effect(step, host, ssh, stdin)
+        return [DriverExecHelper::RESULT[:failure], 'Protected native effect boundary changed'] unless
+            @protected_bundle && !step[:destination] && !step[:is_local] &&
+            host == @data[:host] && ssh == @ssh_src
+
+        # The original rollback cancel is also a protected effect, even
+        # when its parent action is DEPLOY. Use the original UUID/name.
+        parameters = if step[:action] == :deploy
+                         step[:parameters]
+                     else
+                         [@protected_uuid, :host, 'CCV1', "one-#{@id}"]
+                     end
+        @vmm.do_action(
+            protected_parameters(['execute', step[:action].to_s] + @protected_bundle + parameters),
+            @id, host, :ccv1_lifecycle,
+            :respond => false, :ssh_stream => ssh, :stdin => stdin,
+            :is_local => false
+        )
+    end
 
     # List of xpaths required by the VNM driver actions. TEMPLATE/NIC is
     # also required but added separately to the driver xml
@@ -252,18 +355,22 @@ class VmmAction
                 stdin = step[:stdin] || @xml_data.to_s
                 no_extra_params = step[:no_extra_params] || false
 
-                result, info = @vmm.do_action(
-                    get_parameters(step[:parameters]),
-                    @id,
-                    host,
-                    step[:action],
-                    :script_name => step[:script_name],
-                    :ssh_stream => ssh,
-                    :respond => false,
-                    :stdin => stdin,
-                    :no_extra_params => no_extra_params,
-                    :is_local => step[:is_local]
-                )
+                if protected_lifecycle? && PROTECTED_LIFECYCLE.include?(step[:action])
+                    result, info = protected_effect(step, host, ssh, stdin)
+                else
+                    result, info = @vmm.do_action(
+                        get_parameters(step[:parameters]),
+                        @id,
+                        host,
+                        step[:action],
+                        :script_name => step[:script_name],
+                        :ssh_stream => ssh,
+                        :respond => false,
+                        :stdin => stdin,
+                        :no_extra_params => no_extra_params,
+                        :is_local => step[:is_local]
+                    )
+                end
 
             when :vnm
                 if step[:destination]
@@ -295,13 +402,13 @@ class VmmAction
 
             # Candidate remote scripts must establish their own evidence.
             # The Ruby execution wrapper cannot manufacture a success marker.
-            if step[:driver] == :vmm && step[:action] == @main_action &&
-               !DriverExecHelper.failed?(result) &&
-               @xml_data.elements['VM/TEMPLATE/MEMORY_ENCRYPTION']
-                case @main_action
+            if protected_lifecycle? && step[:driver] == :vmm &&
+               PROTECTED_LIFECYCLE.include?(step[:action]) &&
+               result == DriverExecHelper::RESULT[:success]
+                case step[:action]
                 when :deploy
                     match = info.strip.lines.last.to_s.strip.match(/\A([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}) CCV1_LAUNCH\z/)
-                    if match
+                    if match && @protected_uuid.casecmp?(match[1])
                         info = match[1] # VNM still receives the original UUID
                     else
                         result = DriverExecHelper::RESULT[:failure]

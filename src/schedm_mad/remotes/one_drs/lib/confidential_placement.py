@@ -197,6 +197,11 @@ def validate_solution(requirements, current, proposed, capacities):
 
     Native reservation/launch checks remain authoritative at dispatch.
     """
+    # The solver may not introduce an allocation outside the original
+    # inventory. Check before reading the protected-capacity vector.
+    if any(vmid not in requirements and alloc is not None
+           and alloc != current.get(vmid) for vmid, alloc in proposed.items()):
+        raise ValueError("placement includes an unknown original VM")
     pending_memory = {}
     protected_counts = {}
     for vmid, req in requirements.items():
