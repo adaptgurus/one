@@ -2756,11 +2756,16 @@ string& VirtualMachine::to_xml_short(string& xml)
         << "<CONFIDENTIAL_CONFIGURED_PROFILE>"
         << memory_encryption::configured_name(memory_encryption::from_vm(*this))
         << "</CONFIDENTIAL_CONFIGURED_PROFILE>";
-    // Preserve the controller-owned claim in short inventory. Browser
-    // consumers project only bounded status, not the original sequence.
+    // Preserve the controller-owned claim in short inventory. Publish
+    // placement only when the current history still matches the original
+    // durable action. A stale/missing placement remains unresolved in BFF.
     if (memory_encryption::requires_protection(*this) || confidential_action.pending())
         oss << "<CONFIDENTIAL_NATIVE_ACTION>" << confidential_action.encode()
             << "</CONFIDENTIAL_NATIVE_ACTION>";
+    const auto placement = confidential_launch_generation();
+    if (!placement.empty())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>" << placement
+            << "</CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>";
 
     if (locked != PoolObjectSQL::ST_NONE)
     {

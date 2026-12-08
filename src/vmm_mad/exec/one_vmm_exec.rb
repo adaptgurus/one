@@ -230,6 +230,9 @@ class VmmAction
             nodes.length == 1 ? nodes.first.text : nil
         end
         seq, hid, stime = values
+        hosts = history.get_elements('HOSTNAME')
+        return nil unless hosts.length == 1 && exact_protected_scalar?(hosts.first) &&
+                          !hosts.first.text.to_s.empty? && hosts.first.text == @data[:host]
         return nil unless seq&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
                           hid&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
                           stime&.match?(/\A[1-9][0-9]{0,11}\z/)
