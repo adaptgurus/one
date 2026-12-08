@@ -139,7 +139,9 @@ class VmmAction
     #  @param [Array] of steps
     #  @param [String] additional informartion to prepend to action information
     def run(steps, extra_info = nil)
-        if protected_lifecycle? && (steps.empty? || !prepare_protected_lifecycle)
+        protected = protected_lifecycle?
+        pre_effect_rejected = protected && (steps.empty? || !prepare_protected_lifecycle)
+        if pre_effect_rejected
             result = DriverExecHelper::RESULT[:failure]
             @vmm.log(@id, 'Protected native action rejected before original effect steps')
             @data[:failed_info] = 'CCV2_NO_EFFECT'
@@ -166,13 +168,32 @@ class VmmAction
 
         # Preserve deploy_info as a UUID for the existing VNM post hook.
         # Correlate the final controller response only, after all steps finish.
-        if protected_lifecycle?
+        if protected
             generation = protected_generation
             if generation
+                # The reserved NO_EFFECT marker is generated exclusively by
+                # this controller-side preflight. A remote stderr/step error
+                # is never authority to release a dispatched action claim.
+                if DriverExecHelper.failed?(result)
+                    info = pre_effect_rejected ? 'CCV2_NO_EFFECT' : 'CCV2_OUTCOME_UNKNOWN'
+                elsif @main_action == :deploy
+                    unless @data[:deploy_info] && @protected_uuid &&
+                           @protected_uuid.casecmp?(@data[:deploy_info])
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'CCV2_OUTCOME_UNKNOWN'
+                    else
+                        info = @data[:deploy_info]
+                    end
+                elsif @data["#{@main_action}_info".to_sym] != 'CCV1_ABSENT'
+                    result = DriverExecHelper::RESULT[:failure]
+                    info = 'CCV2_OUTCOME_UNKNOWN'
+                else
+                    info = 'CCV1_ABSENT'
+                end
                 info = "#{generation} #{info}"
             else
                 result = DriverExecHelper::RESULT[:failure]
-                info = 'Protected deploy generation unavailable'
+                info = 'Protected native action placement unavailable'
             end
         end
 
@@ -187,10 +208,15 @@ class VmmAction
     PROTECTED_REMOTE_MARKER = '# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2'.freeze
 
     def protected_lifecycle?
-        PROTECTED_LIFECYCLE.include?(@main_action) &&
-            @xml_data.get_elements('VM/TEMPLATE/*').any? do |element|
-                element.name.casecmp?('MEMORY_ENCRYPTION')
+        return false unless PROTECTED_LIFECYCLE.include?(@main_action)
+
+        @xml_data.get_elements('VM/*').any? do |element|
+            %w[CONFIDENTIAL_NATIVE_ACTION CONFIDENTIAL_NATIVE_ACTION_PLACEMENT].any? do |name|
+                element.name.casecmp?(name)
             end
+        end || @xml_data.get_elements('VM/TEMPLATE/*').any? do |element|
+            element.name.casecmp?('MEMORY_ENCRYPTION')
+        end
     end
 
     def protected_generation
@@ -208,14 +234,25 @@ class VmmAction
                           hid&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
                           stime&.match?(/\A[1-9][0-9]{0,11}\z/)
 
-        claims = @xml_data.get_elements('VM/CONFIDENTIAL_NATIVE_ACTION')
-        return nil unless claims.length == 1 && claims.first.namespace.empty? &&
-                          claims.first.attributes.empty? && claims.first.elements.empty?
+        claims = @xml_data.get_elements('VM/*').select { |node| node.name.casecmp?('CONFIDENTIAL_NATIVE_ACTION') }
+        return nil unless claims.length == 1 && claims.first.name == 'CONFIDENTIAL_NATIVE_ACTION' &&
+                          exact_protected_scalar?(claims.first)
         match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL):PENDING\z/)
         return nil unless match && match[1].to_i <= 9_007_199_254_740_991 &&
                           match[2] == @main_action.to_s.upcase
 
-        "CCV2:#{seq}:#{hid}:#{stime}:#{match[1]}:#{match[2]}"
+        candidate = "CCV2:#{seq}:#{hid}:#{stime}:#{match[1]}:#{match[2]}"
+        placement = @xml_data.get_elements('VM/*').select { |node| node.name.casecmp?('CONFIDENTIAL_NATIVE_ACTION_PLACEMENT') }
+        return nil unless placement.length == 1 && placement.first.name == 'CONFIDENTIAL_NATIVE_ACTION_PLACEMENT' &&
+                          exact_protected_scalar?(placement.first) &&
+                          placement.first.text == candidate
+
+        candidate
+    end
+
+    def exact_protected_scalar?(element)
+        element.namespace.empty? && element.attributes.empty? &&
+            element.children.length == 1 && element.children.first.instance_of?(REXML::Text)
     end
 
     def protected_parameters(values)
@@ -445,6 +482,10 @@ class VmmAction
                          "Failed to execute #{DRIVER_NAMES[step[:driver]]} " \
                          "operation: #{step[:action]}.")
 
+                # A failed protected native step cannot be masked by the
+                # generic no_fail cleanup policy. Its outcome is unresolved.
+                break if protected_lifecycle? && step[:driver] == :vmm &&
+                         PROTECTED_LIFECYCLE.include?(step[:action])
                 break unless step[:no_fail]
 
                 result = DriverExecHelper::RESULT[:success]

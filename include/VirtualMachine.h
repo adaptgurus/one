@@ -492,7 +492,8 @@ public:
     bool begin_confidential_action(const std::string& action)
     {
         return hasHistory() && history->seq >= 0 && history->hid >= 0 &&
-               history->stime > 0 && confidential_action.begin(action);
+               history->stime > 0 &&
+               confidential_action.begin(action, history->seq, history->hid, history->stime);
     }
 
     bool confidential_action_pending() const { return confidential_action.pending(); }

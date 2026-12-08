@@ -2610,6 +2610,10 @@ string& VirtualMachine::to_xml_extended(string& xml, int n_history, bool sa) con
     if (memory_encryption::requires_protection(*this) || confidential_action.pending())
         oss << "<CONFIDENTIAL_NATIVE_ACTION>" << confidential_action.encode()
             << "</CONFIDENTIAL_NATIVE_ACTION>";
+    if (!confidential_action.encode_placement().empty())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>"
+            << confidential_action.encode_placement()
+            << "</CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>";
     oss << lock_db_to_xml(lock_str)
         << monitoring.to_xml()
         << _sched_actions.to_xml(tmp_xml)
@@ -2852,6 +2856,29 @@ int VirtualMachine::from_xml(const string &xml_str)
             confidential_action.quarantine();
     }
     ObjectXML::free_nodes(action_nodes);
+
+    // The placement is controller-owned and stored alongside the original
+    // dispatch/receipt. Pre-upgrade pending records without it are held;
+    // never adopt a placement from the current history on a reload.
+    std::vector<xmlNodePtr> placement_nodes;
+    ObjectXML::get_nodes("/VM/CONFIDENTIAL_NATIVE_ACTION_PLACEMENT", placement_nodes);
+    if (confidential_action.pending())
+    {
+        if (placement_nodes.size() != 1)
+            confidential_action.quarantine();
+        else
+        {
+            const auto node = placement_nodes.front();
+            if (node->ns != nullptr || node->properties != nullptr ||
+                node->children == nullptr || node->children->next != nullptr ||
+                node->children->type != XML_TEXT_NODE || node->children->content == nullptr ||
+                !confidential_action.load_placement(reinterpret_cast<const char*>(node->children->content)))
+                confidential_action.quarantine();
+        }
+    }
+    else if (!placement_nodes.empty())
+        confidential_action.quarantine();
+    ObjectXML::free_nodes(placement_nodes);
 
     // Permissions
     rc += perms_from_xml();

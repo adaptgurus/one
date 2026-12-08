@@ -27,10 +27,22 @@ done
 [ "$("$base/ccv1_lifecycle" check deploy "${hashes[@]}")" = CCV1_REMOTE_READY ]
 [ "$("$base/ccv1_lifecycle" execute deploy "${hashes[@]}" fixture-deployment fixture-host 12 fixture-host)" = FIXTURE_EFFECT ]
 [ "$("$base/ccv1_lifecycle" execute cancel "${hashes[@]}" 11111111-2222-4333-8444-555555555555 fixture-host CCV1 one-12 12 fixture-host)" = FIXTURE_EFFECT ]
-! "$base/ccv1_lifecycle" execute cancel "${hashes[@]}" 11111111-2222-4333-8444-555555555555 fixture-host CCV1 one-13 12 fixture-host
+if "$base/ccv1_lifecycle" execute cancel "${hashes[@]}" 11111111-2222-4333-8444-555555555555 fixture-host CCV1 one-13 12 fixture-host; then
+    echo "Unexpected protected remote admission" >&2
+    exit 1
+fi
 printf 'export LIBVIRT_URI=qemu:///session\n' > "$fixture/etc/vmm/kvm/kvmrc"
-! "$base/ccv1_lifecycle" check deploy "${hashes[@]}"
+if "$base/ccv1_lifecycle" check deploy "${hashes[@]}"; then
+    echo "Unexpected protected remote admission" >&2
+    exit 1
+fi
 printf 'export LIBVIRT_URI=qemu:///system\n' > "$fixture/etc/vmm/kvm/kvmrc"
 printf '\n# changed original remote\n' >> "$base/deploy"
-! "$base/ccv1_lifecycle" check deploy "${hashes[@]}"
-! "$base/ccv1_lifecycle" execute deploy "${hashes[@]}" fixture-deployment fixture-host 12 fixture-host
+if "$base/ccv1_lifecycle" check deploy "${hashes[@]}"; then
+    echo "Unexpected protected remote admission" >&2
+    exit 1
+fi
+if "$base/ccv1_lifecycle" execute deploy "${hashes[@]}" fixture-deployment fixture-host 12 fixture-host; then
+    echo "Unexpected protected remote admission" >&2
+    exit 1
+fi
