@@ -47,6 +47,9 @@ public:
                               RequestAttributes& att,
                               const std::string& confidential_start_binding = "");
 
+    Request::ErrorCode confidential_destroy_held(int vid, const std::string& binding, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature, RequestAttributes& att);
+
     Request::ErrorCode action(int oid,
                               const std::string& action_str,
                               RequestAttributes& att);

@@ -198,6 +198,12 @@ public:
      */
     int delete_vm(int vid, const RequestAttributes& ra, std::string& error_str);
 
+    // A separate, signed custody settlement is required under the VM lock.
+    int confidential_delete_held(std::unique_ptr<VirtualMachine> vm,
+        const std::string& binding, const std::string& settlement,
+        const std::string& issued, const std::string& expires,
+        const std::string& signature, std::string& error_str);
+
     /**
      *  Moves a VM to PENDING state preserving any resource (i.e. leases) and id
      *    @param vm VirtualMachine object

@@ -188,6 +188,19 @@ public:
                          RequestAttributesXRPC& att) override;
 };
 
+class VirtualMachineConfidentialDestroyHeldXRPC: public RequestXRPC, public VirtualMachineAPI
+{
+public:
+    VirtualMachineConfidentialDestroyHeldXRPC()
+        : RequestXRPC("one.vm.confidentialdestroyheld",
+                      "Destroy never-started protected allocation with signed custody settlement",
+                      "A:sisssss")
+        , VirtualMachineAPI(static_cast<Request&>(*this))
+    {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class VirtualMachineActionXRPC: public RequestXRPC, public VirtualMachineAPI
 {
 public:

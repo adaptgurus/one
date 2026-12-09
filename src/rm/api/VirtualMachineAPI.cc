@@ -3302,6 +3302,33 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+Request::ErrorCode VirtualMachineAPI::confidential_destroy_held(int vid, const std::string& binding, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature, RequestAttributes& att)
+{
+    if (att.uid != 0)
+    {
+        att.resp_msg = "Independent cleanup requires native administrator";
+        return Request::AUTHORIZATION;
+    }
+    att.set_auth_op(VMActions::DELETE_ACTION);
+    if (auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS)
+        return ec;
+    auto vm = vmpool->get(vid);
+    if (!vm)
+    {
+        att.resp_id = vid;
+        return Request::NO_EXISTS;
+    }
+    std::string error;
+    if (Nebula::instance().get_dm()->confidential_delete_held(std::move(vm),
+            binding, settlement, issued, expires, signature, error) != 0)
+    {
+        att.resp_msg = error;
+        return Request::ACTION;
+    }
+    return Request::SUCCESS;
+}
+
 Request::ErrorCode VirtualMachineAPI::recover(int vid,
                                               int op,
                                               RequestAttributes& att)

@@ -21,6 +21,7 @@
 #include "DatastorePool.h"
 #include "VirtualMachineManager.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialHeldDestruction.h"
 #include "AcceleratorAdmission.h"
 #include "TransferManager.h"
 #include "ImageManager.h"
@@ -1213,6 +1214,50 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
+
+int DispatchManager::confidential_delete_held(unique_ptr<VirtualMachine> vm,
+        const string& binding, const string& settlement, const string& issued,
+        const string& expires, const string& signature, string& error)
+{
+    // Only an allocation that has never executed is eligible. A running,
+    // previously booted, or uncertain VM needs the full stop/fence protocol.
+    string original;
+    using memory_encryption::Profile;
+    const auto profile = memory_encryption::from_vm(*vm);
+    const accelerator_admission::NativeTemplateView<VirtualMachine> native{*vm};
+    if (!vm->has_confidential_recovery_marker() ||
+        (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+        vm->get_state() != VirtualMachine::HOLD ||
+        vm->get_lcm_state() != VirtualMachine::LCM_INIT || vm->hasHistory() ||
+        vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+        vm->confidential_action_pending() || vm->confidential_action_sequence() != 0 ||
+        !vm->get_deploy_id().empty() ||
+        !vm->confidential_recovery_start_binding(original) || original != binding)
+    {
+        error = "Protected allocation not eligible for held-only destruction";
+        return -2;
+    }
+    for (const auto* field : {"NIC", "NIC_ALIAS", "CONTEXT", "RAW", "TPM", "PCI",
+                              "GRAPHICS", "IMPORTED", "VMGROUP", "VROUTER", "FILESYSTEM"})
+    {
+        if (accelerator_admission::present(native, field))
+        {
+            error = "Unexpected device in original held allocation";
+            return -2;
+        }
+    }
+    if (!confidential_destruction::verify(vm->get_oid(), binding, settlement, issued, expires, signature))
+    {
+        error = "Independent destruction settlement not verified";
+        return -2;
+    }
+
+    // Use the original native ownership/quota/image-release implementation.
+    // Success acknowledges dispatch only; the recovery owner must re-read
+    // native DONE and independent resource absence before releasing custody.
+    free_vm_resources(std::move(vm), true);
+    return 0;
+}
 
 int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
                                std::string& error_str)
