@@ -482,7 +482,7 @@ void LifeCycleManager::trigger_confidential_termination(int vid,
             vm->log("LCM", Log::ERROR, "Protected terminal intent persistence unresolved");
             return;
         }
-        vmm->trigger_shutdown(vid);
+        vmm->trigger_shutdown(vid, &grant);
     });
 }
 

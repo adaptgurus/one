@@ -20,6 +20,7 @@
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialActiveTermination.h"
 #include "AcceleratorAdmission.h"
 #include "NebulaUtil.h"
 #include "TransferManager.h"
@@ -655,9 +656,12 @@ error_common:
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void VirtualMachineManager::trigger_shutdown(int vid)
+void VirtualMachineManager::trigger_shutdown(int vid,
+        const confidential_destruction::ActiveTerminationGrant* grant)
 {
-    trigger([this, vid]
+    // Copy immediately. No queued task borrows an RPC or LCM stack frame.
+    const auto terminal = grant ? *grant : confidential_destruction::ActiveTerminationGrant{};
+    trigger([this, vid, terminal]
     {
         const VirtualMachineManagerDriver * vmd;
 
@@ -676,6 +680,13 @@ void VirtualMachineManager::trigger_shutdown(int vid)
             return;
         }
 
+        const bool recovery_owned = vm->has_confidential_recovery_marker();
+        if ((recovery_owned && !confidential_destruction::verify_active(*vm, terminal, true)) ||
+            (!recovery_owned && !terminal.empty()))
+        {
+            vm->log("VMM", Log::ERROR, "Protected recovery shutdown lacks current signed terminal custody");
+            return;
+        }
         const bool protected_vm = memory_encryption::requires_protection(*vm);
         std::string generation;
         if (protected_vm)
@@ -741,6 +752,14 @@ void VirtualMachineManager::trigger_shutdown(int vid)
                           ds_id,
                           -1);
 
+        // The driver generation was persisted above. Recheck the same
+        // independently enrolled key and authorization lifetime at the
+        // actual driver-send boundary; never dispatch an expired grant.
+        if (recovery_owned && !confidential_destruction::verify_active_signature(vid, terminal))
+        {
+            os << "Protected terminal grant expired or changed before driver send";
+            goto error_common;
+        }
         vmd->shutdown(vid, drv_msg);
 
         return;

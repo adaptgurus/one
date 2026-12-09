@@ -18,6 +18,8 @@
 #define VIRTUAL_MACHINE_MANAGER_H_
 
 #include "VirtualMachineManagerDriver.h"
+
+namespace confidential_destruction { struct ActiveTerminationGrant; }
 #include "DriverManager.h"
 #include "Listener.h"
 
@@ -407,7 +409,7 @@ public:
      *  Shutdowns a VM when a SHUTDOWN action is received.
      *    @param vid the id of the VM.
      */
-    void trigger_shutdown(int vid);
+    void trigger_shutdown(int vid, const confidential_destruction::ActiveTerminationGrant* grant = nullptr);
 
     /**
      *  Cancels a VM when a CANCEL action is received.

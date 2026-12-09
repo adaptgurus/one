@@ -21,25 +21,11 @@ struct ActiveTerminationGrant
     }
 };
 
-inline bool verify_active(const VirtualMachine& vm, const ActiveTerminationGrant& g)
+inline bool verify_active_signature(int vid, const ActiveTerminationGrant& g)
 {
 #ifdef EVP_PKEY_ED25519
-    using memory_encryption::Profile;
-    const auto profile = memory_encryption::from_vm(vm);
-    std::string original;
-    const auto identity = vm.confidential_recovery_terminal_identity();
-    if (!vm.has_confidential_recovery_marker() ||
-        (profile != Profile::SEV && profile != Profile::SEV_ES) ||
-        vm.get_state() != VirtualMachine::ACTIVE ||
-        vm.get_lcm_state() != VirtualMachine::RUNNING ||
-        !vm.hasHistory() || !vm.is_history_open() ||
-        vm.get_vmm_mad() != "kvm" || vm.confidential_action_pending() ||
-        vm.get_lock_state() != PoolObjectSQL::ST_NONE ||
-        !vm.confidential_recovery_start_binding(original) ||
-        original != g.binding || identity.empty() || g.identity != identity ||
-        vm.get_oid() < 0)
+    if (vid < 0 || g.binding.size() != 265 || g.identity.empty() || g.identity.size() > 256)
         return false;
-
     std::array<unsigned char,32> key{}, proof{};
     std::array<unsigned char,64> sig{};
     long long start=0, end=0;
@@ -52,7 +38,7 @@ inline bool verify_active(const VirtualMachine& vm, const ActiveTerminationGrant
         return false;
 
     const std::string message = "layersentry/confidential-active-terminate/v1\n" +
-        std::to_string(vm.get_oid())+"\n"+g.binding+"\n"+g.identity+"\n"+
+        std::to_string(vid)+"\n"+g.binding+"\n"+g.identity+"\n"+
         g.settlement+"\n"+g.issued+"\n"+g.expires+"\n";
     std::unique_ptr<EVP_PKEY,decltype(&EVP_PKEY_free)> public_key(
         EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519,nullptr,key.data(),key.size()), EVP_PKEY_free);
@@ -66,5 +52,27 @@ inline bool verify_active(const VirtualMachine& vm, const ActiveTerminationGrant
     return false;
 #endif
 }
+
+inline bool verify_active(const VirtualMachine& vm, const ActiveTerminationGrant& g,
+                          bool queued = false)
+{
+    using memory_encryption::Profile;
+    const auto profile = memory_encryption::from_vm(vm);
+    std::string original;
+    const auto identity = vm.confidential_recovery_terminal_identity();
+    if (!vm.has_confidential_recovery_marker() ||
+        (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+        vm.get_state() != VirtualMachine::ACTIVE ||
+        vm.get_lcm_state() != (queued ? VirtualMachine::SHUTDOWN : VirtualMachine::RUNNING) ||
+        !vm.hasHistory() || !vm.is_history_open() ||
+        (queued && vm.get_action() != VMActions::TERMINATE_ACTION) ||
+        vm.get_vmm_mad() != "kvm" || vm.confidential_action_pending() ||
+        vm.get_lock_state() != PoolObjectSQL::ST_NONE ||
+        !vm.confidential_recovery_start_binding(original) ||
+        original != g.binding || identity.empty() || g.identity != identity)
+        return false;
+    return verify_active_signature(vm.get_oid(), g);
+}
+
 }
 #endif
