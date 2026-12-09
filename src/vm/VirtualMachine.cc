@@ -2167,6 +2167,9 @@ void VirtualMachine::cp_previous_history()
 void VirtualMachine::get_capacity(HostShareCapacity& sr) const
 {
     sr.set(oid, *obj_template);
+    sr.confidential_recovery=has_confidential_recovery_marker();
+    if (sr.confidential_recovery)
+        confidential_recovery_start_binding(sr.confidential_recovery_binding);
 }
 
 void VirtualMachine::get_previous_capacity(HostShareCapacity& sr, Template &tmpl) const
@@ -2200,6 +2203,9 @@ void VirtualMachine::get_previous_capacity(HostShareCapacity& sr, Template &tmpl
     }
 
     sr.set(oid, tmpl);
+    sr.confidential_recovery=has_confidential_recovery_marker();
+    if (sr.confidential_recovery)
+        confidential_recovery_start_binding(sr.confidential_recovery_binding);
 
     ObjectXML::free_nodes(content);
 

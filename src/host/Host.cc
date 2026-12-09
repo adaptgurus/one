@@ -879,7 +879,9 @@ long long Host::available_encryption_contexts(memory_encryption::Profile profile
 int Host::add_capacity(HostShareCapacity &sr)
 {
     std::string error;
-    if (!test_encryption_capacity(sr.encryption_profile, sr.vmid, error))
+    if (!confidential_host_capacity::allows(oid,sr,vm_collection.get_collection(),
+            host_share.get_max_cpu(),host_share.get_max_mem(),error) ||
+        !test_encryption_capacity(sr.encryption_profile, sr.vmid, error))
     {
         NebulaLog::log("ONE", Log::ERROR, error);
         return -1;

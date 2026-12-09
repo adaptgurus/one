@@ -21,6 +21,7 @@
 #include "HostTemplate.h"
 #include "HostMonitoringTemplate.h"
 #include "HostShare.h"
+#include "ConfidentialHostCapacity.h"
 #include "Cluster.h"
 #include "ClusterableSingle.h"
 #include "ObjectCollection.h"
@@ -317,7 +318,9 @@ public:
     bool test_capacity(HostShareCapacity &sr, std::string& error, bool enforce)
     {
         const bool protected_vm = memory_encryption::requires_protection(sr.encryption_profile);
-        return test_encryption_capacity(sr.encryption_profile, sr.vmid, error) &&
+        return confidential_host_capacity::allows(oid,sr,vm_collection.get_collection(),
+                    host_share.get_max_cpu(),host_share.get_max_mem(),error) &&
+               test_encryption_capacity(sr.encryption_profile, sr.vmid, error) &&
                host_share.test(sr, error, enforce || protected_vm,
                    protected_vm ? memory_encryption::LEGACY_OVERHEAD_KIB : 0);
     }

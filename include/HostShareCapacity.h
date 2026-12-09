@@ -56,6 +56,8 @@ struct HostShareCapacity
 
     memory_encryption::Profile encryption_profile = memory_encryption::Profile::INVALID;
     bool encryption_classified_standard = false;
+    bool confidential_recovery = false;
+    std::string confidential_recovery_binding;
 
     std::string vgpu_profile;
 
@@ -85,6 +87,8 @@ struct HostShareCapacity
         topology = nullptr;
 
         vmid = vid;
+        confidential_recovery=false;
+        confidential_recovery_binding.clear();
 
         const Template& encryption_template = tmpl;
         std::vector<const VectorAttribute*> encryption_blocks;
