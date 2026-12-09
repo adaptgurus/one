@@ -18,6 +18,8 @@
 #define DISPATCH_MANAGER_H_
 
 #include "Listener.h"
+
+namespace confidential_network { struct AttachGrant; }
 #include "VMActions.h"
 
 //Forward definitions
@@ -302,7 +304,8 @@ public:
      *    @return 0 on success, -1 otherwise
      */
     int attach_nic(int vid, VirtualMachineTemplate * tmpl,
-                   const RequestAttributes& ra, std::string& error_str);
+                   const RequestAttributes& ra, std::string& error_str,
+                   const confidential_network::AttachGrant* grant = nullptr);
 
     /**
      * Starts the detach NIC action.

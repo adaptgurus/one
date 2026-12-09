@@ -44,7 +44,7 @@ public:
 
     static bool valid_kind(const std::string& action)
     {
-        return action == "DEPLOY" || action == "SHUTDOWN" || action == "CANCEL" || action == "BACKUP";
+        return action == "DEPLOY" || action == "SHUTDOWN" || action == "CANCEL" || action == "BACKUP" || action == "ATTACH_NIC";
     }
     static bool valid_result(const std::string& outcome)
     {

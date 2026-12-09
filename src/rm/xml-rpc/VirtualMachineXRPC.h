@@ -188,6 +188,19 @@ public:
                          RequestAttributesXRPC& att) override;
 };
 
+class VirtualMachineConfidentialAttachNICXRPC: public RequestXRPC, public VirtualMachineAPI
+{
+public:
+    VirtualMachineConfidentialAttachNICXRPC()
+        : RequestXRPC("one.vm.confidentialattachnic",
+                      "Attach original recovery OVN NIC with independently signed custody",
+                      "A:siissssss")
+        , VirtualMachineAPI(static_cast<Request&>(*this))
+    {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class VirtualMachineConfidentialTerminateActiveXRPC: public RequestXRPC, public VirtualMachineAPI
 {
 public:

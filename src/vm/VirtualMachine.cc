@@ -2922,7 +2922,7 @@ int VirtualMachine::from_xml(const string &xml_str)
         state == ACTIVE && (lcm_state == UNKNOWN || lcm_state == BOOT ||
         lcm_state == BOOT_POWEROFF || lcm_state == BOOT_UNDEPLOY ||
         lcm_state == SHUTDOWN || lcm_state == SHUTDOWN_POWEROFF ||
-        lcm_state == SHUTDOWN_UNDEPLOY))
+        lcm_state == SHUTDOWN_UNDEPLOY || lcm_state == HOTPLUG_NIC))
         confidential_action.quarantine();
 
     // Bug #6996: Remove Scheduled Action from the template

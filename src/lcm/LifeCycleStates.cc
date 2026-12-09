@@ -307,6 +307,11 @@ void LifeCycleManager::reconcile_confidential_acknowledgement(const VirtualMachi
     if (!success && !no_effect && !vm.confidential_action_result("UNKNOWN"))
         return; // A dispatch alone is not a receipt.
     const int id = vm.get_oid();
+    if (vm.confidential_action_matches("ATTACH_NIC") && state==VirtualMachine::HOTPLUG_NIC)
+    {
+        if (success) trigger_attach_nic_success(id);
+        return;
+    }
     if (vm.confidential_action_matches("DEPLOY") &&
         (state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF ||
          state == VirtualMachine::BOOT_UNDEPLOY))
@@ -1929,6 +1934,21 @@ void LifeCycleManager::trigger_attach_nic_success(int vid)
             return;
         }
 
+        const bool protected_vm=vm->has_confidential_recovery_marker() || memory_encryption::requires_protection(*vm);
+        if (protected_vm)
+        {
+            if (vm->get_lcm_state()!=VirtualMachine::HOTPLUG_NIC ||
+                !vm->confidential_action_matches("ATTACH_NIC") ||
+                vm->confidential_launch_generation().empty() ||
+                !vm->confidential_action_result("SUCCESS"))
+                return;
+            vm->clear_attach_nic();
+            vm->set_state(VirtualMachine::RUNNING);
+            vm->settle_confidential_action();
+            vmpool->update(vm.get());
+            return;
+        }
+
         if ( vm->get_lcm_state() == VirtualMachine::HOTPLUG_NIC )
         {
             vm->clear_attach_nic();
@@ -1965,6 +1985,9 @@ void LifeCycleManager::trigger_attach_nic_failure(int vid)
         {
             return;
         }
+
+        if (vm->has_confidential_recovery_marker() || memory_encryption::requires_protection(*vm))
+            return; // preserve original native/IPAM custody on failure
 
         if ( vm->get_lcm_state() == VirtualMachine::HOTPLUG_NIC )
         {

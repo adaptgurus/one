@@ -20,6 +20,7 @@
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialNICAttachment.h"
 #include "ConfidentialActiveTermination.h"
 #include "AcceleratorAdmission.h"
 #include "NebulaUtil.h"
@@ -2324,9 +2325,11 @@ error:
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void VirtualMachineManager::trigger_attach_nic(int vid)
+void VirtualMachineManager::trigger_attach_nic(int vid,const confidential_network::AttachGrant* grant)
 {
-    trigger([this, vid]
+    const bool authorized=grant!=nullptr;
+    const auto selected=grant?*grant:confidential_network::AttachGrant{};
+    trigger([this, vid, authorized, selected]
     {
         const VirtualMachineManagerDriver * vmd;
 
@@ -2362,6 +2365,11 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
             return;
         }
 
+        const bool protected_vm=vm->has_confidential_recovery_marker();
+        if ((protected_vm && (!authorized || !confidential_network::assigned(*vm,selected))) ||
+            (!protected_vm && (authorized || memory_encryption::requires_protection(*vm))))
+            return;
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -2375,7 +2383,7 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
             goto error_driver;
         }
 
-        if ( do_context_command(vm.get(), password, prolog_cmd, disk_path) == -1 )
+        if (!protected_vm && do_context_command(vm.get(), password, prolog_cmd, disk_path) == -1)
         {
             goto error_no_tm_command;
         }
@@ -2395,6 +2403,8 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
                 vm->get_ds_id(),
                 -1);
 
+        if (protected_vm && !confidential_network::assigned(*vm,selected))
+            return;
         vmd->attach_nic(vid, drv_msg);
 
         vmpool->update(vm.get());
@@ -2419,7 +2429,13 @@ error_no_tm_command:
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_attach_nic_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("UNKNOWN"))
+                vmpool->update(vm.get());
+        }
+        else
+            lcm->trigger_attach_nic_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;

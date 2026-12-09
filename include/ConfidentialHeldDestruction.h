@@ -31,7 +31,7 @@ inline bool hex(const std::string& s, unsigned char* out, size_t n)
     return true;
 }
 
-inline bool read_key(std::array<unsigned char,32>& key)
+inline bool read_key(std::array<unsigned char,32>& key, const char* filename = "layersentry-confidential-cleanup.pub")
 {
     // This key is independent of oneadmin and the restoration signer.
     // A missing key or insecure path disables the destructive RPC.
@@ -47,7 +47,7 @@ inline bool read_key(std::array<unsigned char,32>& key)
         { close(next); return false; }
         fd = next;
     }
-    int file = openat(fd, "layersentry-confidential-cleanup.pub",
+    int file = openat(fd, filename,
                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     close(fd);
     if (file < 0) return false;

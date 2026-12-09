@@ -18,6 +18,8 @@
 #define VIRTUAL_MACHINE_API_H
 
 #include "Request.h"
+
+namespace confidential_network { struct AttachGrant; }
 #include "SharedAPI.h"
 #include "Nebula.h"
 #include "VirtualMachinePool.h"
@@ -46,6 +48,10 @@ public:
                               const std::string& str_tmpl,
                               RequestAttributes& att,
                               const std::string& confidential_start_binding = "");
+
+    Request::ErrorCode confidential_attach_nic(int vid, int network_id, const std::string& binding,
+        const std::string& identity, const std::string& settlement, const std::string& issued,
+        const std::string& expires, const std::string& signature, RequestAttributes& att);
 
     Request::ErrorCode confidential_terminate_active(int vid, const std::string& binding, const std::string& identity,
         const std::string& settlement, const std::string& issued, const std::string& expires,
@@ -84,7 +90,8 @@ public:
 
     Request::ErrorCode nic_attach(int vid,
                                   VirtualMachineTemplate& tmpl,
-                                  RequestAttributes& att);
+                                  RequestAttributes& att,
+                                  const confidential_network::AttachGrant* grant = nullptr);
 
     Request::ErrorCode snapshot_create(int vid,
                                        std::string name,

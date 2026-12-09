@@ -21,6 +21,7 @@
 #include "DatastorePool.h"
 #include "VirtualMachineManager.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialNICAttachment.h"
 #include "ConfidentialHeldDestruction.h"
 #include "AcceleratorAdmission.h"
 #include "TransferManager.h"
@@ -1819,7 +1820,8 @@ int DispatchManager::snapshot_delete(int vid, int snap_id,
 /* -------------------------------------------------------------------------- */
 
 int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
-                                const RequestAttributes& ra, string& error_str)
+                                const RequestAttributes& ra, string& error_str,
+                                const confidential_network::AttachGrant* grant)
 {
     ostringstream oss;
 
@@ -1840,9 +1842,40 @@ int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
     // recovery owner, even when initiated through an administrator RPC.
     if (vm->has_confidential_recovery_marker())
     {
-        error_str = "Protected recovery NIC mutation requires its original network authority";
-        return -1;
+        if (!grant || ra.uid!=0 || !confidential_network::initial(*vm,*grant))
+        {
+            error_str="Protected recovery NIC mutation requires its original network authority";
+            return -1;
+        }
+        // Retain the original deployment history and boot attestation
+        // identity. Claim sequence 2 under the VM lock before native IPAM.
+        if (!vm->begin_confidential_action("ATTACH_NIC"))
+            return -1;
+        vm->set_state(VirtualMachine::HOTPLUG_NIC);
+        vm->set_resched(false);
+        if (vm->confidential_launch_generation().empty() || vmpool->update(vm.get())!=0)
+        {
+            error_str="Protected NIC intent persistence unresolved";
+            return -3;
+        }
+        if (vm->set_up_attach_nic(tmpl,error_str)!=0 || !confidential_network::assigned(*vm,*grant))
+        {
+            vm->acknowledge_confidential_action("UNKNOWN");
+            vmpool->update(vm.get());
+            error_str="Protected NIC allocation requires original reconciliation";
+            return -3;
+        }
+        vm->set_vm_info();
+        if (vmpool->update_history(vm.get())!=0 || vmpool->update(vm.get())!=0)
+        {
+            error_str="Protected NIC allocation persistence unresolved";
+            return -3;
+        }
+        vmm->trigger_attach_nic(vid,grant);
+        return 0;
     }
+    if (grant)
+        return -1;
 
     if (accelerator_admission::restricted_lifecycle(*vm, "attach NIC", error_str))
     {

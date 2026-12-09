@@ -596,6 +596,27 @@ void VirtualMachineManager::_attachnic(unique_ptr<vm_msg_t> msg)
     int id = msg->oid();
     auto lcm = Nebula::instance().get_lcm();
 
+    if (auto vm=vmpool->get(id))
+    {
+        if (vm->has_confidential_recovery_marker() || memory_encryption::requires_protection(*vm))
+        {
+            std::istringstream in(msg->payload());
+            std::string generation,marker,trailing;
+            if (vm->get_lcm_state()!=VirtualMachine::HOTPLUG_NIC ||
+                !vm->confidential_action_matches("ATTACH_NIC") ||
+                !(in>>generation) || !vm->confidential_generation_matches(generation))
+                return;
+            const bool success=msg->status()=="SUCCESS" &&
+                static_cast<bool>(in>>marker) && marker=="CCV1_NIC_ATTACHED" && !(in>>trailing);
+            if (!vm->acknowledge_confidential_action(success?"SUCCESS":"UNKNOWN") ||
+                vmpool->update(vm.get())!=0)
+                return;
+            vm.reset();
+            if (success) lcm->trigger_attach_nic_success(id);
+            return; // never generic NIC cleanup on an uncertain effect
+        }
+    }
+
     if (!check_vm_state(id, msg.get()))
     {
         return;

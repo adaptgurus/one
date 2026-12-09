@@ -16,6 +16,7 @@
 
 #include "VirtualMachineAPI.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialNICAttachment.h"
 #include "ConfidentialActiveTermination.h"
 #include "LifeCycleManager.h"
 #include "AcceleratorAdmission.h"
@@ -2378,9 +2379,27 @@ Request::ErrorCode VirtualMachineAPI::disk_resize(int vid,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+Request::ErrorCode VirtualMachineAPI::confidential_attach_nic(int vid, int network_id,
+        const std::string& binding, const std::string& identity, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature,
+        RequestAttributes& att)
+{
+    if (att.uid!=0 || network_id<0)
+        return Request::AUTHORIZATION;
+    confidential_network::AttachGrant grant{network_id,binding,identity,settlement,issued,expires,signature};
+    if (!confidential_network::signature(vid,grant))
+        return Request::AUTHORIZATION;
+    // No caller-controlled device template. Native IPAM assigns the lease.
+    VirtualMachineTemplate tmpl;
+    if (tmpl.parse_str_or_xml("NIC=[NETWORK_ID=\""+std::to_string(network_id)+"\",MODEL=\"virtio\"]",att.resp_msg)!=0)
+        return Request::ACTION;
+    return nic_attach(vid,tmpl,att,&grant);
+}
+
 Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
                                                  VirtualMachineTemplate& tmpl,
-                                                 RequestAttributes& att)
+                                                 RequestAttributes& att,
+                                                 const confidential_network::AttachGrant* grant)
 {
     Nebula& nd = Nebula::instance();
 
@@ -2409,7 +2428,8 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
 
     if (auto vm = vmpool->get_ro(vid))
     {
-        if (vm->has_confidential_recovery_marker())
+        if ((vm->has_confidential_recovery_marker() && (!grant || att.uid!=0 || !confidential_network::initial(*vm,*grant))) ||
+            (!vm->has_confidential_recovery_marker() && grant))
         {
             att.resp_msg = "Protected recovery NIC mutation requires its original network authority";
             return Request::ACTION;
@@ -2539,7 +2559,12 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
     // -------------------------------------------------------------------------
     auto dm = nd.get_dm();
 
-    int rc = dm->attach_nic(vid, &tmpl, att, att.resp_msg);
+    int rc = dm->attach_nic(vid, &tmpl, att, att.resp_msg, grant);
+
+    // A protected native lease/claim may already exist. An uncertain
+    // result is not permission to release its quota or retry attachment.
+    if (grant && rc == -3)
+        return Request::ACTION;
 
     if ( rc != 0 )
     {

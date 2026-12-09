@@ -186,6 +186,13 @@ class VmmAction
                     else
                         info = @data[:deploy_info]
                     end
+                elsif @main_action == :attach_nic
+                    if @data[:attach_nic_info] == 'CCV1_NIC_ATTACHED'
+                        info = 'CCV1_NIC_ATTACHED'
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'CCV2_OUTCOME_UNKNOWN'
+                    end
                 elsif @data["#{@main_action}_info".to_sym] != 'CCV1_ABSENT'
                     result = DriverExecHelper::RESULT[:failure]
                     info = 'CCV2_OUTCOME_UNKNOWN'
@@ -217,7 +224,7 @@ class VmmAction
 
     private
 
-    PROTECTED_LIFECYCLE = [:deploy, :shutdown, :cancel].freeze
+    PROTECTED_LIFECYCLE = [:deploy, :shutdown, :cancel, :attach_nic].freeze
     PROTECTED_REMOTE_FILES = %w[ccv1_lifecycle deploy shutdown cancel ../../scripts_common.sh].freeze
     PROTECTED_REMOTE_MARKER = '# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2'.freeze
 
@@ -256,7 +263,7 @@ class VmmAction
         claims = @xml_data.get_elements('VM/*').select { |node| node.name.casecmp?('CONFIDENTIAL_NATIVE_ACTION') }
         return nil unless claims.length == 1 && claims.first.name == 'CONFIDENTIAL_NATIVE_ACTION' &&
                           exact_protected_scalar?(claims.first)
-        match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL|BACKUP):PENDING\z/)
+        match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL|BACKUP|ATTACH_NIC):PENDING\z/)
         return nil unless match && match[1].to_i <= 9_007_199_254_740_991 &&
                           match[2] == @main_action.to_s.upcase
 
@@ -328,7 +335,29 @@ class VmmAction
 
         # Use the actual locally installed remotes candidate, rather than
         # accepting an old remote's success marker after it has executed.
-        bundle = PROTECTED_REMOTE_FILES.map do |name|
+        bundle_files = PROTECTED_REMOTE_FILES
+        if @main_action == :attach_nic
+            t = templates.first
+            nics = t.get_elements('NIC')
+            return false unless @xml_data.elements['VM/LCM_STATE']&.text == '25' &&
+                @xml_data.elements['VM/DEPLOY_ID']&.text == @protected_uuid &&
+                nics.length == 1 && %w[NIC_ALIAS PCI RAW CONTEXT NIC_DEFAULT].all? { |field| t.get_elements(field).empty? }
+            nic = nics.first
+            exact = lambda do |field, value|
+                nodes = nic.get_elements(field)
+                nodes.length == 1 && exact_protected_scalar?(nodes.first) && nodes.first.text == value
+            end
+            return false unless exact.call('NIC_ID','0') && exact.call('ATTACH','YES') &&
+                exact.call('VN_MAD','layersentry_ovn') && exact.call('BRIDGE','br-int') &&
+                exact.call('BRIDGE_TYPE','openvswitch') && exact.call('MODEL','virtio')
+            @protected_nic_mac = nic.elements['MAC']&.text
+            @protected_nic_target = nic.elements['TARGET']&.text
+            return false unless @protected_nic_mac&.match?(/\A(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\z/) &&
+                @protected_nic_target&.match?(/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\z/) &&
+                exact.call('MAC',@protected_nic_mac) && exact.call('TARGET',@protected_nic_target)
+            bundle_files = PROTECTED_REMOTE_FILES + ['attach_nic']
+        end
+        bundle = bundle_files.map do |name|
             path = File.expand_path(name, @vmm.local_scripts_path)
             return false unless File.file?(path) && File.size(path).between?(1, 1_048_576)
             body = File.binread(path)
@@ -358,6 +387,8 @@ class VmmAction
         # when its parent action is DEPLOY. Use the original UUID/name.
         parameters = if step[:action] == :deploy
                          step[:parameters]
+                     elsif step[:action] == :attach_nic
+                         [@protected_uuid, "one-#{@id}", @protected_nic_mac, @protected_nic_target, 'CCV1']
                      else
                          [@protected_uuid, :host, 'CCV1', "one-#{@id}"]
                      end
@@ -499,6 +530,13 @@ class VmmAction
                     else
                         result = DriverExecHelper::RESULT[:failure]
                         info = 'Protected launch acknowledgement unavailable'
+                    end
+                when :attach_nic
+                    if info.strip.lines.last&.strip == 'CCV1_NIC_ATTACHED'
+                        info = 'CCV1_NIC_ATTACHED'
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'Protected NIC acknowledgement unavailable'
                     end
                 when :shutdown, :cancel
                     if info.strip.lines.last&.strip == 'CCV1_ABSENT'
@@ -1270,6 +1308,19 @@ class ExecDriver < VirtualMachineDriver
         model = '-' if model.nil?
 
         action = VmmAction.new(self, id, :attach_nic, drv_message)
+        # Protected recovery hotplug admits only the original OVN pre,
+        # attach and post path. No guest context operation, speculative
+        # detach rollback or generic driver retries.
+        if xml_data.get_elements('VM/CONFIDENTIAL_NATIVE_ACTION').any? ||
+           xml_data.get_elements('VM/TEMPLATE/MEMORY_ENCRYPTION').any?
+            steps = [
+                {:driver => :vnm, :action => :pre},
+                {:driver => :vmm, :action => :attach_nic},
+                {:driver => :vnm, :action => :post, :parameters => [:deploy_id, :host]}
+            ]
+            action.run(steps)
+            return
+        end
 
         if !nic_alias
             steps = [

@@ -19,6 +19,8 @@
 
 #include "VirtualMachineManagerDriver.h"
 
+namespace confidential_network { struct AttachGrant; }
+
 namespace confidential_destruction { struct ActiveTerminationGrant; }
 #include "DriverManager.h"
 #include "Listener.h"
@@ -481,7 +483,7 @@ public:
      * attribute ATTACH = YES
      *    @param vid the id of the VM.
      */
-    void trigger_attach_nic(int vid);
+    void trigger_attach_nic(int vid, const confidential_network::AttachGrant* grant = nullptr);
 
     /**
      * Detaches a NIC from a VM. The VM must have a NIC with the
