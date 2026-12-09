@@ -16,6 +16,8 @@
 
 #include "VirtualMachineAPI.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialActiveTermination.h"
+#include "LifeCycleManager.h"
 #include "AcceleratorAdmission.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
@@ -3311,6 +3313,36 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
+
+Request::ErrorCode VirtualMachineAPI::confidential_terminate_active(int vid,
+        const std::string& binding, const std::string& identity, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature,
+        RequestAttributes& att)
+{
+    if (att.uid != 0)
+    {
+        att.resp_msg = "Independent terminal custody requires native administrator";
+        return Request::AUTHORIZATION;
+    }
+    att.set_auth_op(VMActions::TERMINATE_ACTION);
+    if (auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS)
+        return ec;
+    confidential_destruction::ActiveTerminationGrant grant{binding, identity, settlement, issued, expires, signature};
+    auto vm = vmpool->get(vid);
+    if (!vm)
+    {
+        att.resp_id = vid;
+        return Request::NO_EXISTS;
+    }
+    if (!confidential_destruction::verify_active(*vm, grant))
+    {
+        att.resp_msg = "Original active recovery terminal custody not verified";
+        return Request::ACTION;
+    }
+    vm.reset();
+    Nebula::instance().get_lcm()->trigger_confidential_termination(vid, att, grant);
+    return Request::SUCCESS; // queue admission only
+}
 
 Request::ErrorCode VirtualMachineAPI::confidential_destroy_held(int vid, const std::string& binding, const std::string& settlement,
         const std::string& issued, const std::string& expires, const std::string& signature, RequestAttributes& att)

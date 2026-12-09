@@ -26,6 +26,7 @@
 #include "VirtualNetworkPool.h"
 #include "Request.h"
 #include "MemoryEncryptionProfile.h"
+#include "ConfidentialActiveTermination.h"
 
 using namespace std;
 
@@ -456,6 +457,38 @@ void LifeCycleManager::trigger_live_migrate(int vid, const RequestAttributes& ra
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+// The owner RPC only acknowledges queue admission. Verify the signed
+// original native identity again under the VM lock at the effect boundary.
+void LifeCycleManager::trigger_confidential_termination(int vid,
+        const RequestAttributes& ra,
+        const confidential_destruction::ActiveTerminationGrant& grant)
+{
+    const int uid = ra.uid, gid = ra.gid, req_id = ra.req_id;
+    trigger([this, vid, uid, gid, req_id, grant]
+    {
+        auto vm = vmpool->get(vid);
+        if (!vm || uid != 0 || !confidential_destruction::verify_active(*vm, grant))
+            return;
+
+        // Persist the native terminal transition before submitting the
+        // existing protected shutdown action. The VMM records its own
+        // generation and verifies actual domain absence before cleanup.
+        // A lost DB outcome remains quarantined; never send another effect.
+        vm->set_state(VirtualMachine::SHUTDOWN);
+        vm->set_action(VMActions::TERMINATE_ACTION, uid, gid, req_id);
+        vm->set_resched(false);
+        if (vmpool->update_history(vm.get()) != 0 || vmpool->update(vm.get()) != 0)
+        {
+            vm->log("LCM", Log::ERROR, "Protected terminal intent persistence unresolved");
+            return;
+        }
+        vmm->trigger_shutdown(vid);
+    });
+}
+
+/* -------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------- */
+
 void LifeCycleManager::trigger_shutdown(int vid, bool hard,
                                         const RequestAttributes& ra)
 {
@@ -470,6 +503,12 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
 
         if ( vm == nullptr )
         {
+            return;
+        }
+
+        if (vm->has_confidential_recovery_marker())
+        {
+            vm->log("LCM", Log::ERROR, "Protected recovery shutdown requires independent terminal custody");
             return;
         }
 

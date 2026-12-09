@@ -20,6 +20,8 @@
 #include "Listener.h"
 #include "VMActions.h"
 
+namespace confidential_destruction { struct ActiveTerminationGrant; }
+
 //Forward definitions
 class TransferManager;
 class DispatchManager;
@@ -191,6 +193,8 @@ public:
     }
     void trigger_live_migrate(int vid, const RequestAttributes& ra);
     void trigger_shutdown(int vid, bool hard, const RequestAttributes& ra);
+    void trigger_confidential_termination(int vid, const RequestAttributes& ra,
+            const confidential_destruction::ActiveTerminationGrant& grant);
     void trigger_undeploy(int vid, bool hard, const RequestAttributes& ra);
     void trigger_undeploy(int vid, const RequestAttributes& ra)
     {

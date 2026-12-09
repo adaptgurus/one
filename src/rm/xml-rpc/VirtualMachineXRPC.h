@@ -188,6 +188,19 @@ public:
                          RequestAttributesXRPC& att) override;
 };
 
+class VirtualMachineConfidentialTerminateActiveXRPC: public RequestXRPC, public VirtualMachineAPI
+{
+public:
+    VirtualMachineConfidentialTerminateActiveXRPC()
+        : RequestXRPC("one.vm.confidentialterminateactive",
+                      "Terminate original running protected recovery VM with signed custody",
+                      "A:sissssss")
+        , VirtualMachineAPI(static_cast<Request&>(*this))
+    {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class VirtualMachineConfidentialDestroyHeldXRPC: public RequestXRPC, public VirtualMachineAPI
 {
 public:

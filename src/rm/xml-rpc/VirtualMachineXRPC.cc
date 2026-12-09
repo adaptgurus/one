@@ -177,6 +177,15 @@ void VirtualMachineConfidentialRecoveryStartXRPC::request_execute(xmlrpc_c::para
     response(deploy(oid, paramList.getInt(2), true, paramList.getInt(3), "", att, expected), oid, att);
 }
 
+void VirtualMachineConfidentialTerminateActiveXRPC::request_execute(
+        xmlrpc_c::paramList const& paramList, RequestAttributesXRPC& att)
+{
+    const int oid = paramList.getInt(1);
+    response(confidential_terminate_active(oid, paramList.getString(2),
+                paramList.getString(3), paramList.getString(4), paramList.getString(5),
+                paramList.getString(6), paramList.getString(7), att), oid, att);
+}
+
 void VirtualMachineConfidentialDestroyHeldXRPC::request_execute(
         xmlrpc_c::paramList const& paramList, RequestAttributesXRPC& att)
 {
