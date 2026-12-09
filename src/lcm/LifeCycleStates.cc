@@ -3177,9 +3177,9 @@ static int create_backup_image(VirtualMachine * vm, string& msg)
 
 /* -------------------------------------------------------------------------- */
 
-void LifeCycleManager::trigger_backup_success(int vid)
+void LifeCycleManager::trigger_backup_success(int vid, const std::string& generation)
 {
-    trigger([this, vid]
+    trigger([this, vid, generation]
     {
         auto vm = vmpool->get(vid);
 
@@ -3187,6 +3187,16 @@ void LifeCycleManager::trigger_backup_success(int vid)
         {
             return;
         }
+
+        const bool protected_backup = memory_encryption::requires_protection(*vm);
+        const auto protected_generation = vm->confidential_launch_generation();
+        if (protected_backup && (!vm->confidential_action_matches("BACKUP") ||
+            !vm->confidential_action_result("SUCCESS") || !vm->confidential_generation_matches(generation) ||
+            vm->get_lcm_state() != VirtualMachine::BACKUP_POWEROFF ||
+            !vm->backups().cbt_mode() || vm->backups().last_increment_id() != -1 ||
+            vm->backups().incremental_backup_id() != -1 || vm->backups().keep_last() != 0 ||
+            vm->backups().backup_job_id() != -1))
+            return;
 
         /* ------------------------------------------------------------------ */
         /* State update and Quota values (worst case)                         */
@@ -3215,6 +3225,8 @@ void LifeCycleManager::trigger_backup_success(int vid)
         long long real_sz     = 0;
 
         one_util::str_cast(backups.last_backup_size(), real_sz);
+        if (protected_backup && (real_sz <= 0 || real_sz > reserved_sz))
+            return;
 
         ds_deltas.add("DATASTORE", backups.last_datastore_id());
 
@@ -3274,8 +3286,11 @@ void LifeCycleManager::trigger_backup_success(int vid)
                     image->add_backup_disk(id);
                 }
 
-                ipool->update(image.get());
+                if (ipool->update(image.get()) != 0 && protected_backup)
+                    return;
             }
+            else if (protected_backup)
+                return;
         }
 
         /* ------------------------------------------------------------------ */
@@ -3312,7 +3327,8 @@ void LifeCycleManager::trigger_backup_success(int vid)
                 increments = image->increments().total();
                 ds_id      = image->get_ds_id();
 
-                ipool->update(image.get());
+                if (ipool->update(image.get()) != 0 && protected_backup)
+                    return;
             }
             else
             {
@@ -3350,7 +3366,8 @@ void LifeCycleManager::trigger_backup_success(int vid)
             backups.active_flatten(true);
         }
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && protected_backup)
+            return;
 
         vm.reset();
 
@@ -3363,8 +3380,11 @@ void LifeCycleManager::trigger_backup_success(int vid)
             {
                 ds->add_image(image_id);
 
-                dspool->update(ds.get());
+                if (dspool->update(ds.get()) != 0 && protected_backup)
+                    return;
             }
+            else if (protected_backup)
+                return;
 
             for (int i : delete_ids)
             {
@@ -3416,6 +3436,19 @@ void LifeCycleManager::trigger_backup_success(int vid)
             bjpool->update(bj.get());
         }
 
+        if (protected_backup)
+        {
+            auto current = vmpool->get(vid);
+            if (!current || !current->confidential_generation_matches(protected_generation) ||
+                !current->confidential_action_result("SUCCESS") ||
+                current->get_state() != VirtualMachine::POWEROFF ||
+                current->backups().incremental_backup_id() != image_id ||
+                current->backups().last_increment_id() != 0)
+                return;
+            current->settle_confidential_action();
+            if (vmpool->update(current.get()) != 0)
+                return;
+        }
         return;
 
 error_increment_update:
@@ -3428,7 +3461,10 @@ error_increment_update:
 error_image_create:
         vm->log("LCM", Log::ERROR, "backup_success, " + error);
         vmpool->update(vm.get());
-
+        // The physical archive may already exist. Do not release protected
+        // quota/reservations or re-run allocation after uncertain metadata.
+        if (protected_backup)
+            return;
         vm.reset();
 
         Quotas::ds_del(vm_uid, vm_gid, &ds_deltas);
@@ -3448,6 +3484,16 @@ void LifeCycleManager::trigger_backup_failure(int vid)
 
         if ( auto vm = vmpool->get(vid) )
         {
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // A failed protected storage action may have produced a
+                // partial archive. Keep the original reservation held.
+                if (vm->confidential_action_matches("BACKUP") &&
+                    vm->confidential_generation_matches(vm->confidential_launch_generation()) &&
+                    vm->acknowledge_confidential_action("UNKNOWN"))
+                    vmpool->update(vm.get());
+                return;
+            }
             switch(vm->get_lcm_state())
             {
                 case VirtualMachine::BACKUP:

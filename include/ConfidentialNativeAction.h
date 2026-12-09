@@ -44,7 +44,7 @@ public:
 
     static bool valid_kind(const std::string& action)
     {
-        return action == "DEPLOY" || action == "SHUTDOWN" || action == "CANCEL";
+        return action == "DEPLOY" || action == "SHUTDOWN" || action == "CANCEL" || action == "BACKUP";
     }
     static bool valid_result(const std::string& outcome)
     {
@@ -82,6 +82,7 @@ public:
     }
 
     const std::string& encode_placement() const { return placement; }
+    long long sequence_value() const { return sequence; }
     bool pending() const { return kind != "IDLE"; }
     bool matches(const std::string& action) const
     {

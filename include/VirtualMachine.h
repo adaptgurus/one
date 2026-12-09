@@ -496,6 +496,7 @@ public:
                confidential_action.begin(action, history->seq, history->hid, history->stime);
     }
 
+    long long confidential_action_sequence() const { return confidential_action.sequence_value(); }
     bool confidential_action_pending() const { return confidential_action.pending(); }
 
     bool confidential_action_matches(const std::string& action) const

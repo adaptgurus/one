@@ -23,6 +23,7 @@
 #include "NebulaLog.h"
 #include "MemoryEncryptionProfile.h"
 #include "NebulaUtil.h"
+#include <algorithm>
 
 using namespace std;
 
@@ -1013,6 +1014,47 @@ void VirtualMachineManager::_backup(unique_ptr<vm_msg_t> msg)
     int id = msg->oid();
 
     auto lcm = Nebula::instance().get_lcm();
+
+    {
+        auto vm = vmpool->get(id);
+        if (!vm)
+            return;
+        if (memory_encryption::requires_protection(*vm))
+        {
+            std::istringstream in(msg->payload());
+            std::string generation, backup_id, backup_size, format, trailing;
+            in >> generation;
+            if (!vm->confidential_action_matches("BACKUP") ||
+                !vm->confidential_generation_matches(generation) ||
+                vm->get_lcm_state() != VirtualMachine::BACKUP_POWEROFF ||
+                vm->confidential_action_result("SUCCESS") ||
+                vm->confidential_action_result("UNKNOWN") ||
+                vm->confidential_action_result("NO_EFFECT"))
+                return;
+            long long size = 0;
+            const bool valid = msg->status() == "SUCCESS" &&
+                static_cast<bool>(in >> backup_id >> backup_size >> format) &&
+                !(in >> trailing) && backup_id.size() >= 1 && backup_id.size() <= 64 &&
+                std::all_of(backup_id.begin(), backup_id.end(), [](char c)
+                    { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); }) &&
+                memory_encryption::bounded_decimal(backup_size, 9223372036854775807LL, size) &&
+                size > 0 && (format == "raw" || format == "qcow2");
+            if (!vm->acknowledge_confidential_action(valid ? "SUCCESS" : "UNKNOWN"))
+                return;
+            if (valid)
+            {
+                vm->backups().last_backup_id(backup_id);
+                vm->backups().last_backup_size(backup_size);
+                vm->backups().last_backup_format(format);
+            }
+            if (vmpool->update(vm.get()) != 0 || !valid)
+                return;
+            // A duplicate ACK may not dispatch another image allocation.
+            vm.reset();
+            lcm->trigger_backup_success(id, generation);
+            return;
+        }
+    }
 
     if (msg->status() == "SUCCESS")
     {

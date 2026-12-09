@@ -482,6 +482,7 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr vm_sched_update(new VirtualMachineSchedUpdateXRPC());
     xmlrpc_c::methodPtr vm_sched_delete(new VirtualMachineSchedDeleteXRPC());
     xmlrpc_c::methodPtr vm_backup(new VirtualMachineBackupXRPC());
+    xmlrpc_c::methodPtr vm_confidential_backup(new VirtualMachineConfidentialBackupXRPC());
     xmlrpc_c::methodPtr vm_backupcancel(new VirtualMachineBackupCancelXRPC());
     xmlrpc_c::methodPtr vm_restore(new VirtualMachineRestoreXRPC());
     xmlrpc_c::methodPtr vm_attachpci(new VirtualMachinePciAttachXRPC());
@@ -535,6 +536,7 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.vm.schedupdate", vm_sched_update);
     RequestManagerRegistry.addMethod("one.vm.scheddelete", vm_sched_delete);
     RequestManagerRegistry.addMethod("one.vm.backup", vm_backup);
+    RequestManagerRegistry.addMethod("one.vm.confidentialbackup", vm_confidential_backup);
     RequestManagerRegistry.addMethod("one.vm.backupcancel", vm_backupcancel);
     RequestManagerRegistry.addMethod("one.vm.restore", vm_restore);
     RequestManagerRegistry.addMethod("one.vm.attachpci", vm_attachpci);

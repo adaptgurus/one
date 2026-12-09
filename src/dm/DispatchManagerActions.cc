@@ -2783,7 +2783,8 @@ int DispatchManager::detach_sg(int vid, int nicid, int sgid,
 /* -------------------------------------------------------------------------- */
 
 int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
-                            const RequestAttributes& ra, string& error_str)
+                            const RequestAttributes& ra, string& error_str,
+                            const std::string& confidential_expected)
 {
     ostringstream oss;
 
@@ -2798,7 +2799,78 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
         return -1;
     }
 
-    if (accelerator_admission::restricted_lifecycle(*vm, "backup", error_str))
+    const bool protected_backup = !confidential_expected.empty();
+    if (protected_backup)
+    {
+        using memory_encryption::Profile;
+        const auto profile = memory_encryption::from_vm(*vm);
+        const auto sequence = vm->confidential_action_sequence();
+        const auto* os = vm->get_template_attribute("OS");
+        const auto* cpu = vm->get_template_attribute("CPU_MODEL");
+        const accelerator_admission::NativeTemplateView<VirtualMachine> tmpl{*vm};
+        if (!ra.is_oneadmin() || !reset || !vm->hasHistory() ||
+            (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+            vm->get_state() != VirtualMachine::POWEROFF ||
+            vm->get_lcm_state() != VirtualMachine::LCM_INIT ||
+            vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+            vm->confidential_action_pending() || sequence < 2 ||
+            vm->get_vmm_mad() != "kvm" || !os || !cpu ||
+            os->vector_value("ARCH") != "x86_64" ||
+            os->vector_value("MACHINE") != "q35" ||
+            os->vector_value("FIRMWARE") != "UEFI" ||
+            (os->vector_value("FIRMWARE_SECURE") != "" && os->vector_value("FIRMWARE_SECURE") != "NO") ||
+            os->vector_value("NVRAM") != "" ||
+            os->vector_value("UUID") != vm->get_deploy_id() ||
+            vm->get_deploy_id().size() != 36 ||
+            cpu->vector_value("MODEL") != "host-passthrough" ||
+            !vm->backups().cbt_mode() || vm->backups().backup_job_id() != -1 ||
+            vm->backups().interactive() || vm->backups().keep_last() != 0 ||
+            vm->backups().active_flatten())
+        {
+            error_str = "Protected backup requires the exact stopped disk-only native profile";
+            return -1;
+        }
+        for (const auto* field : {"RAW", "TPM", "PCI", "GRAPHICS", "IMPORTED", "VMGROUP", "NIC_ALIAS", "MEMORY_MAX", "VCPU_MAX", "MEMORY_SLOTS", "MEMORY_RESIZE_MODE"})
+            if (accelerator_admission::present(tmpl, field))
+            {
+                error_str = "Protected backup contains an unqualified attachment or template field";
+                return -1;
+            }
+        if (accelerator_admission::guarded(*vm))
+            return -1;
+        const auto expected = "CCB1:" + std::to_string(sequence) + ":" +
+                              std::to_string(vm->get_hid()) + ":" +
+                              std::to_string(vm->get_ds_id()) + ":" +
+                              vm->get_deploy_id();
+        if (expected != confidential_expected)
+        {
+            error_str = "Protected backup source action or placement changed";
+            return -1;
+        }
+        std::set<int> all;
+        std::vector<int> chosen;
+        for (const auto* disk : vm->get_disks())
+        {
+            int image = -1;
+            if (disk->is_volatile() || disk->is_filesystem() ||
+                disk->vector_value("IMAGE_ID", image) != 0 || image < 0 ||
+                !all.insert(disk->get_disk_id()).second ||
+                (disk->vector_value("IMAGE_TYPE") != "OS" && disk->vector_value("IMAGE_TYPE") != "DATABLOCK"))
+            {
+                error_str = "Protected backup requires every original image-backed disk";
+                return -1;
+            }
+        }
+        vm->backup_disk_ids(chosen);
+        if (all.empty() || all.size() > 64 || all.size() != chosen.size() ||
+            std::set<int>(chosen.begin(), chosen.end()) != all ||
+            !vm->begin_confidential_action("BACKUP"))
+        {
+            error_str = "Protected backup disk coverage or original action unavailable";
+            return -1;
+        }
+    }
+    else if (accelerator_admission::restricted_lifecycle(*vm, "backup", error_str))
     {
         return -1;
     }
@@ -2845,6 +2917,7 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
             return -1;
     }
 
+    vm->backups().last_datastore_id(backup_ds_id);
     if (auto ds = Nebula::instance().get_dspool()->get_ro(backup_ds_id))
     {
         auto bridge = ds->bridge(vid);
@@ -2855,26 +2928,26 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
         }
     }
 
-    vm->backups().last_datastore_id( backup_ds_id );
-
     if (reset)
     {
         vm->backups().last_increment_id(-1);
         vm->backups().incremental_backup_id(-1);
     }
 
-    vmm->trigger_backup(vid);
-
     vm->set_resched(false);
 
     vm->set_vm_info();
 
-    close_cp_history(vmpool, vm.get(), VMActions::BACKUP_ACTION, ra);
+    if (!protected_backup)
+        close_cp_history(vmpool, vm.get(), VMActions::BACKUP_ACTION, ra);
 
-    vmpool->update(vm.get());
-
+    if (vmpool->update(vm.get()) != 0)
+    {
+        error_str = "Backup dispatch record could not be persisted";
+        return -1;
+    }
     vm.reset();
-
+    vmm->trigger_backup(vid);
     return 0;
 }
 
@@ -2890,6 +2963,11 @@ int DispatchManager::backup_cancel(int vid,
 
     if ( auto vm = vmpool->get(vid) )
     {
+        if (memory_encryption::requires_protection(*vm))
+        {
+            error_str = "Protected backup cancellation requires original effect reconciliation";
+            return -1;
+        }
         state = vm->get_lcm_state();
     }
     else

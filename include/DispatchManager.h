@@ -490,7 +490,8 @@ public:
      *  @return 0 on success, -1 otherwise
      */
     int backup(int vid, int bck_ds_id, bool reset,
-               const RequestAttributes& ra, std::string& error_str);
+               const RequestAttributes& ra, std::string& error_str,
+               const std::string& confidential_expected = "");
 
     /**
      * Cancel ongoing backup operation

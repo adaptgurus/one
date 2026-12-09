@@ -553,6 +553,20 @@ void VirtualMachineBackupXRPC::request_execute(xmlrpc_c::paramList const& paramL
 
 /* -------------------------------------------------------------------------- */
 
+void VirtualMachineConfidentialBackupXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                            RequestAttributesXRPC& att)
+{
+    int oid = paramList.getInt(1);
+    const auto expected = paramList.getString(3);
+    if (expected.empty())
+    {
+        att.resp_msg = "Exact stopped protected source binding required";
+        response(Request::ACTION, oid, att);
+        return;
+    }
+    response(backup(oid, paramList.getInt(2), true, -1, att, expected), oid, att);
+}
+
 void VirtualMachineBackupCancelXRPC::request_execute(xmlrpc_c::paramList const& paramList,
                                                      RequestAttributesXRPC& att)
 {

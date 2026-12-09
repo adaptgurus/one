@@ -95,7 +95,8 @@ public:
                               int backup_ds_id,
                               bool reset,
                               int bj_id, // backup job ID, use -1 for individual backup
-                              RequestAttributes& att);
+                              RequestAttributes& att,
+                              const std::string& confidential_expected = "");
 
     Request::ErrorCode nic_detach_helper(int vid,
                                          int nic_id,

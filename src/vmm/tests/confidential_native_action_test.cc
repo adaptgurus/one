@@ -56,6 +56,21 @@ int main()
     restored.settle();
     assert(restored.pending());
     assert(!restored.begin("CANCEL", 1, 2, 100));
+    ConfidentialNativeAction backup;
+    assert(backup.load("2:IDLE:NONE"));
+    assert(backup.begin("BACKUP", 1, 2, 100));
+    assert(backup.generation(1, 2, 100) == "CCV2:1:2:100:3:BACKUP");
+    assert(backup.sequence_value() == 3);
+    assert(!backup.begin("BACKUP", 1, 2, 100));
+    assert(!backup.matches("DEPLOY"));
+    assert(backup.acknowledge("SUCCESS"));
+    backup.settle();
+    assert(backup.encode() == "3:IDLE:NONE");
+    assert(backup.begin("BACKUP", 1, 2, 100));
+    assert(backup.acknowledge("UNKNOWN"));
+    backup.settle();
+    assert(backup.pending());
+    assert(!backup.begin("DEPLOY", 1, 2, 100));
     for (const char* bad : {"", "01:IDLE:NONE", "0:DEPLOY:PENDING", "1:UNKNOWN:NONE",
                             "1:DEPLOY:EXTRA", "1:IDLE:SUCCESS", "9007199254740992:IDLE:NONE"})
     {

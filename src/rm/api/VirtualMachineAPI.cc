@@ -3598,8 +3598,15 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
                                              int backup_ds_id,
                                              bool reset,
                                              int bj_id,
-                                             RequestAttributes& att)
+                                             RequestAttributes& att,
+                                             const std::string& confidential_expected)
 {
+    if (!confidential_expected.empty() &&
+        (!att.is_oneadmin() || !reset || bj_id != -1 || confidential_expected.size() > 128))
+    {
+        att.resp_msg = "Protected disk-only backup requires explicit native owner admission";
+        return Request::AUTHORIZATION;
+    }
 
     Nebula&        nd = Nebula::instance();
     DatastorePool* dspool = nd.get_dspool();
@@ -3684,6 +3691,11 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
 
     if ( auto ds = dspool->get_ro(backup_ds_id) )
     {
+        if (!confidential_expected.empty() && ds->get_ds_mad() != "rsync")
+        {
+            att.resp_msg = "Protected FULL archive requires the original retained rsync Backup format";
+            return Request::ACTION;
+        }
         if (ds->get_type() != Datastore::BACKUP_DS)
         {
             att.resp_msg = "Datastore needs to be of type BACKUP";
@@ -3752,7 +3764,7 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
     // ------------------------------------------------------------------------
     auto dm = nd.get_dm();
 
-    if (dm->backup(vid, backup_ds_id, reset, att, att.resp_msg) < 0)
+    if (dm->backup(vid, backup_ds_id, reset, att, att.resp_msg, confidential_expected) < 0)
     {
         quota_rollback(&quota_tmpl, Quotas::DATASTORE, att_quota);
 

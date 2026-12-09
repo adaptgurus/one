@@ -618,6 +618,21 @@ public:
 /* ------------------------------------------------------------------------- */
 /* ------------------------------------------------------------------------- */
 
+// Explicit owner-only disk archive request. No implicit fallback from the
+// ordinary backup API, and no caller-supplied driver or host command.
+class VirtualMachineConfidentialBackupXRPC: public RequestXRPC, public VirtualMachineAPI
+{
+public:
+    VirtualMachineConfidentialBackupXRPC()
+        : RequestXRPC("one.vm.confidentialbackup",
+                      "Create a protected cold full disk backup",
+                      "A:siis")
+        , VirtualMachineAPI(static_cast<Request&>(*this))
+    {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class VirtualMachineBackupCancelXRPC: public RequestXRPC, public VirtualMachineAPI
 {
 public:

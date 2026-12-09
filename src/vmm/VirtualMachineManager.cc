@@ -2684,6 +2684,15 @@ void VirtualMachineManager::trigger_backup(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) &&
+            (!vm->confidential_action_matches("BACKUP") ||
+             vm->confidential_launch_generation().empty() ||
+             vm->confidential_action_result("SUCCESS") ||
+             vm->confidential_action_result("UNKNOWN") ||
+             vm->confidential_action_result("NO_EFFECT") ||
+             vm->get_lcm_state() != VirtualMachine::BACKUP_POWEROFF))
+            return;
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -2692,6 +2701,11 @@ void VirtualMachineManager::trigger_backup(int vid)
         // Generate Backup commands for VM disks
         if ( tm->backup_transfer_commands(vm.get(), xfr) == -1 )
         {
+            if (memory_encryption::requires_protection(*vm))
+            {
+                if (vm->acknowledge_confidential_action("UNKNOWN"))
+                    vmpool->update(vm.get());
+            }
             return;
         }
 

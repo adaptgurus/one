@@ -140,7 +140,9 @@ class VmmAction
     #  @param [String] additional informartion to prepend to action information
     def run(steps, extra_info = nil)
         protected = protected_lifecycle?
-        pre_effect_rejected = protected && (steps.empty? || !prepare_protected_lifecycle)
+        protected_backup = @main_action == :backup && protected_vm?
+        pre_effect_rejected = (protected || protected_backup) &&
+            (steps.empty? || !(protected_backup ? prepare_protected_backup : prepare_protected_lifecycle))
         if pre_effect_rejected
             result = DriverExecHelper::RESULT[:failure]
             @vmm.log(@id, 'Protected native action rejected before original effect steps')
@@ -197,6 +199,18 @@ class VmmAction
             end
         end
 
+        if protected_backup
+            generation = protected_generation
+            native = @data[:backup_info].to_s
+            if generation && !DriverExecHelper.failed?(result) &&
+               native.match?(/\A[0-9a-z]{1,64} [1-9][0-9]{0,18} (raw|qcow2)\z/)
+                info = "#{generation} #{native}"
+            else
+                result = DriverExecHelper::RESULT[:failure]
+                info = generation ? "#{generation} CCV2_OUTCOME_UNKNOWN" : 'Protected backup placement unavailable'
+            end
+        end
+
         @vmm.send_message(VirtualMachineDriver::ACTION[@main_action],
                           result, @id, info)
     end
@@ -208,8 +222,10 @@ class VmmAction
     PROTECTED_REMOTE_MARKER = '# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2'.freeze
 
     def protected_lifecycle?
-        return false unless PROTECTED_LIFECYCLE.include?(@main_action)
+        PROTECTED_LIFECYCLE.include?(@main_action) && protected_vm?
+    end
 
+    def protected_vm?
         @xml_data.get_elements('VM/*').any? do |element|
             %w[CONFIDENTIAL_NATIVE_ACTION CONFIDENTIAL_NATIVE_ACTION_PLACEMENT].any? do |name|
                 element.name.casecmp?(name)
@@ -240,7 +256,7 @@ class VmmAction
         claims = @xml_data.get_elements('VM/*').select { |node| node.name.casecmp?('CONFIDENTIAL_NATIVE_ACTION') }
         return nil unless claims.length == 1 && claims.first.name == 'CONFIDENTIAL_NATIVE_ACTION' &&
                           exact_protected_scalar?(claims.first)
-        match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL):PENDING\z/)
+        match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL|BACKUP):PENDING\z/)
         return nil unless match && match[1].to_i <= 9_007_199_254_740_991 &&
                           match[2] == @main_action.to_s.upcase
 
@@ -260,6 +276,27 @@ class VmmAction
 
     def protected_parameters(values)
         values.map { |value| Shellwords.escape(value.is_a?(Symbol) ? @data[value].to_s : value.to_s) }.join(' ')
+    end
+
+    def prepare_protected_backup
+        return false unless protected_generation &&
+            File.basename(@vmm.local_scripts_path) == 'kvm' &&
+            @xml_data.get_elements('VM/ID').length == 1 &&
+            @xml_data.elements['VM/ID'].text == @id.to_s &&
+            @xml_data.elements['VM/STATE']&.text == '3' &&
+            @xml_data.elements['VM/LCM_STATE']&.text == '70'
+        templates = @xml_data.get_elements('VM/TEMPLATE')
+        return false unless templates.length == 1
+        template = templates.first
+        types = template.get_elements('MEMORY_ENCRYPTION/TYPE')
+        return false unless types.length == 1 && %w[SEV SEV-ES].include?(types.first.text)
+        return false unless template.get_elements('TPM').empty? &&
+            template.get_elements('RAW').empty? && template.get_elements('PCI').empty?
+        uuid = template.elements['OS/UUID']&.text
+        uuid && uuid == @xml_data.elements['VM/DEPLOY_ID']&.text &&
+            uuid.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/)
+    rescue StandardError
+        false
     end
 
     def prepare_protected_lifecycle
