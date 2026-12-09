@@ -53,6 +53,14 @@ void ImageDeleteXRPC::request_execute(xmlrpc_c::paramList const& paramList,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+void ImageConfidentialDestroyXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                 RequestAttributesXRPC& att)
+{
+    int oid=paramList.getInt(1);
+    response(confidential_destroy(oid,paramList.getString(2),paramList.getString(3),
+        paramList.getString(4),paramList.getString(5),paramList.getString(6),att),oid,att);
+}
+
 void ImageInfoXRPC::request_execute(xmlrpc_c::paramList const& paramList,
                                     RequestAttributesXRPC& att)
 {

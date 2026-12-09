@@ -58,6 +58,20 @@ public:
 /* ------------------------------------------------------------------------- */
 /* ------------------------------------------------------------------------- */
 
+class ImageConfidentialDestroyXRPC : public RequestXRPC, public ImageAPI
+{
+public:
+    ImageConfidentialDestroyXRPC() :
+        RequestXRPC("one.image.confidentialdestroy",
+                    "Independently authorized protected recovery dependent destruction",
+                    "A:sisssss"),
+        ImageAPI(static_cast<Request&>(*this))
+    {}
+
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class ImageInfoXRPC : public RequestXRPC, public ImageInfoAPI
 {
 public:

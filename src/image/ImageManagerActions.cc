@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "ImageManager.h"
+#include "ConfidentialDependentDestruction.h"
 #include "NebulaLog.h"
 #include "ImagePool.h"
 #include "SyncRequest.h"
@@ -459,7 +460,8 @@ int ImageManager::enable_image(int iid, bool to_enable, string& error_str)
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-int ImageManager::delete_image(int iid, string& error_str)
+int ImageManager::delete_image(int iid, string& error_str,
+                               const confidential_dependent::Grant* grant)
 {
     string   source;
     string   img_tmpl;
@@ -503,6 +505,24 @@ int ImageManager::delete_image(int iid, string& error_str)
     {
         error_str = "Image does not exist";
         return -1;
+    }
+
+    const bool protected_image=confidential_dependent::protected_object(*img,"IMAGE");
+    if (protected_image || grant)
+    {
+        // Ordinary cleanup, force deletion, duplicate DELETE dispatch and
+        // deletion with a live VM/clone consumer are not recovery authority.
+        if (!protected_image || !grant ||
+            !confidential_dependent::verify(*img,"IMAGE",*grant) ||
+            (img->get_state()!=Image::READY && img->get_state()!=Image::DISABLED) ||
+            img->get_running()!=0 || !img->get_running_ids().empty() ||
+            img->get_cloning()!=0 || img->is_locked() || img->get_source().empty() ||
+            img->get_type()==Image::BACKUP ||
+            confidential_dependent::present(*img,"FORCE_DELETE"))
+        {
+            error_str="Original protected image destruction custody is not established";
+            return -1;
+        }
     }
 
     // Check associted VM state for backups. Note VM can no longer exist
@@ -627,13 +647,33 @@ int ImageManager::delete_image(int iid, string& error_str)
 
         image_msg_t msg(ImageManagerMessages::RM, "", iid, drv_msg);
 
-        imd->write(msg);
-
-        img->set_state(Image::DELETE);
-
-        img->clear_cloning_id();
-
-        ipool->update(img.get());
+        if (protected_image)
+        {
+            // Persist native removal intent BEFORE the irreversible driver
+            // effect. A lost response or expiry leaves DELETE for independent
+            // reconciliation; a second call cannot reissue that effect.
+            if (!confidential_dependent::verify(*img,"IMAGE",*grant))
+            {
+                error_str="Protected image destruction authorization expired";
+                return -1;
+            }
+            img->set_state(Image::DELETE);
+            img->clear_cloning_id();
+            if (ipool->update(img.get())!=0 ||
+                !confidential_dependent::verify(*img,"IMAGE",*grant))
+            {
+                error_str="Protected image destruction intent requires reconciliation";
+                return -1;
+            }
+            imd->write(msg);
+        }
+        else
+        {
+            imd->write(msg);
+            img->set_state(Image::DELETE);
+            img->clear_cloning_id();
+            ipool->update(img.get());
+        }
 
         img.reset();
     }

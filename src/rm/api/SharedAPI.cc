@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "SharedAPI.h"
+#include "ConfidentialDependentDestruction.h"
 #include "ClusterPool.h"
 #include "AclManager.h"
 #include "RequestLogger.h"
@@ -248,6 +249,15 @@ Request::ErrorCode SharedAPI::update(int oid,
         att.resp_id = oid;
 
         return Request::NO_EXISTS;
+    }
+
+    if ((request.auth_object()==PoolObjectSQL::IMAGE &&
+         confidential_dependent::protected_object(*object,"IMAGE")) ||
+        (request.auth_object()==PoolObjectSQL::TEMPLATE &&
+         confidential_dependent::protected_object(*object,"TEMPLATE")))
+    {
+        att.resp_msg="Protected recovery dependent metadata is immutable";
+        return Request::AUTHORIZATION;
     }
 
     if (update_type == 0)

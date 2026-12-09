@@ -26,6 +26,7 @@ class Image;
 class ImagePool;
 class Snapshots;
 class Template;
+namespace confidential_dependent { struct Grant; }
 
 
 class ImageManager : public DriverManager<Driver<image_msg_t>>
@@ -223,7 +224,8 @@ public:
      *    @param error_str Error reason, if any
      *    @return 0 on success
      */
-    int delete_image(int iid, std::string& error_str);
+    int delete_image(int iid, std::string& error_str,
+                     const confidential_dependent::Grant* grant = nullptr);
 
     /**
      *  Restores a backup image restoring the associated disk images and VM

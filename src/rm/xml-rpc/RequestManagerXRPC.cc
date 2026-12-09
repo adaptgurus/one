@@ -391,6 +391,7 @@ void RequestManagerXRPC::register_xml_methods()
     // VM Template Methods
     xmlrpc_c::methodPtr template_allocate(new TemplateAllocateXRPC());
     xmlrpc_c::methodPtr template_delete(new TemplateDeleteXRPC());
+    xmlrpc_c::methodPtr template_confidentialdestroy(new TemplateConfidentialDestroyXRPC());
     xmlrpc_c::methodPtr template_info(new TemplateInfoXRPC());
     xmlrpc_c::methodPtr template_update(new TemplateUpdateXRPC());
     xmlrpc_c::methodPtr template_rename(new TemplateRenameXRPC());
@@ -405,6 +406,7 @@ void RequestManagerXRPC::register_xml_methods()
 
     RequestManagerRegistry.addMethod("one.template.allocate", template_allocate);
     RequestManagerRegistry.addMethod("one.template.delete", template_delete);
+    RequestManagerRegistry.addMethod("one.template.confidentialdestroy", template_confidentialdestroy);
     RequestManagerRegistry.addMethod("one.template.info", template_info);
     RequestManagerRegistry.addMethod("one.template.update", template_update);
     RequestManagerRegistry.addMethod("one.template.rename", template_rename);
@@ -607,6 +609,7 @@ void RequestManagerXRPC::register_xml_methods()
     // Image Methods
     xmlrpc_c::methodPtr image_allocate(new ImageAllocateXRPC());
     xmlrpc_c::methodPtr image_delete(new ImageDeleteXRPC());
+    xmlrpc_c::methodPtr image_confidentialdestroy(new ImageConfidentialDestroyXRPC());
     xmlrpc_c::methodPtr image_info(new ImageInfoXRPC());
     xmlrpc_c::methodPtr image_update(new ImageUpdateXRPC());
     xmlrpc_c::methodPtr image_rename(new ImageRenameXRPC());
@@ -627,6 +630,7 @@ void RequestManagerXRPC::register_xml_methods()
 
     RequestManagerRegistry.addMethod("one.image.allocate", image_allocate);
     RequestManagerRegistry.addMethod("one.image.delete", image_delete);
+    RequestManagerRegistry.addMethod("one.image.confidentialdestroy", image_confidentialdestroy);
     RequestManagerRegistry.addMethod("one.image.info", image_info);
     RequestManagerRegistry.addMethod("one.image.update", image_update);
     RequestManagerRegistry.addMethod("one.image.rename", image_rename);

@@ -15,6 +15,8 @@
 /* -------------------------------------------------------------------------- */
 
 #include "TemplateAPI.h"
+#include "ConfidentialDependentDestruction.h"
+#include "AclManager.h"
 #include "RequestLogger.h"
 #include "VirtualMachineDisk.h"
 #include "VirtualMachinePool.h"
@@ -592,6 +594,11 @@ int TemplateAPI::drop(std::unique_ptr<PoolObjectSQL> object,
                     bool recursive,
                     RequestAttributes& att)
 {
+    if (confidential_dependent::protected_object(*object,"TEMPLATE"))
+    {
+        att.resp_msg="Protected recovery template requires independent destruction authority";
+        return -1;
+    }
     vector<VectorAttribute *> vdisks;
 
     VirtualMachineDisks disks(true);
@@ -650,6 +657,36 @@ int TemplateAPI::drop(std::unique_ptr<PoolObjectSQL> object,
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
+
+Request::ErrorCode TemplateAPI::confidential_destroy(int oid,const std::string& binding,
+    const std::string& settlement,const std::string& issued,const std::string& expires,
+    const std::string& signature,RequestAttributes& att)
+{
+    if (att.uid!=0)
+    {
+        att.resp_msg="Protected destruction requires the native administrator";
+        return Request::AUTHORIZATION;
+    }
+    auto object=pool->get<PoolObjectSQL>(oid);
+    if (!object)
+    {
+        att.resp_id=oid;
+        return Request::NO_EXISTS;
+    }
+    const confidential_dependent::Grant grant{binding,settlement,issued,expires,signature};
+    if (!confidential_dependent::verify(*object,"TEMPLATE",grant))
+    {
+        att.resp_msg="Original protected template destruction custody is not established";
+        return Request::AUTHORIZATION;
+    }
+    object->to_xml(att.extra_xml);
+    // Native non-recursive removal only: the independently settled group
+    // journal controls image deletion after template absence is reconciled.
+    if (SharedAPI::drop(std::move(object),false,att)!=0)
+        return Request::ACTION;
+    Nebula::instance().get_aclm()->del_resource_rules(oid,PoolObjectSQL::TEMPLATE);
+    return Request::SUCCESS;
+}
 
 Request::ErrorCode TemplateAPI::pool_allocate(std::unique_ptr<Template> tmpl,
                                               int& id,
