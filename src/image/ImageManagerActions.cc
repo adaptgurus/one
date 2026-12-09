@@ -115,6 +115,26 @@ int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& erro
             return -1;
     }
 
+    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    {
+        constexpr const char* claim="LAYERSENTRY_CONFIDENTIAL_IMAGE_CONSUMER";
+        if (attach || vm_id<0 || img->get_state()!=Image::READY ||
+            img->get_running()!=0 || img->get_cloning()!=0 ||
+            confidential_dependent::present(*img,claim))
+        {
+            error="Protected recovery image already consumed or not eligible";
+            return -1;
+        }
+        // Persist before adding the ordinary native consumer accounting.
+        // Never clear this allocation claim on rollback/VM destruction.
+        img->replace_template_attribute(claim,std::to_string(vm_id));
+        if (ipool->update(img)!=0)
+        {
+            error="Protected recovery image consumer claim requires reconciliation";
+            return -1;
+        }
+    }
+
     img->get_template_attribute("PERSISTENT_TYPE", persistent_type);
 
     shareable = one_util::icasecmp(persistent_type, "SHAREABLE");
@@ -720,6 +740,11 @@ int ImageManager::can_clone_image(int cloning_id, ostringstream&  oss_error)
         return -1;
     }
 
+    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    {
+        oss_error << "Protected recovery image cannot be cloned";
+        return -1;
+    }
     if (img->get_type() == Image::BACKUP)
     {
         oss_error << "Cannoe clone backup images";
@@ -768,6 +793,11 @@ int ImageManager::set_clone_state(
         return -1;
     }
 
+    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    {
+        error = "Protected recovery image cannot be cloned";
+        return -1;
+    }
     if (img->get_type() == Image::BACKUP)
     {
         error = "Cannoe clone backup images";

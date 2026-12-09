@@ -16,6 +16,8 @@
 
 #include "TemplateAPI.h"
 #include "ConfidentialDependentDestruction.h"
+#include "AcceleratorAdmission.h"
+#include <mutex>
 #include "AclManager.h"
 #include "RequestLogger.h"
 #include "VirtualMachineDisk.h"
@@ -24,6 +26,14 @@
 #include "ImageAPI.h"
 
 using namespace std;
+
+namespace
+{
+    // Covers the native clone-to-allocate interval as well as deletion.
+    // The durable template claim survives leadership changes and restart.
+    std::mutex confidential_template_lifecycle;
+    constexpr const char* confidential_template_claim="LAYERSENTRY_CONFIDENTIAL_TEMPLATE_CLAIM";
+}
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
@@ -111,6 +121,14 @@ Request::ErrorCode TemplateAPI::clone(int source_id,
                                       RequestAttributes& att)
 {
     att.auth_op = AuthRequest::USE;
+    if (auto original=tpool->get_ro(source_id))
+    {
+        if (confidential_dependent::protected_object(*original,"TEMPLATE"))
+        {
+            att.resp_msg="Protected recovery template cannot be cloned";
+            return Request::AUTHORIZATION;
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Clone the VMTemplate
@@ -333,6 +351,9 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     VirtualMachineTemplate uattrs;
 
     string tmpl_name;
+    std::unique_lock<std::mutex> lifecycle(confidential_template_lifecycle);
+    bool protected_template=false;
+    std::string original_binding, original_operation, original_stage;
 
     /* ---------------------------------------------------------------------- */
     /* Get, check and clone the template                                      */
@@ -340,6 +361,19 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     if ( auto rtmpl = tpool->get_ro(oid) )
     {
         tmpl_name = rtmpl->get_name();
+        protected_template=confidential_dependent::protected_object(*rtmpl,"TEMPLATE");
+        if (protected_template &&
+            (!on_hold || extra_tmpl || name!=tmpl_name || att.uid!=rtmpl->get_uid() ||
+             att.gid!=rtmpl->get_gid() ||
+             confidential_dependent::present(*rtmpl,confidential_template_claim) ||
+             !confidential_dependent::binding(*rtmpl,"TEMPLATE",original_binding) ||
+             !rtmpl->get_template_attribute("LAYERSENTRY_RECOVERY_OPERATION",original_operation) ||
+             original_operation.empty() ||
+             !confidential_dependent::scalar_digest(*rtmpl,"LAYERSENTRY_CONFIDENTIAL_STAGE",original_stage)))
+        {
+            att.resp_msg="Original protected recovery template cannot be consumed";
+            return Request::AUTHORIZATION;
+        }
         tmpl      = rtmpl->clone_template();
 
         rtmpl->get_permissions(perms);
@@ -368,6 +402,36 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     if ( ec != Request::SUCCESS )
     {
         return ec;
+    }
+    if (protected_template)
+    {
+        // The scoped RV2 caller may add its exact VM receipt and placement,
+        // not replace the original confidential group or storage layout.
+        const auto first=original_binding.find(':');
+        std::string scope,stage,operation,receipt,request;
+        const auto& merged=*tmpl;
+        if (first==std::string::npos ||
+            !accelerator_admission::scalar(merged,"LAYERSENTRY_RECOVERY_SCOPE",scope) ||
+            scope!=original_binding.substr(first+1,64) ||
+            !accelerator_admission::scalar(merged,"LAYERSENTRY_CONFIDENTIAL_STAGE",stage) ||
+            stage!=original_stage ||
+            !accelerator_admission::scalar(merged,"LAYERSENTRY_RECOVERY_OPERATION",operation) ||
+            operation!=original_operation ||
+            !accelerator_admission::scalar(merged,"LAYERSENTRY_RECOVERY_REQUEST",request) ||
+            !confidential_dependent::digest(request) ||
+            !accelerator_admission::scalar(merged,"LAYERSENTRY_CONFIDENTIAL_TEMPLATE_RECEIPT",receipt) ||
+            !confidential_dependent::digest(receipt) ||
+            accelerator_admission::present(merged,confidential_template_claim) ||
+            accelerator_admission::present(merged,"SCHED_ACTION") ||
+            att.uid!=perms.uid || att.gid!=perms.gid)
+        {
+            att.resp_msg="Protected recovery VM scope differs from the original template";
+            return Request::AUTHORIZATION;
+        }
+    }
+    else
+    {
+        lifecycle.unlock();
     }
 
     /* ---------------------------------------------------------------------- */
@@ -468,6 +532,28 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
 
     tmpl->remove("SCHED_ACTION", sas);
 
+    if (protected_template)
+    {
+        bool claimed=false;
+        {
+            auto original=tpool->get(oid);
+            std::string current;
+            if (original && confidential_dependent::binding(*original,"TEMPLATE",current) &&
+                current==original_binding &&
+                !confidential_dependent::present(*original,confidential_template_claim))
+            {
+                original->replace_template_attribute(confidential_template_claim,std::string("ISSUING"));
+                claimed=tpool->update(original.get())==0;
+            }
+        }
+        if (!claimed)
+        {
+            quota_rollback(&extended_tmpl,Quotas::VIRTUALMACHINE,att);
+            for (auto& ds:applied) quota_rollback(ds.get(),Quotas::DATASTORE,att);
+            att.resp_msg="Original protected template claim requires reconciliation";
+            return Request::ACTION;
+        }
+    }
     int rc = vmpool->allocate(att.uid, att.gid, att.uname, att.gname, att.umask,
                               move(tmpl), &vid, att.resp_msg, on_hold);
 
@@ -486,6 +572,24 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     /* ---------------------------------------------------------------------- */
     /* Create ScheduleAction and associate to the VM                          */
     /* ---------------------------------------------------------------------- */
+    if (protected_template)
+    {
+        auto original=tpool->get(oid);
+        std::string current,claim;
+        if (!original || !confidential_dependent::binding(*original,"TEMPLATE",current) ||
+            current!=original_binding ||
+            !original->get_template_attribute(confidential_template_claim,claim) || claim!="ISSUING")
+        {
+            att.resp_msg="Protected template consumer outcome requires reconciliation";
+            return Request::INTERNAL;
+        }
+        original->replace_template_attribute(confidential_template_claim,std::string("VM:")+std::to_string(vid));
+        if (tpool->update(original.get())!=0)
+        {
+            att.resp_msg="Protected template consumer persistence requires reconciliation";
+            return Request::INTERNAL;
+        }
+    }
     auto sapool = Nebula::instance().get_sapool();
 
     time_t stime  = time(0);
@@ -667,6 +771,7 @@ Request::ErrorCode TemplateAPI::confidential_destroy(int oid,const std::string& 
         att.resp_msg="Protected destruction requires the native administrator";
         return Request::AUTHORIZATION;
     }
+    std::lock_guard<std::mutex> lifecycle(confidential_template_lifecycle);
     auto object=pool->get<PoolObjectSQL>(oid);
     if (!object)
     {
