@@ -2407,6 +2407,11 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
 
     if (auto vm = vmpool->get_ro(vid))
     {
+        if (vm->has_confidential_recovery_marker())
+        {
+            att.resp_msg = "Protected recovery NIC mutation requires its original network authority";
+            return Request::ACTION;
+        }
         vm->get_permissions(vm_perms);
 
         running_quota = vm->is_running_quota();
@@ -2671,6 +2676,11 @@ Request::ErrorCode VirtualMachineAPI::nic_update(int vid,
     // -------------------------------------------------------------------------
     if (auto vm = vmpool->get(vid))
     {
+        if (vm->has_confidential_recovery_marker())
+        {
+            att.resp_msg = "Protected recovery NIC mutation requires its original network authority";
+            return Request::ACTION;
+        }
         if (vm->is_vrouter())
         {
             att.resp_msg = "Action is not supported for virtual router VMs";
