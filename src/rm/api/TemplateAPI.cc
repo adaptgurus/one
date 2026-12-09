@@ -354,6 +354,7 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
     std::unique_lock<std::mutex> lifecycle(confidential_template_lifecycle);
     bool protected_template=false;
     std::string original_binding, original_operation, original_stage;
+    std::vector<std::string> original_disks;
 
     /* ---------------------------------------------------------------------- */
     /* Get, check and clone the template                                      */
@@ -375,6 +376,19 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
             return Request::AUTHORIZATION;
         }
         tmpl      = rtmpl->clone_template();
+        if (protected_template)
+        {
+            std::vector<const VectorAttribute*> disks;
+            std::vector<const SingleAttribute*> shadows;
+            rtmpl->get_template_attribute("DISK",disks);
+            rtmpl->get_template_attribute("DISK",shadows);
+            if (disks.empty() || !shadows.empty())
+            {
+                att.resp_msg="Original protected template disk set is invalid";
+                return Request::AUTHORIZATION;
+            }
+            for (const auto* disk:disks) original_disks.push_back(disk->marshall());
+        }
 
         rtmpl->get_permissions(perms);
     }
@@ -410,6 +424,17 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
         const auto first=original_binding.find(':');
         std::string scope,stage,operation,receipt,request;
         const auto& merged=*tmpl;
+        std::vector<const VectorAttribute*> disks;
+        std::vector<const SingleAttribute*> shadows;
+        std::vector<std::string> actual_disks;
+        merged.get("DISK",disks);
+        merged.get("DISK",shadows);
+        for (const auto* disk:disks) actual_disks.push_back(disk->marshall());
+        if (!shadows.empty() || actual_disks!=original_disks)
+        {
+            att.resp_msg="Protected recovery disk set differs from original template";
+            return Request::AUTHORIZATION;
+        }
         if (first==std::string::npos ||
             !accelerator_admission::scalar(merged,"LAYERSENTRY_RECOVERY_SCOPE",scope) ||
             scope!=original_binding.substr(first+1,64) ||
@@ -555,7 +580,7 @@ Request::ErrorCode TemplateAPI::instantiate_helper(int oid,
         }
     }
     int rc = vmpool->allocate(att.uid, att.gid, att.uname, att.gname, att.umask,
-                              move(tmpl), &vid, att.resp_msg, on_hold);
+                              move(tmpl), &vid, att.resp_msg, on_hold, protected_template);
 
     if ( rc < 0 )
     {

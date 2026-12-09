@@ -65,7 +65,8 @@ public:
             std::unique_ptr<VirtualMachineTemplate> vm_template,
             int *                    oid,
             std::string&             error_str,
-            bool                     on_hold = false);
+            bool                     on_hold = false,
+            bool                     original_confidential_template = false);
 
     /**
      *  Gets an object from the pool (if needed the object is loaded from the

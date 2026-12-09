@@ -93,8 +93,16 @@ int VirtualMachinePool::allocate(
         unique_ptr<VirtualMachineTemplate> vm_template,
         int *          oid,
         string&        error_str,
-        bool           on_hold)
+        bool           on_hold,
+        bool           original_confidential_template)
 {
+    const bool recovery=accelerator_admission::present(*vm_template,"LAYERSENTRY_CONFIDENTIAL_STAGE");
+    if (recovery!=original_confidential_template || (recovery && !on_hold))
+    {
+        *oid=-1;
+        error_str="Protected recovery requires the original claimed native template";
+        return -1;
+    }
     // Recheck the final native template at allocation, not an earlier
     // template preview. Protected VMs require an explicit held allocation.
     const auto profile = memory_encryption::from_template(*vm_template);

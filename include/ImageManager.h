@@ -26,7 +26,7 @@ class Image;
 class ImagePool;
 class Snapshots;
 class Template;
-namespace confidential_dependent { struct Grant; }
+namespace confidential_dependent { struct Grant; struct RecoveryConsumer; }
 
 
 class ImageManager : public DriverManager<Driver<image_msg_t>>
@@ -87,7 +87,8 @@ public:
      *    @return pointer to the image or 0 if could not be acquired
      */
     std::unique_ptr<Image> acquire_image(int vm_id, int image_id,
-                                         bool attach, std::string& error);
+                                         bool attach, std::string& error,
+                                         const confidential_dependent::RecoveryConsumer* recovery=nullptr);
 
     /**
      *  Try to acquire an image from the repository for a VM.
@@ -377,7 +378,8 @@ private:
      *    @param attach true if attaching the image to a VM
      *    @return 0 on success
      */
-    int acquire_image(int vm_id, Image *img, bool attach, std::string& error);
+    int acquire_image(int vm_id, Image *img, bool attach, std::string& error,
+                      const confidential_dependent::RecoveryConsumer* recovery);
 
     /**
      *  Moves a file to an image in the repository

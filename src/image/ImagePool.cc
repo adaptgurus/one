@@ -258,7 +258,8 @@ int ImagePool::acquire_disk(int               vm_id,
                             int&              image_id,
                             Snapshots **      snap,
                             bool              attach,
-                            string&           error_str)
+                            string&           error_str,
+                            const confidential_dependent::RecoveryConsumer* recovery)
 {
     string  source;
     unique_ptr<Image> img;
@@ -275,12 +276,17 @@ int ImagePool::acquire_disk(int               vm_id,
 
     if ( disk->vector_value("IMAGE_ID", iid) == 0 )
     {
-        img = imagem->acquire_image(vm_id, iid, attach, error_str);
+        img = imagem->acquire_image(vm_id, iid, attach, error_str, recovery);
 
         if ( img == nullptr )
         {
             return -1;
         }
+    }
+    else if (recovery)
+    {
+        error_str="Protected recovery requires the exact native IMAGE_ID";
+        return -1;
     }
     else if ( disk->vector_value("IMAGE", source) == 0 )
     {

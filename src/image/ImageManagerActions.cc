@@ -30,7 +30,8 @@ using namespace std;
 /* -------------------------------------------------------------------------- */
 
 unique_ptr<Image> ImageManager::acquire_image(int vm_id, int image_id,
-                                              bool attach, string& error)
+                                              bool attach, string& error,
+                                              const confidential_dependent::RecoveryConsumer* recovery)
 {
     int     rc;
 
@@ -45,7 +46,7 @@ unique_ptr<Image> ImageManager::acquire_image(int vm_id, int image_id,
         return nullptr;
     }
 
-    rc = acquire_image(vm_id, img.get(), attach, error);
+    rc = acquire_image(vm_id, img.get(), attach, error, recovery);
 
     if ( rc != 0 )
     {
@@ -74,7 +75,7 @@ unique_ptr<Image> ImageManager::acquire_image(int vm_id, const string& name, int
         return nullptr;
     }
 
-    rc = acquire_image(vm_id, img.get(), attach, error);
+    rc = acquire_image(vm_id, img.get(), attach, error, nullptr);
 
     if ( rc != 0 )
     {
@@ -86,7 +87,8 @@ unique_ptr<Image> ImageManager::acquire_image(int vm_id, const string& name, int
 
 /* -------------------------------------------------------------------------- */
 
-int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& error)
+int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& error,
+                                const confidential_dependent::RecoveryConsumer* recovery)
 {
     int rc = 0;
 
@@ -115,10 +117,22 @@ int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& erro
             return -1;
     }
 
-    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    const bool protected_image=confidential_dependent::protected_object(*img,"IMAGE");
+    if (protected_image != (recovery!=nullptr))
+    {
+        error="Protected recovery images require their original held allocation";
+        return -1;
+    }
+    if (protected_image)
     {
         constexpr const char* claim="LAYERSENTRY_CONFIDENTIAL_IMAGE_CONSUMER";
-        if (attach || vm_id<0 || img->get_state()!=Image::READY ||
+        std::string scope,operation,binding;
+        if (!confidential_dependent::binding(*img,"IMAGE",binding) ||
+            !confidential_dependent::scalar_digest(*img,"LAYERSENTRY_RECOVERY_SCOPE",scope) ||
+            !img->get_template_attribute("LAYERSENTRY_RECOVERY_OPERATION",operation) ||
+            operation.empty() || operation!=recovery->operation || scope!=recovery->scope ||
+            recovery->uid!=img->get_uid() || recovery->gid!=img->get_gid() ||
+            attach || vm_id<0 || img->get_state()!=Image::READY ||
             img->get_running()!=0 || img->get_cloning()!=0 ||
             confidential_dependent::present(*img,claim))
         {

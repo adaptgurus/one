@@ -7,6 +7,13 @@
 
 namespace confidential_dependent
 {
+// Internal allocation context, never supplied by a disk attribute or RPC.
+// It follows the original held VM allocation to the locked image owner.
+struct RecoveryConsumer
+{
+    std::string scope,operation;
+    int uid=-1,gid=-1;
+};
 struct Grant
 {
     std::string binding, settlement, issued, expires, signature;

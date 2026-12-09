@@ -16,6 +16,7 @@
 #include "VirtualMachine.h"
 #include "MemoryEncryptionProfile.h"
 #include "AcceleratorAdmission.h"
+#include "ConfidentialDependentDestruction.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -3654,7 +3655,24 @@ int VirtualMachine::get_disk_images(string& error_str)
 
     bool is_q35 = test_machine_type({"q35", "virt"});
 
-    return disks.get_images(oid, uid, tm_mad_sys, adisks, context, is_q35, error_str);
+    confidential_dependent::RecoveryConsumer recovery;
+    const confidential_dependent::RecoveryConsumer* consumer=nullptr;
+    if (has_confidential_recovery_marker())
+    {
+        std::string binding;
+        if (!confidential_recovery_start_binding(binding) ||
+            !accelerator_admission::scalar(*user_obj_template,"LAYERSENTRY_RECOVERY_OPERATION",recovery.operation) ||
+            recovery.operation.empty() || uid<=0 || gid<0 || context || adisks.empty())
+        {
+            error_str="Original protected recovery image scope unavailable";
+            return -1;
+        }
+        recovery.scope=binding.substr(6,64);
+        recovery.uid=uid;
+        recovery.gid=gid;
+        consumer=&recovery;
+    }
+    return disks.get_images(oid, uid, tm_mad_sys, adisks, context, is_q35, error_str, consumer);
 }
 
 /* -------------------------------------------------------------------------- */
