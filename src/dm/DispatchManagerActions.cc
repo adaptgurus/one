@@ -1836,6 +1836,14 @@ int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
         return -1;
     }
 
+    // Ordinary network mutations must not bypass the original protected
+    // recovery owner, even when initiated through an administrator RPC.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC mutation requires its original network authority";
+        return -1;
+    }
+
     if (accelerator_admission::restricted_lifecycle(*vm, "attach NIC", error_str))
     {
         return -1;
@@ -1959,6 +1967,14 @@ int DispatchManager::detach_nic(int vid, int nic_id, const RequestAttributes& ra
         return -1;
     }
 
+    // Ordinary network mutations must not bypass the original protected
+    // recovery owner, even when initiated through an administrator RPC.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC mutation requires its original network authority";
+        return -1;
+    }
+
     if (accelerator_admission::restricted_lifecycle(*vm, "detach NIC", error_str))
     {
         return -1;
@@ -2064,6 +2080,14 @@ int DispatchManager::update_nic(int vid, int nic_id, VirtualMachineTemplate* tmp
 
         NebulaLog::error("DiM", error_str);
 
+        return -1;
+    }
+
+    // Ordinary network mutations must not bypass the original protected
+    // recovery owner, even when initiated through an administrator RPC.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC mutation requires its original network authority";
         return -1;
     }
 
