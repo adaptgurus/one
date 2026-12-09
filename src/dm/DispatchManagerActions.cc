@@ -322,6 +322,14 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery termination requires original custody settlement";
+        return -2;
+    }
+
     if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
     {
         error_str = "Original protected native action requires reconciliation";
@@ -421,6 +429,14 @@ int DispatchManager::undeploy(int vid, bool hard, const RequestAttributes& ra,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery undeploy requires original custody settlement";
+        return -2;
     }
 
     if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
@@ -886,6 +902,14 @@ int DispatchManager::reboot(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery reboot requires a new authorized attestation lifecycle";
+        return -2;
+    }
+
     if (accelerator_admission::enrolled(*vm))
     {
         error_str = "GPU reset/reboot is not qualified; use the original cold restart path";
@@ -1018,6 +1042,14 @@ error_state:
 int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
                              const RequestAttributes& ra, string& error_str)
 {
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery lifecycle reconciliation requires its original recovery owner";
+        return -1;
+    }
     if (accelerator_admission::restricted_lifecycle(*vm, "manual lifecycle recovery", error_str))
     {
         return -1;
@@ -1064,6 +1096,14 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
                            const RequestAttributes& ra,
                            string& error_str)
 {
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery dispatch cannot be retried through ordinary lifecycle";
+        return -1;
+    }
     if (accelerator_admission::restricted_lifecycle(*vm, "retry of unqualified lifecycle operation", error_str))
     {
         return -1;
@@ -1098,6 +1138,14 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
                                const RequestAttributes& ra,
                                string& error)
 {
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error = "Protected recovery deletion requires original custody settlement";
+        return -2;
+    }
     ostringstream oss;
 
     HostShareCapacity sr;
@@ -1186,6 +1234,14 @@ int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
 int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error)
 {
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error = "Protected recovery recreation requires its original recovery owner";
+        return -1;
+    }
     if (accelerator_admission::restricted_lifecycle(*vm, "delete/recreate", error))
     {
         return -1;
@@ -1282,6 +1338,14 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
 int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
                                   const RequestAttributes& ra, string& error_str)
 {
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery database-only deletion is forbidden";
+        return -1;
+    }
     if (accelerator_admission::restricted_lifecycle(*vm, "database-only deletion", error_str))
     {
         return -1;
