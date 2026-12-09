@@ -3046,6 +3046,41 @@ void VirtualMachine::load_monitoring()
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+bool VirtualMachine::has_confidential_recovery_marker() const
+{
+    const auto* field = "LAYERSENTRY_CONFIDENTIAL_STAGE";
+    return (user_obj_template && accelerator_admission::present(*user_obj_template, field)) ||
+           accelerator_admission::present(accelerator_admission::NativeTemplateView<VirtualMachine>{*this}, field);
+}
+
+bool VirtualMachine::confidential_recovery_start_binding(std::string& binding) const
+{
+    // Native-generated metadata may only be read from the original user
+    // template. A second vector or a shadow native attribute is ambiguous.
+    const accelerator_admission::NativeTemplateView<VirtualMachine> native{*this};
+    const char* fields[] = {
+        "LAYERSENTRY_RECOVERY_SCOPE", "LAYERSENTRY_CONFIDENTIAL_STAGE",
+        "LAYERSENTRY_RECOVERY_REQUEST", "LAYERSENTRY_CONFIDENTIAL_TEMPLATE_RECEIPT"
+    };
+    if (!user_obj_template)
+        return false;
+    std::string result = "CCRS1";
+    for (auto field : fields)
+    {
+        std::string value;
+        if (accelerator_admission::present(native, field) ||
+            !accelerator_admission::scalar(*user_obj_template, field, value) ||
+            value.size() != 64 || value.find_first_not_of('0') == std::string::npos ||
+            !std::all_of(value.begin(), value.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }))
+            return false;
+        result += ":" + value;
+    }
+    binding = std::move(result);
+    return true;
+}
+
 int VirtualMachine::replace_template(
         const string&   tmpl_str,
         bool            keep_restricted,
@@ -3058,6 +3093,13 @@ int VirtualMachine::replace_template(
 
     if ( new_tmpl->parse_str_or_xml(tmpl_str, error) != 0 )
     {
+        return -1;
+    }
+
+    if (has_confidential_recovery_marker() ||
+        accelerator_admission::present(*new_tmpl, "LAYERSENTRY_CONFIDENTIAL_STAGE"))
+    {
+        error = "Protected recovery user metadata is immutable";
         return -1;
     }
 
@@ -3118,6 +3160,13 @@ int VirtualMachine::append_template(
 
     if ( new_tmpl->parse_str_or_xml(tmpl_str, error) != 0 )
     {
+        return -1;
+    }
+
+    if (has_confidential_recovery_marker() ||
+        accelerator_admission::present(*new_tmpl, "LAYERSENTRY_CONFIDENTIAL_STAGE"))
+    {
+        error = "Protected recovery user metadata is immutable";
         return -1;
     }
 

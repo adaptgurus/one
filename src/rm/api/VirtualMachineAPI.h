@@ -44,7 +44,8 @@ public:
                               bool enforce,
                               int ds_id,
                               const std::string& str_tmpl,
-                              RequestAttributes& att);
+                              RequestAttributes& att,
+                              const std::string& confidential_start_binding = "");
 
     Request::ErrorCode action(int oid,
                               const std::string& action_str,

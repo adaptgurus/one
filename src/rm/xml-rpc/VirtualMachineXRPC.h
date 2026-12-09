@@ -176,6 +176,18 @@ public:
 /* ------------------------------------------------------------------------- */
 /* ------------------------------------------------------------------------- */
 
+class VirtualMachineConfidentialRecoveryStartXRPC: public RequestXRPC, public VirtualMachineAPI
+{
+public:
+    VirtualMachineConfidentialRecoveryStartXRPC()
+        : RequestXRPC("one.vm.confidentialrecoverystart",
+                      "Deploy exact original protected recovery VM without NICs", "A:siiis")
+        , VirtualMachineAPI(static_cast<Request&>(*this))
+    {}
+    void request_execute(xmlrpc_c::paramList const& paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 class VirtualMachineActionXRPC: public RequestXRPC, public VirtualMachineAPI
 {
 public:

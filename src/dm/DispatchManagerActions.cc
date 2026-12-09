@@ -65,7 +65,8 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
     {
         vm->set_state(VirtualMachine::ACTIVE);
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+            return -1;
 
         lcm->trigger_deploy(vid);
     }
@@ -596,6 +597,12 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
     {
         return -1;
     }
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery requires its original isolated lifecycle owner";
+        return -2;
+    }
+
 
     if (accelerator_admission::guarded(*vm) &&
         (vm->get_state() != VirtualMachine::HOLD ||
@@ -768,6 +775,12 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
     {
         return -1;
     }
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery requires its original isolated lifecycle owner";
+        return -2;
+    }
+
 
     if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
     {

@@ -456,6 +456,7 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr vm_lock(new VirtualMachineLockXRPC());
     xmlrpc_c::methodPtr vm_unlock(new VirtualMachineUnlockXRPC());
     xmlrpc_c::methodPtr vm_deploy(new VirtualMachineDeployXRPC());
+    xmlrpc_c::methodPtr vm_confidential_recovery_start(new VirtualMachineConfidentialRecoveryStartXRPC());
     xmlrpc_c::methodPtr vm_action(new VirtualMachineActionXRPC());
     xmlrpc_c::methodPtr vm_migrate(new VirtualMachineMigrateXRPC());
     xmlrpc_c::methodPtr vm_dsaveas(new VirtualMachineDiskSaveAsXRPC());
@@ -510,6 +511,7 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.vm.lock", vm_lock);
     RequestManagerRegistry.addMethod("one.vm.unlock", vm_unlock);
     RequestManagerRegistry.addMethod("one.vm.deploy", vm_deploy);
+    RequestManagerRegistry.addMethod("one.vm.confidentialrecoverystart", vm_confidential_recovery_start);
     RequestManagerRegistry.addMethod("one.vm.action", vm_action);
     RequestManagerRegistry.addMethod("one.vm.migrate", vm_migrate);
     RequestManagerRegistry.addMethod("one.vm.disksaveas", vm_dsaveas);

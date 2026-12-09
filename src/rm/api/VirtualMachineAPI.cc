@@ -384,8 +384,18 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
                                              bool enforce,
                                              int ds_id,
                                              const std::string& str_tmpl,
-                                             RequestAttributes& att)
+                                             RequestAttributes& att,
+                                             const std::string& confidential_start_binding)
 {
+    // Only the explicitly enrolled original native administrator can use
+    // this route. It never replaces ordinary VM/host/datastore ACLs.
+    const bool protected_start = !confidential_start_binding.empty();
+    if (protected_start && (!att.is_oneadmin() || !enforce || ds_id < 0 ||
+        !str_tmpl.empty() || confidential_start_binding.size() != 265))
+    {
+        att.resp_msg = "Exact original protected recovery start required";
+        return Request::AUTHORIZATION;
+    }
     Nebula&             nd = Nebula::instance();
     DatastorePool * dspool = nd.get_dspool();
 
@@ -603,6 +613,45 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    if (vm->has_confidential_recovery_marker() || protected_start)
+    {
+        std::string binding, host_constraint, ds_constraint;
+        using memory_encryption::Profile;
+        const auto profile = memory_encryption::from_vm(*vm);
+        const accelerator_admission::NativeTemplateView<VirtualMachine> native{*vm};
+        if (!protected_start || !vm->has_confidential_recovery_marker() ||
+            (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+            vm->get_state() != VirtualMachine::HOLD ||
+            vm->get_lcm_state() != VirtualMachine::LCM_INIT || vm->hasHistory() ||
+            vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+            vm->confidential_action_pending() || vm->confidential_action_sequence() != 0 ||
+            !vm->get_deploy_id().empty() || vmm_mad != "kvm" ||
+            !vm->confidential_recovery_start_binding(binding) || binding != confidential_start_binding ||
+            !vm->get_user_template_attribute("SCHED_REQUIREMENTS", host_constraint) ||
+            !vm->get_user_template_attribute("SCHED_DS_REQUIREMENTS", ds_constraint) ||
+            host_constraint != "CLUSTER_ID = " + std::to_string(cluster_id) + " & ID = " + std::to_string(hid) ||
+            ds_constraint != "ID = " + std::to_string(ds_id))
+        {
+            att.resp_msg = "Protected recovery VM is not the exact original held allocation";
+            return Request::ACTION;
+        }
+        for (const auto* field : {"NIC", "NIC_ALIAS", "CONTEXT", "RAW", "TPM", "PCI", "GRAPHICS",
+                                  "IMPORTED", "VMGROUP", "VROUTER", "FILESYSTEM", "MEMORY_MAX", "VCPU_MAX",
+                                  "MEMORY_SLOTS", "MEMORY_RESIZE_MODE"})
+        {
+            if (accelerator_admission::present(native, field))
+            {
+                att.resp_msg = "Protected isolated recovery forbids network and unqualified attachments";
+                return Request::ACTION;
+            }
+        }
+        if (accelerator_admission::guarded(*vm))
+        {
+            att.resp_msg = "Protected recovery accelerator profile unavailable";
+            return Request::ACTION;
+        }
+    }
+
     if (vm->get_state() == VirtualMachine::STOPPED &&
         accelerator_admission::restricted_lifecycle(*vm, "deploy from memory checkpoint", att.resp_msg))
     {
@@ -724,7 +773,12 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
 
     DispatchManager * dm = nd.get_dm();
 
-    dm->deploy(std::move(vm), att);
+    const auto result = dm->deploy(std::move(vm), att);
+    if (protected_start && result != 0)
+    {
+        att.resp_msg = "Protected recovery dispatch outcome requires reconciliation";
+        return Request::INTERNAL;
+    }
 
     return Request::SUCCESS;
 }
@@ -3173,6 +3227,12 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
 
         return Request::NO_EXISTS;
     }
+    if (vm->has_confidential_recovery_marker())
+    {
+        att.resp_msg = "Protected recovery native configuration is immutable";
+        return Request::ACTION;
+    }
+
 
     if ( !att.is_admin() )
     {

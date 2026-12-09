@@ -498,6 +498,8 @@ public:
 
     long long confidential_action_sequence() const { return confidential_action.sequence_value(); }
     bool confidential_action_pending() const { return confidential_action.pending(); }
+    bool has_confidential_recovery_marker() const;
+    bool confidential_recovery_start_binding(std::string& binding) const;
 
     bool confidential_action_matches(const std::string& action) const
     {

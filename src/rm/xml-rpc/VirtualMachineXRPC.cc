@@ -163,6 +163,20 @@ void VirtualMachineDeployXRPC::request_execute(xmlrpc_c::paramList const& paramL
 
 /* -------------------------------------------------------------------------- */
 
+void VirtualMachineConfidentialRecoveryStartXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                                   RequestAttributesXRPC& att)
+{
+    const int oid = paramList.getInt(1);
+    const auto expected = paramList.getString(4);
+    if (expected.empty())
+    {
+        att.resp_msg = "Exact protected recovery binding required";
+        response(Request::ACTION, oid, att);
+        return;
+    }
+    response(deploy(oid, paramList.getInt(2), true, paramList.getInt(3), "", att, expected), oid, att);
+}
+
 void VirtualMachineActionXRPC::request_execute(xmlrpc_c::paramList const& paramList,
                                                RequestAttributesXRPC& att)
 {
