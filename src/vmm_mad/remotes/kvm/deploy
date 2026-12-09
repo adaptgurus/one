@@ -278,6 +278,46 @@ if [ -d "$DEP_FILE_LOCATION/tpm" ]; then
     (sudo -l | grep -q vtpm_setup) && sudo /var/tmp/one/vtpm_setup recover "$DOM_UUID" "$DEP_FILE_LOCATION"
 fi
 
+# Recovery-owned legacy SEV guests use the independent launch owner.
+# The helper creates a paused guest with the owner DH certificate/session,
+# verifies the signed encrypted secret packet, injects it and only then
+# resumes vCPUs. Never fall back to the ordinary legacy encryption path.
+if [ -n "$recovery_binding" ]; then
+    launch_helper=/usr/libexec/layersentry/layersentry-confidential-sev-launch
+    for directory in /usr /usr/libexec /usr/libexec/layersentry; do
+        if [ -L "$directory" ] || [ ! -d "$directory" ] ||
+           [ "$(stat -c '%u' -- "$directory")" != "0" ]; then
+            error_message "Protected launch helper directory is not independently installed"
+            exit 1
+        fi
+        mode=$(stat -c '%a' -- "$directory") || exit 1
+        if ! [[ "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 0022) != 0 )); then
+            error_message "Protected launch helper directory is mutable"
+            exit 1
+        fi
+    done
+    if [ -L "$launch_helper" ] || [ ! -f "$launch_helper" ] || [ ! -x "$launch_helper" ] ||
+       [ "$(stat -c '%u' -- "$launch_helper")" != "0" ]; then
+        error_message "Independent SEV launch helper missing"
+        exit 1
+    fi
+    mode=$(stat -c '%a' -- "$launch_helper") || exit 1
+    if ! [[ "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 06022) != 0 )); then
+        error_message "Protected launch helper is mutable or privileged"
+        exit 1
+    fi
+    UUID=$("$launch_helper" --vm-record "$VM_RECORD" --deployment "$DEP_FILE") || {
+        error_message "Independent launch-secret injection refused; original outcome requires reconciliation"
+        exit 1
+    }
+    if [ "$UUID" != "${native_uuid,,}" ]; then
+        error_message "Independent SEV launch result identity differs"
+        exit 1
+    fi
+    printf '%s CCV1_LAUNCH\n' "$UUID"
+    exit 0
+fi
+
 if [ -n "$expected_policy" ]; then
     if ! kvm_domain_absence "$native_uuid" "$DOMAIN_ID"; then
         error_message "Confidential domain absence is not established at launch"
