@@ -2123,6 +2123,24 @@ int DispatchManager::recover_nic(int vid, int nic_id, int network_id,
     ostringstream oss;
     oss << "Error recovering NIC (" << nic_id << ") for VM " << vid << ": ";
 
+    // Do not touch virtual-network bookkeeping for an isolated or
+    // recovery-owned VM. Release the VM read lock before taking the
+    // network lock to preserve the existing pool lock order.
+    {
+        auto vm = vmpool->get_ro(vid);
+        if (!vm)
+        {
+            error_str = "VM does not exist";
+            return -1;
+        }
+
+        if (vm->has_confidential_recovery_marker())
+        {
+            error_str = "Protected recovery NIC reconciliation requires original network authority";
+            return -1;
+        }
+    }
+
     if (auto vn = vnpool->get(network_id))
     {
         vn->clear_update_vm(vid);
@@ -2140,6 +2158,12 @@ int DispatchManager::recover_nic(int vid, int nic_id, int network_id,
 
         NebulaLog::error("DiM", error_str);
 
+        return -1;
+    }
+
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC reconciliation requires original network authority";
         return -1;
     }
 
@@ -2607,6 +2631,14 @@ int DispatchManager::attach_sg(int vid, int nicid, int sgid,
 
     if ( auto vm = vmpool->get(vid) )
     {
+        // Recovery-owned network policy cannot be changed by ordinary
+        // VM security-group actions, including administrative actions.
+        if (vm->has_confidential_recovery_marker())
+        {
+            error_str = "Protected recovery security-group attachment requires original network authority";
+            return -1;
+        }
+
         VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
         switch (lstate)
@@ -2737,6 +2769,14 @@ int DispatchManager::detach_sg(int vid, int nicid, int sgid,
     // -------------------------------------------------------------------------
     if ( auto vm = vmpool->get(vid) )
     {
+        // Recovery-owned network policy cannot be changed by ordinary
+        // VM security-group actions, including administrative actions.
+        if (vm->has_confidential_recovery_marker())
+        {
+            error_str = "Protected recovery security-group detachment requires original network authority";
+            return -1;
+        }
+
         VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
         switch (lstate)
