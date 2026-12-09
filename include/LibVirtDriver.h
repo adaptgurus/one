@@ -64,6 +64,8 @@ private:
 
     static constexpr uint32_t POLICY_SEV_ES_REQUIRED = (1u << 2);
 
+    static constexpr uint32_t POLICY_SEND_DISALLOWED = (1u << 3);
+
     int deployment_description(const VirtualMachine * vm,
                                const std::string& fn) const override
     {

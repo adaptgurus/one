@@ -62,8 +62,40 @@ case "$profile_count" in
     *) error_message "Ambiguous native memory-encryption request"; exit 1 ;;
 esac
 
-# Accept exactly the native legacy policy, including the no-debug and
-# no-key-sharing bits. Do not interpret arbitrary XML as attestation.
+# Distinguish the exact native recovery owner from ordinary legacy guests.
+# Never let a shadow, duplicate or malformed marker select an ordinary
+# launch policy. These fields originate from the native held allocation.
+recovery_count=$(xmllint --nonet --xpath 'count(/VM/USER_TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="LAYERSENTRY_CONFIDENTIAL_STAGE"] | /VM/TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="LAYERSENTRY_CONFIDENTIAL_STAGE"])' "$VM_RECORD" 2>/dev/null) || exit 1
+recovery_binding=""
+if [ "$recovery_count" != "0" ]; then
+    if [ "$recovery_count" != "1" ] || [ -z "$expected_policy" ]; then
+        error_message "Invalid original protected recovery launch marker"
+        exit 1
+    fi
+    recovery_binding="CCRS1"
+    for field in LAYERSENTRY_RECOVERY_SCOPE LAYERSENTRY_CONFIDENTIAL_STAGE LAYERSENTRY_RECOVERY_REQUEST LAYERSENTRY_CONFIDENTIAL_TEMPLATE_RECEIPT; do
+        alias_count=$(xmllint --nonet --xpath "count(/VM/USER_TEMPLATE/*[translate(local-name(),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ')='$field'] | /VM/TEMPLATE/*[translate(local-name(),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ')='$field'])" "$VM_RECORD" 2>/dev/null) || exit 1
+        exact_count=$(xmllint --nonet --xpath "count(/VM/USER_TEMPLATE/$field)" "$VM_RECORD" 2>/dev/null) || exit 1
+        malformed=$(xmllint --nonet --xpath "count(/VM/USER_TEMPLATE/$field/@* | /VM/USER_TEMPLATE/$field/*)" "$VM_RECORD" 2>/dev/null) || exit 1
+        value=$(xmllint --nonet --xpath "string(/VM/USER_TEMPLATE/$field)" "$VM_RECORD" 2>/dev/null) || exit 1
+        if [ "$alias_count" != "1" ] || [ "$exact_count" != "1" ] || [ "$malformed" != "0" ] ||
+           ! [[ "$value" =~ ^[0-9a-f]{64}$ ]] || ! [[ "$value" =~ [1-9a-f] ]]; then
+            error_message "Invalid original protected recovery launch binding"
+            exit 1
+        fi
+        recovery_binding="$recovery_binding:$value"
+    done
+    # Exact hexadecimal policy including NOSEND (bit 3).
+    case "$expected_policy" in
+        3) expected_policy=b ;;
+        7) expected_policy=f ;;
+        *) exit 1 ;;
+    esac
+fi
+
+# Accept exactly the native legacy policy, including no-debug, no-key-
+# sharing and, for protected recovery, no-platform-transfer. XML alone
+# is not a hardware attestation.
 verify_launch_policy() {
     kvm_verify_launch_policy "$1" "$expected_policy" yes
 }

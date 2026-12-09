@@ -2877,6 +2877,20 @@ int LibVirtDriver::deployment_description_kvm(
         // AMD SEV/SEV-ES: no debug, no key sharing, exact requested policy.
         uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
 
+        // Recovery-owned launches must also prohibit platform transfer.
+        // The independent launch owner verifies this exact firmware policy.
+        // Existing ordinary legacy SEV allocations keep their own profile.
+        if (vm->has_confidential_recovery_marker())
+        {
+            std::string original;
+            if (!vm->confidential_recovery_start_binding(original))
+            {
+                vm->log("VMM", Log::ERROR, "Invalid original confidential recovery launch binding");
+                return -1;
+            }
+            policy |= POLICY_SEND_DISALLOWED;
+        }
+
         if (encryption_profile == memory_encryption::Profile::SEV_ES)
         {
             policy |= POLICY_SEV_ES_REQUIRED;

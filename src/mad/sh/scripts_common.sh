@@ -504,7 +504,7 @@ function kvm_verify_launch_policy {
         [ "$direct" = "0" ]
         return
     fi
-    [ "$expected" = "3" ] || [ "$expected" = "7" ] || return 1
+    case "$expected" in 3|7|b|f) ;; *) return 1 ;; esac
     [ "$direct" = "1" ] || return 1
     count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/@*)' - 2>/dev/null) || return 1
     [ "$count" = "1" ] || return 1
@@ -515,7 +515,7 @@ function kvm_verify_launch_policy {
     count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
     [ "$count" = "1" ] || return 1
     value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
-    [[ "$value" =~ ^0[xX]0*$expected$ ]] || return 1
+    [[ "${value,,}" =~ ^0x0*$expected$ ]] || return 1
     for n in cbitpos reducedPhysBits; do
         count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath "count(/domain/launchSecurity/$n)" - 2>/dev/null) || return 1
         [ "$count" = "0" ] && continue
