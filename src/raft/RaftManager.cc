@@ -18,6 +18,8 @@
 #include "FedReplicaManager.h"
 #include "ZoneServer.h"
 #include "Client.h"
+#include "ClientXRPC.h"
+#include "RaftReply.h"
 #include "ZonePool.h"
 #include "LogDB.h"
 #include "AclManager.h"
@@ -278,6 +280,7 @@ void RaftManager::add_server(int follower_id,
         return;
     }
 
+    ++progress_epoch;
     num_servers++;
 
     servers.insert(std::make_pair(follower_id, std::make_pair(endpoint_xrpc, endpoint_grpc)));
@@ -314,6 +317,7 @@ void RaftManager::delete_server(int follower_id)
 
     next.erase(follower_id);
 
+    ++progress_epoch;
     match.erase(follower_id);
 
     oss << "Stopping replication and heartbeat threads for follower: "
@@ -366,6 +370,7 @@ void RaftManager::leader()
         NebulaLog::log("RCM", Log::INFO, oss);
 
         next.clear();
+        ++progress_epoch;
         match.clear();
 
         requests.clear();
@@ -455,6 +460,13 @@ void RaftManager::leader()
 
 void RaftManager::follower(unsigned int _term)
 {
+    follower(_term, false);
+}
+
+void RaftManager::follower(unsigned int _term, bool only_higher)
+{
+    if (only_higher && _term <= get_term()) return;
+
     uint64_t lapplied, lindex;
 
     Nebula& nd    = Nebula::instance();
@@ -468,6 +480,8 @@ void RaftManager::follower(unsigned int _term)
 
     {
         std::lock_guard<mutex> lock(raft_mutex);
+
+        if (only_higher && _term <= term) return;
 
         if ( state == LEADER && follower_hook )
         {
@@ -499,6 +513,7 @@ void RaftManager::follower(unsigned int _term)
         NebulaLog::log("RCM", Log::INFO, "oned is set to follower mode");
 
         next.clear();
+        ++progress_epoch;
         match.clear();
 
         requests.clear();
@@ -568,7 +583,7 @@ void RaftManager::replicate_log(ReplicaRequest * request)
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void RaftManager::replicate_success(int follower_id)
+int RaftManager::replicate_success(int follower_id, const raft_progress::Attempt& sent)
 {
     Nebula& nd    = Nebula::instance();
     LogDB * logdb = nd.get_logdb();
@@ -580,20 +595,15 @@ void RaftManager::replicate_success(int follower_id)
 
     std::lock_guard<mutex> lock(raft_mutex);
 
-    auto next_it  = next.find(follower_id);
+    if (!current_attempt(follower_id, sent)) return -1;
+    auto next_it = next.find(follower_id);
     auto match_it = match.find(follower_id);
-
-    if ( next_it == next.end() || match_it == match.end() )
-    {
-        return;
-    }
-
-    uint64_t replicated_index = next_it->second;
+    const uint64_t replicated_index = sent.index;
 
     match_it->second = replicated_index;
     next_it->second  = replicated_index + 1;
 
-    if ( requests.add_replica(replicated_index) == 0 )
+    if ( requests.add_replica(replicated_index) == 0 && commit < replicated_index )
     {
         commit = replicated_index;
     }
@@ -603,29 +613,77 @@ void RaftManager::replicate_success(int follower_id)
     {
         replica_manager.replicate(follower_id);
     }
+    return 0;
 }
 
-/* -------------------------------------------------------------------------- */
-/* -------------------------------------------------------------------------- */
-
-void RaftManager::replicate_failure(int follower_id)
+// The existing status method is follower-local and has no write side effects.
+// Do not use append RPCs to probe arbitrary points in a peer's log.
+static bool read_status(const std::string& endpoint, time_t timeout,
+                        raft_progress::Status& result)
 {
+    try
+    {
+        std::string secret, error;
+        if (Client::read_oneauth(secret, error) != 0) return false;
+        xmlrpc_c::paramList args;
+        args.add(xmlrpc_c::value_string(secret));
+        xmlrpc_c::value response;
+        if (ClientXRPC::call(endpoint, "one.zone.raftstatus", args, timeout,
+                             &response, error) != 0) return false;
+        return raft_reply::status(response, result);
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
+}
+
+int RaftManager::replicate_failure(int follower_id,
+                                   const raft_progress::Attempt& sent,
+                                   const std::string& error)
+{
+    std::string endpoint;
+    uint64_t matched;
+    {
+        std::lock_guard<mutex> lock(raft_mutex);
+        if (!current_attempt(follower_id, sent)) return -1;
+        const auto& [xrpc, grpc] = servers.at(follower_id);
+        endpoint = grpc.empty() ? xrpc : grpc;
+#ifdef GRPC
+        if (Client::is_grpc(endpoint)) endpoint.clear();
+#endif
+        matched = match.at(follower_id);
+    }
+
+    raft_progress::Status status{};
+    const raft_progress::Status *peer = nullptr;
+    if (!endpoint.empty())
+    {
+        if (!raft_progress::conflict(error) ||
+            !read_status(endpoint, rpc_timeout_ms, status) ||
+            status.id != follower_id) return -1;
+        // Status is only a hint. A new term must be confirmed by the
+        // next genuine Raft RPC, never by a stale or advisory status read.
+        if (status.state != FOLLOWER || status.term != sent.term) return -1;
+        peer = &status;
+    }
+    // gRPC has no rejection reason. Keep its original single-step retry.
+    const auto target = raft_progress::retry(sent, matched, peer);
+    LogDBRecord candidate;
+    auto *db = Nebula::instance().get_logdb();
+    if (!target || db->get_log_record(target, target-1, candidate) != 0 ||
+        !raft_progress::retained(target, candidate.index, candidate.prev_index,
+                                 candidate.prev_term, peer))
+    {
+        return -1;
+    }
+
     std::lock_guard<mutex> lock(raft_mutex);
-
-    auto next_it = next.find(follower_id);
-
-    if ( next_it != next.end() )
-    {
-        if ( next_it->second > 0 )
-        {
-            next_it->second = next_it->second - 1;
-        }
-    }
-
-    if ( state == LEADER )
-    {
-        replica_manager.replicate(follower_id);
-    }
+    if (!current_attempt(follower_id, sent) || match.at(follower_id) != matched)
+        return -1;
+    next.at(follower_id) = target;
+    replica_manager.replicate(follower_id);
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -650,16 +708,10 @@ uint64_t RaftManager::update_commit(uint64_t leader_commit, uint64_t index)
 {
     std::lock_guard<mutex> lock(raft_mutex);
 
-    if ( leader_commit > commit )
+    // An old or out-of-order append cannot retract a committed prefix.
+    if ( leader_commit > commit && index > commit )
     {
-        if ( index < leader_commit )
-        {
-            commit = index;
-        }
-        else
-        {
-            commit = leader_commit;
-        }
+        commit = index < leader_commit ? index : leader_commit;
     }
 
     return commit;
@@ -868,7 +920,7 @@ void RaftManager::request_vote()
 
             rc = rpc_request_vote(id, lindex, lterm, success, fterm, error);
 
-            if ( rc == -1 )
+            if ( rc != 0 )
             {
                 NebulaLog::log("RCM", Log::INFO, error);
             }
@@ -887,7 +939,7 @@ void RaftManager::request_vote()
 
                     NebulaLog::log("RCM", Log::INFO, oss);
 
-                    follower(fterm);
+                    follower(fterm, true);
 
                     return;
                 }
@@ -957,7 +1009,8 @@ void RaftManager::request_vote()
 /* -------------------------------------------------------------------------- */
 
 int RaftManager::rpc_replicate_log(int follower_id, LogDBRecord * lr,
-                                   bool& success, unsigned int& fterm, std::string& error)
+                                   bool& success, unsigned int& fterm, std::string& error,
+                                   const raft_progress::Attempt* sent)
 {
     int _server_id;
     uint64_t _commit;
@@ -967,6 +1020,13 @@ int RaftManager::rpc_replicate_log(int follower_id, LogDBRecord * lr,
 
     {
         std::lock_guard<mutex> lock(raft_mutex);
+
+        if (sent && (!current_attempt(follower_id, *sent) ||
+                     lr->index != sent->index || lr->prev_index != sent->index-1))
+        {
+            error = "Stale replica attempt";
+            return -1;
+        }
 
         auto it = servers.find(follower_id);
 
@@ -997,6 +1057,12 @@ int RaftManager::rpc_replicate_log(int follower_id, LogDBRecord * lr,
     params.fed_index     = lr->fed_index;
 
     int rc = Client::replicate(follower_edp, params, lr->sql, rpc_timeout_ms, success, fterm, error);
+
+    if (rc == 0 && !raft_progress::valid_reply(_term, success, fterm))
+    {
+        error = "Invalid Raft term in reply";
+        return -1;
+    }
 
     if ( rc != 0 )
     {
@@ -1045,6 +1111,12 @@ int RaftManager::rpc_request_vote(int follower_id, uint64_t lindex, unsigned int
 
     int rc = Client::vote_request(follower_edp, _term, _server_id, lindex, lterm,
                                   rpc_timeout_ms, success, fterm, error);
+
+    if (rc == 0 && !raft_progress::valid_reply(_term, success, fterm))
+    {
+        error = "Invalid Raft term in reply";
+        return -1;
+    }
 
     if ( rc != 0 )
     {
@@ -1127,6 +1199,7 @@ void RaftManager::reset_index(int follower_id)
 
     if ( next_it != next.end() )
     {
+        ++progress_epoch;
         next_it->second = log_index + 1;
     }
 }

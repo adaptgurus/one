@@ -450,6 +450,12 @@ Request::ErrorCode ZoneAPI::replicate_log(const ReplicateLogParams& params,
 
     if ( index > 0 )
     {
+        if ( prev_index != index - 1 )
+        {
+            att.resp_msg = "Non-contiguous log record";
+            return Request::ACTION;
+        }
+
         if ( logdb->get_log_record(prev_index, prev_index - 1, prev_lr) != 0 )
         {
             att.resp_msg = "Error loading previous log record";
@@ -469,7 +475,14 @@ Request::ErrorCode ZoneAPI::replicate_log(const ReplicateLogParams& params,
     {
         if ( lr.term != term )
         {
-            logdb->delete_log_records(index);
+            // Never repair an entry by replacing committed history. Also
+            // stop on failed truncation rather than appending over that row.
+            if ( index <= raftm->get_commit() ||
+                 logdb->delete_log_records(index) != 0 )
+            {
+                att.resp_msg = "Cannot truncate conflicting log record";
+                return Request::ACTION;
+            }
         }
         else //Already a log record with same index and term
         {

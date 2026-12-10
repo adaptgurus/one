@@ -136,9 +136,9 @@ int RaftReplicaThread::replicate()
 
     unsigned int follower_term = -1;
 
-    unsigned int term  = raftm->get_term();
-
-    uint64_t next_index = raftm->get_next_index(follower_id);
+    const auto sent = raftm->get_attempt(follower_id);
+    const auto term = sent.term;
+    const auto next_index = sent.index;
 
     if ( next_index == UINT64_MAX )
     {
@@ -173,8 +173,10 @@ int RaftReplicaThread::replicate()
             << ", term=" << lr.term << ']';
     });
 
-    if ( raftm->rpc_replicate_log(follower_id, &lr, success, follower_term,
-                                  error) != 0 )
+    const int rc = raftm->rpc_replicate_log(follower_id, &lr, success,
+                                             follower_term, error, &sent);
+    const auto reply = raft_progress::classify(rc, sent, follower_term, success);
+    if (reply == raft_progress::Reply::retry_later)
     {
         std::ostringstream oss;
 
@@ -186,30 +188,14 @@ int RaftReplicaThread::replicate()
         return -1;
     }
 
-    if ( success )
+    if (reply == raft_progress::Reply::step_down)
     {
-        raftm->replicate_success(follower_id);
+        raftm->follower(follower_term, true);
+        return -1;
     }
-    else
-    {
-        if ( follower_term > term )
-        {
-            ostringstream ess;
-
-            ess << "Follower " << follower_id << " term (" << follower_term
-                << ") is higher than current (" << term << ")";
-
-            NebulaLog::log("RCM", Log::INFO, ess);
-
-            raftm->follower(follower_term);
-        }
-        else
-        {
-            raftm->replicate_failure(follower_id);
-        }
-    }
-
-    return 0;
+    return reply == raft_progress::Reply::accepted
+           ? raftm->replicate_success(follower_id, sent)
+           : raftm->replicate_failure(follower_id, sent, error);
 }
 
 // -----------------------------------------------------------------------------
@@ -307,7 +293,7 @@ int HeartBeatThread::replicate()
 
     rc = raftm->rpc_replicate_log(follower_id, &lr, success, fterm, error);
 
-    if ( rc == -1 )
+    if ( rc != 0 )
     {
         num_errors++;
 
@@ -340,7 +326,7 @@ int HeartBeatThread::replicate()
 
         NebulaLog::log("RCM", Log::INFO, oss);
 
-        raftm->follower(fterm);
+        raftm->follower(fterm, true);
     }
 
     return 0;

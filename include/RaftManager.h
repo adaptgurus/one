@@ -28,6 +28,8 @@ class LogDBRecord;
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+#include "RaftProgress.h"
+
 class RaftManager
 {
 public:
@@ -68,7 +70,7 @@ public:
      *    - Update match entry on follower
      *    - Evaluate majority to apply changes to DB
      */
-    void replicate_success(int follower_id);
+    int replicate_success(int follower_id, const raft_progress::Attempt& sent);
 
     /**
      *  Follower failed to replicate a log entry because an inconsistency was
@@ -76,7 +78,8 @@ public:
      *    - Decrease follower next_index
      *    - Retry (do not wait for replica events)
      */
-    void replicate_failure(int follower_id);
+    int replicate_failure(int follower_id, const raft_progress::Attempt& sent,
+                          const std::string& error);
 
     /**
      *  Triggers a REPLICATE event, it will notify the replica threads to
@@ -111,6 +114,7 @@ public:
      *  Makes this server follower. Stop associated replication facilities
      */
     void follower(unsigned int term);
+    void follower(unsigned int term, bool only_higher);
 
     static std::string state_to_str(State _state)
     {
@@ -217,22 +221,13 @@ public:
     /**
      *  Get next index to send to the follower
      *    @param follower server id
-     *    @return UINT64_MAX on failure, the next index if success
+     *    @return A consistent attempt snapshot, index UINT64_MAX on failure
      */
-    uint64_t get_next_index(int follower_id)
+    raft_progress::Attempt get_attempt(int follower_id)
     {
-        uint64_t _index = UINT64_MAX;
-
         std::lock_guard<std::mutex> lock(raft_mutex);
-
         auto it = next.find(follower_id);
-
-        if ( it != next.end() )
-        {
-            _index = it->second;
-        }
-
-        return _index;
+        return {term, it == next.end() ? UINT64_MAX : it->second, progress_epoch};
     }
 
     /**
@@ -255,7 +250,8 @@ public:
      *    @return -1 if a RPC (network) error occurs, 0 otherwise
      */
     int rpc_replicate_log(int follower_id, LogDBRecord * lr, bool& success,
-                          unsigned int& ft, std::string& error);
+                          unsigned int& ft, std::string& error,
+                          const raft_progress::Attempt* sent = nullptr);
 
     /**
      *  Calls the request vote rpc method
@@ -390,6 +386,17 @@ private:
     //   - commit, highest log known to be committed
     //   - applied, highest log applied to DB (in LogDB)
     //
+    // Also invalidate in-flight RPCs on same-term reset or membership change.
+    uint64_t progress_epoch = 0;
+
+    // Caller holds raft_mutex.
+    bool current_attempt(int id, const raft_progress::Attempt& sent)
+    {
+        return servers.count(id) && next.count(id) && match.count(id) &&
+            raft_progress::current(sent, state == LEADER, term, progress_epoch,
+                                   next.at(id), match.at(id));
+    }
+
     //---------------------------- LEADER VARIABLES ----------------------------
     //
     //   - next, next log to send to each follower <follower, next>

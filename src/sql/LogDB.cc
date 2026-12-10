@@ -538,6 +538,13 @@ int LogDB::delete_log_records(uint64_t start_index)
 
     lock_guard<mutex> lock(_mutex);
 
+    // The follower can finish applying an entry after the outer commit
+    // check. Recheck the durable frontier under the same lock as apply.
+    if ( start_index == 0 || start_index <= last_applied )
+    {
+        return -1;
+    }
+
     oss << "DELETE FROM " << one_db::log_table
         << " WHERE log_index >= " << start_index;
 

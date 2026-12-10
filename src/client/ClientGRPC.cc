@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "ClientGRPC.h"
+#include <chrono>
 #include "NebulaLog.h"
 #include "marketplace.grpc.pb.h"
 #include "marketplaceapp.grpc.pb.h"
@@ -429,6 +430,26 @@ int ClientGRPC::fed_replicate(const std::string& endpoint,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+namespace
+{
+void set_raft_deadline(grpc::ClientContext& context, time_t timeout_ms)
+{
+    if (timeout_ms <= 0)
+    {
+        return;
+    }
+
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto remaining = duration_cast<milliseconds>(system_clock::time_point::max() - now);
+
+    if (timeout_ms < remaining.count())
+    {
+        context.set_deadline(now + milliseconds(timeout_ms));
+    }
+}
+}
+
 int ClientGRPC::replicate(const std::string& endpoint,
                           const std::string& secret,
                           const replicate_params& params,
@@ -438,11 +459,11 @@ int ClientGRPC::replicate(const std::string& endpoint,
                           uint32_t& follower_term,
                           std::string& error_msg)
 {
-    // todo: set timeout
     auto ch = grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
     auto stub = one::zone::ZoneService::NewStub(ch);
 
     grpc::ClientContext context;
+    set_raft_deadline(context, timeout_ms);
     one::zone::ReplicateLogRequest request;
     one::zone::ResponseReplicateLog response;
 
@@ -486,11 +507,11 @@ int ClientGRPC::vote_request(const std::string& endpoint,
                              uint32_t& follower_term,
                              std::string& error_msg)
 {
-    // todo: set timeout
     auto ch = grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
     auto stub = one::zone::ZoneService::NewStub(ch);
 
     grpc::ClientContext context;
+    set_raft_deadline(context, timeout_ms);
     one::zone::VoteRequest request;
     one::zone::ResponseVote response;
 

@@ -14,6 +14,12 @@
 /* limitations under the License.                                             */
 /* -------------------------------------------------------------------------- */
 
+#include "RaftReply.h"
+#include "Request.h"
+
+static_assert(Request::SUCCESS == raft_reply::success_code);
+static_assert(Request::ACTION == raft_reply::action_code);
+
 #include "ClientXRPC.h"
 #include "NebulaLog.h"
 
@@ -453,19 +459,12 @@ int ClientXRPC::replicate(const std::string& endpoint,
         return rc;
     }
 
-    const auto values = xmlrpc_c::value_array(result).vectorValueValue();
-    success = xmlrpc_c::value_boolean(values[0]);
-
-    if ( success ) //values[2] = error code (string)
+    if (!raft_reply::decode(result, raft_reply::Method::append, params.leader_term,
+                            success, follower_term, error_msg))
     {
-        follower_term = xmlrpc_c::value_int(values[1]);
+        error_msg = "Invalid or non-Raft XML-RPC reply";
+        return -1;
     }
-    else
-    {
-        error_msg = xmlrpc_c::value_string(values[1]);
-        follower_term = xmlrpc_c::value_int(values[3]);
-    }
-
     return 0;
 }
 
@@ -508,19 +507,12 @@ int ClientXRPC::vote_request(const std::string& endpoint,
         return rc;
     }
 
-    const auto values = xmlrpc_c::value_array(result).vectorValueValue();
-    success           = xmlrpc_c::value_boolean(values[0]);
-
-    if ( success ) //values[2] = error code (string)
+    if (!raft_reply::decode(result, raft_reply::Method::vote, term,
+                            success, follower_term, error_msg))
     {
-        follower_term = xmlrpc_c::value_int(values[1]);
+        error_msg = "Invalid or non-Raft XML-RPC reply";
+        return -1;
     }
-    else
-    {
-        error_msg = xmlrpc_c::value_string(values[1]);
-        follower_term = xmlrpc_c::value_int(values[3]);
-    }
-
     return 0;
 }
 
