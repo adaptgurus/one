@@ -17,6 +17,7 @@
 #include "LibVirtDriver.h"
 #include "MemoryEncryptionProfile.h"
 #include "AcceleratorAdmission.h"
+#include "NativeVMMemoryPolicy.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -27,11 +28,13 @@
 #include "DatastorePool.h"
 #include "NebulaUtil.h"
 
+#include <ctime>
 #include <sstream>
 #include <fstream>
 #include <libgen.h>
 #include <math.h>
 #include <iomanip>
+#include <iterator>
 
 using namespace std;
 
@@ -629,6 +632,17 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
         }
     }
 
+    const auto encryption_mode = native_vm_memory_mode(vm);
+    string raw_defaults;
+    get_attribute(nullptr, host, cluster, "RAW", raw_defaults);
+
+    if (!kvm_raw_memory_safe(raw_defaults, encryption_mode))
+    {
+        error = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
+
+    }
+
     string firmware;
 
     get_attribute(vm, nullptr, nullptr, "OS", "FIRMWARE", firmware);
@@ -853,7 +867,6 @@ int LibVirtDriver::deployment_description_kvm(
 
     vector<const VectorAttribute *> raw;
     string default_raw;
-    string data;
 
     const VectorAttribute * topology;
     vector<const VectorAttribute *> nodes;
@@ -907,6 +920,39 @@ int LibVirtDriver::deployment_description_kvm(
     }
 
     // ------------------------------------------------------------------------
+
+    // Recheck persisted native attributes before writing a deployment file.
+    // Older/imported VMs may not have passed the current allocation parser.
+    const auto encryption_mode = native_vm_memory_mode(vm);
+
+    if (encryption_mode == MemoryEncryptionMode::INVALID)
+    {
+        vm->log("VMM", Log::ERROR,
+                "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW; refusing deployment.");
+        return -1;
+    }
+
+    if ((encryption_mode == MemoryEncryptionMode::NONE && native_launch_pending(vm)) ||
+        (encryption_mode != MemoryEncryptionMode::NONE &&
+         (!native_launch_uuid(native_launch_pending_token(vm)) ||
+          !native_launch_generation(vm->confidential_launch_generation()) ||
+          !vm->confidential_action_matches("DEPLOY"))))
+    {
+        vm->log("VMM", Log::ERROR, "Deployment lacks its exact native launch kind and original claim");
+        return -1;
+    }
+
+    // Validate every effective RAW fragment, including administrator defaults.
+    // This security check is independent of RAW/VALIDATE schema opt-out.
+    vm->get_template_attribute("RAW", raw);
+
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+
+    if (!kvm_raw_memory_safe(default_raw, encryption_mode))
+    {
+        vm->log("VMM", Log::ERROR, "Host/cluster RAW XML conflicts with managed launch security.");
+        return -1;
+    }
 
     file.open(file_name.c_str(), ios::out);
 
@@ -2898,7 +2944,7 @@ int LibVirtDriver::deployment_description_kvm(
 
         file << "\t<launchSecurity type='sev'>" << endl
              << "\t\t<policy>0x"
-             << hex << setw(8) << setfill('0') << policy << dec
+             << hex << setw(8) << setfill('0') << policy << dec << setfill(' ')
              << "</policy>" << endl
              << "\t</launchSecurity>" << endl;
 
@@ -2914,16 +2960,11 @@ int LibVirtDriver::deployment_description_kvm(
     // ------------------------------------------------------------------------
     // Raw KVM attributes
     // ------------------------------------------------------------------------
-    num = static_cast<int>(raw.size());
-
-    for (int i=0; i<num; i++)
+    for (const auto* fragment : raw)
     {
-        type = raw[i]->vector_value("TYPE");
-
-        if ( one_util::icasecmp(type, "KVM") )
+        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM"))
         {
-            data = raw[i]->vector_value("DATA");
-            file << "\t" << data << endl;
+            file << "\t" << fragment->vector_value("DATA") << endl;
         }
     }
 
@@ -2936,8 +2977,19 @@ int LibVirtDriver::deployment_description_kvm(
     // Metadata used by drivers
     // ------------------------------------------------------------------------
     file << "\t<metadata>\n"
-         << "\t\t<one:vm xmlns:one=\"http://opennebula.org/xmlns/libvirt/1.0\">\n"
-         << "\t\t\t<one:system_datastore>"
+         << "\t\t<one:vm xmlns:one=\"http://opennebula.org/xmlns/libvirt/1.0\">\n";
+
+    if (encryption_mode != MemoryEncryptionMode::NONE)
+    {
+        file << "\t\t\t<one:launch_attempt>"
+             << one_util::escape_xml(native_launch_pending_token(vm))
+             << "</one:launch_attempt>\n"
+             << "\t\t\t<one:confidential_generation>"
+             << one_util::escape_xml(vm->confidential_launch_generation())
+             << "</one:confidential_generation>\n";
+    }
+
+    file << "\t\t\t<one:system_datastore>"
          << one_util::escape_xml(vm->get_system_dir())
          << "</one:system_datastore>\n"
          << "\t\t\t<one:name>"
@@ -2972,6 +3024,31 @@ int LibVirtDriver::deployment_description_kvm(
          << "\t</metadata>\n";
 
     file << "</domain>" << endl;
+    file.close();
+
+    if (file.fail())
+    {
+        vm->log("VMM", Log::ERROR, "Could not complete KVM deployment file.");
+        return -1;
+    }
+
+    // Re-read the actual file, not a template or expected value. Refuse
+    // dispatch if serialization lost or changed the admitted launch policy.
+    ifstream generated(file_name.c_str(), ios::in | ios::binary);
+    if (!generated)
+    {
+        vm->log("VMM", Log::ERROR, "Could not read generated KVM deployment file.");
+        return -1;
+    }
+
+    const string domain_xml((istreambuf_iterator<char>(generated)),
+                            istreambuf_iterator<char>());
+    if (generated.bad() || !kvm_generated_memory_safe(domain_xml, encryption_mode,
+                                                     vm->has_confidential_recovery_marker()))
+    {
+        vm->log("VMM", Log::ERROR, "Generated KVM launch security does not match admission.");
+        return -1;
+    }
 
     return 0;
 }

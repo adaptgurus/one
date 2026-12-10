@@ -401,6 +401,7 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr template_unlock(new TemplateUnlockXRPC());
     xmlrpc_c::methodPtr template_clone(new TemplateCloneXRPC());
     xmlrpc_c::methodPtr template_instantiate(new TemplateInstantiateXRPC());
+    xmlrpc_c::methodPtr template_instantiate_gpu(new TemplateInstantiateGPUXRPC());
 
     xmlrpc_c::methodPtr template_pool_info(new TemplatePoolInfoXRPC());
 
@@ -416,6 +417,7 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.template.unlock", template_unlock);
     RequestManagerRegistry.addMethod("one.template.clone", template_clone);
     RequestManagerRegistry.addMethod("one.template.instantiate", template_instantiate);
+    RequestManagerRegistry.addMethod("one.template.instantiate_gpu", template_instantiate_gpu);
 
     RequestManagerRegistry.addMethod("one.templatepool.info", template_pool_info);
 

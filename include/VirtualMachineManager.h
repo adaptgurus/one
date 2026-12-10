@@ -390,7 +390,7 @@ private:
             const std::string& tmpl,
             int ds_id,
             int sgid = -1,
-            int nicid = -1);
+            int nicid = -1, bool reconcile_launch = false);
 
 public:
     /**
@@ -399,6 +399,9 @@ public:
      *    @param vid the id of the VM to be deployed.
      */
     void trigger_deploy(int vid);
+
+    // Read the original protected launch receipt; never redeploy.
+    void trigger_reconcile_launch(int vid);
 
     /**
      *  Function to stop a running VM and generate a checkpoint file. This

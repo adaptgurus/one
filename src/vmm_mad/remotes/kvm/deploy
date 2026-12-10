@@ -19,11 +19,12 @@
 
 source $(dirname $0)/../../etc/vmm/kvm/kvmrc
 source $(dirname $0)/../../scripts_common.sh
+source "$(dirname "$0")/memory_encryption_guard.sh" || exit 1
 
 DEP_FILE=$1
 DEP_FILE_LOCATION=$(dirname $DEP_FILE)
 
-mkdir -p $DEP_FILE_LOCATION
+mkdir -p "$DEP_FILE_LOCATION" || exit 1
 cat > "$DEP_FILE" || exit 1
 
 #-------------------------------------------------------------------------------
@@ -107,6 +108,36 @@ fi
 
 DOMAIN_ID=$(xmllint --nonet --xpath '/domain/name/text()' "$DEP_FILE") || exit 1
 
+# The original confidential action and the native durable attempt are a
+# single launch kind. Neither can be inferred from a later UUID or receipt.
+VM_XML=$(cat "$VM_RECORD") || exit 1
+case "$expected_policy" in
+    "") MEMORY_MODE=NONE ;;
+    3|b) MEMORY_MODE=SEV ;;
+    7|f) MEMORY_MODE=SEV-ES ;;
+    *) exit 1 ;;
+esac
+MEMORY_ATTEMPT=$(kvm_memory_attempt "$VM_XML" "$MEMORY_MODE") || {
+    error_message "Native launch attempt is missing or ambiguous"
+    exit 1
+}
+MEMORY_GENERATION=""
+if [ -n "$expected_policy" ]; then
+    MEMORY_GENERATION=$(kvm_memory_generation "$VM_XML") || exit 1
+    [[ $(kvm_memory_expected_policy "$VM_XML" "$MEMORY_MODE") == "$expected_policy" ]] || exit 1
+    DEP_FILE_LOCATION=$(kvm_memory_deployment_parent "$VM_XML" "$DEP_FILE") || exit 1
+    DEP_FILE="$DEP_FILE_LOCATION/$(basename -- "$DEP_FILE")"
+    VM_RECORD="$DEP_FILE_LOCATION/vm.xml"
+    DEP_DIRECTORY_IDENTITY=$(stat -c '%d:%i' -- "$DEP_FILE_LOCATION") || exit 1
+fi
+EXPECTED_UUID=$(kvm_memory_xpath "$(cat "$DEP_FILE")" 'string(/domain/uuid)') || exit 1
+if ! kvm_memory_domain_matches "$(cat "$DEP_FILE")" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION"; then
+    error_message "Native deployment differs from its exact original launch tuple"
+    exit 1
+fi
+unset VM_XML
+
+
 import_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/IMPORTED)' "$VM_RECORD" 2>/dev/null) || exit 1
 if [ "$import_count" != "0" ]; then
     imported=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/IMPORTED)' "$VM_RECORD" 2>/dev/null) || exit 1
@@ -189,6 +220,29 @@ if [ -n "$expected_policy" ]; then
         exit 1
     fi
 fi
+
+# Reserve the original attempt once, after read-only admission and before
+# firmware, device, network-post or guest effects. Never replace its intent.
+if [ -n "$expected_policy" ]; then
+    attempt_dir="$DEP_FILE_LOCATION/.ls-native-launch-$MEMORY_ATTEMPT"
+    if ! mkdir -m 700 "$attempt_dir"; then
+        error_message "Protected launch attempt already exists; original outcome requires reconciliation"
+        exit 1
+    fi
+    if ! (umask 077; set -o noclobber; printf '%s %s %s %s\n' "$MEMORY_GENERATION" "${native_uuid,,}" "$MEMORY_ATTEMPT" "$DEP_DIRECTORY_IDENTITY" > "$attempt_dir/intent") ||
+       ! sync "$attempt_dir/intent" || ! sync -f "$attempt_dir" || ! sync -f "$DEP_FILE_LOCATION"; then
+        error_message "Protected launch intent could not be retained before dispatch"
+        exit 1
+    fi
+fi
+
+emit_joined_launch_receipt() {
+    local identity observed_uuid observed_attempt observed_boot observed_runtime observed_generation
+    identity=$(kvm_memory_live_identity "$DOMAIN_ID" "$MEMORY_MODE" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION") || return 1
+    read -r observed_uuid observed_attempt observed_boot observed_runtime observed_generation <<< "$identity"
+    [[ "$observed_uuid" == "$UUID" && "$observed_attempt" == "$MEMORY_ATTEMPT" && "$observed_generation" == "$MEMORY_GENERATION" ]] || return 1
+    printf '%s %s LS_NATIVE_LAUNCH_VERIFIED %s\n' "$MEMORY_GENERATION" "$UUID" "$MEMORY_ATTEMPT"
+}
 
 #-------------------------------------------------------------------------------
 # Resolve disk.<disk_id> links for file-based disks
@@ -278,6 +332,13 @@ if [ -d "$DEP_FILE_LOCATION/tpm" ]; then
     (sudo -l | grep -q vtpm_setup) && sudo /var/tmp/one/vtpm_setup recover "$DOM_UUID" "$DEP_FILE_LOCATION"
 fi
 
+# Recheck the final transformed deployment immediately before the sole
+# original launch path. This does not create or resume a second domain.
+if ! kvm_memory_domain_matches "$(cat "$DEP_FILE")" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION"; then
+    error_message "Final native deployment differs from original launch admission"
+    exit 1
+fi
+
 # Recovery-owned legacy SEV guests use the independent launch owner.
 # The helper creates a paused guest with the owner DH certificate/session,
 # verifies the signed encrypted secret packet, injects it and only then
@@ -314,7 +375,10 @@ if [ -n "$recovery_binding" ]; then
         error_message "Independent SEV launch result identity differs"
         exit 1
     fi
-    printf '%s CCV1_LAUNCH\n' "$UUID"
+    emit_joined_launch_receipt || {
+        error_message "Protected running launch identity could not be verified"
+        exit 1
+    }
     exit 0
 fi
 
@@ -341,7 +405,8 @@ if [ -n "$expected_policy" ]; then
     paused_state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" domstate "$UUID" 2>/dev/null)
     if [ "$effective_name" != "$DOMAIN_ID" ] || [ "$effective_uuid" != "$UUID" ] ||
        [ "${UUID,,}" != "${native_uuid,,}" ] ||
-       [ "$paused_state" != "paused" ] || ! verify_launch_policy "$effective_xml"; then
+       [ "$paused_state" != "paused" ] || ! verify_launch_policy "$effective_xml" ||
+       ! kvm_memory_domain_matches "$effective_xml" "$DOMAIN_ID" "$MEMORY_MODE" "$native_uuid" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION"; then
         # Only clean up the newly created domain when its identity can be
         # confirmed. Never resume an unverified domain or delete an
         # ambiguously owned resource.
@@ -374,9 +439,12 @@ else
 fi
 
 if [ -n "$expected_policy" ]; then
-    # The execution driver consumes this marker before passing the UUID to
-    # the existing VNM post hook. Old remote scripts cannot supply it.
-    printf '%s CCV1_LAUNCH\n' "$UUID"
+    # The driver keeps this provisional tuple separate from the final
+    # durable network-post receipt; VNM receives only the exact UUID.
+    emit_joined_launch_receipt || {
+        error_message "Protected running launch identity could not be verified"
+        exit 1
+    }
     exit 0
 fi
 echo $UUID

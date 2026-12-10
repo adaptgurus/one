@@ -19,7 +19,8 @@ module MemoryEncryptionCapabilities
             'MEMORY_ENCRYPTION_INVENTORY_STATUS' => 'UNKNOWN',
             'MEMORY_ENCRYPTION_ACTIVE_WILD_COUNT' => -1,
             'MEMORY_ENCRYPTION_ACTIVE_MANAGED_IDS' => 'UNKNOWN',
-            'MEMORY_ENCRYPTION_PROBED_AT' => observed_at
+            'MEMORY_ENCRYPTION_PROBED_AT' => observed_at,
+            'MEMORY_ENCRYPTION_OBSERVED_AT' => observed_at.to_i.to_s
         }
     end
 
@@ -136,11 +137,17 @@ module MemoryEncryptionCapabilities
 
     def self.parse(xml, observed_at)
         result = unknown(observed_at)
+        return result if xml.empty? || xml.bytesize > 4_194_304 || xml.include?('<!DOCTYPE')
         root = REXML::Document.new(xml).root
-        return result unless root&.name == 'domainCapabilities'
+        return result unless root&.name == 'domainCapabilities' && root.namespace.empty? &&
+                             root.elements.to_a('features').length == 1
 
         features = root.elements['features']
-        return result unless features
+        return result unless %w[sev tdx launchSecurity].all? { |name| features.elements.to_a(name).length <= 1 }
+        sev_fields = features.elements['sev']
+        return result if sev_fields && !%w[maxGuests maxESGuests sevsnp].all? { |name| sev_fields.elements.to_a(name).length <= 1 }
+        launch_fields = features.elements['launchSecurity']
+        return result if launch_fields && launch_fields.elements.to_a("enum[@name='sectype']").length > 1
 
         machine = root.elements['machine']&.text.to_s
         firmware = REXML::XPath.match(root, "os/enum[@name='firmware']/value").map(&:text)
@@ -172,6 +179,8 @@ module MemoryEncryptionCapabilities
             result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED'] = types.include?('sev-snp') ? 'YES' : 'NO'
             result['MEMORY_ENCRYPTION_TDX_DETECTED'] = types.include?('tdx') ? 'YES' : 'NO'
         end
+        snp = sev&.elements&.[]('sevsnp')
+        result['MEMORY_ENCRYPTION_SEV_SNP_DETECTED'] = 'YES' if snp && snp['supported'] == 'yes'
         tdx = features.elements['tdx']
         result['MEMORY_ENCRYPTION_TDX_DETECTED'] = 'YES' if tdx && tdx['supported'] == 'yes'
 

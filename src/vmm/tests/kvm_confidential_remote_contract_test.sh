@@ -10,7 +10,7 @@ mkdir -p "$base" "$fixture/etc/vmm/kvm"
 cp "$ROOT/vmm_mad/remotes/kvm/ccv1_lifecycle" "$base/"
 printf 'export LIBVIRT_URI=qemu:///system\n' > "$fixture/etc/vmm/kvm/kvmrc"
 printf '%s\n' '# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2' > "$fixture/scripts_common.sh"
-for action in deploy shutdown cancel; do
+for action in deploy shutdown cancel launch_receipt memory_encryption_guard.sh; do
     cat > "$base/$action" <<'FIXTURE'
 #!/bin/bash
 # LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
@@ -20,7 +20,7 @@ FIXTURE
     chmod +x "$base/$action"
 done
 hashes=()
-for file in "$base/ccv1_lifecycle" "$base/deploy" "$base/shutdown" "$base/cancel" "$fixture/scripts_common.sh"; do
+for file in "$base/ccv1_lifecycle" "$base/deploy" "$base/shutdown" "$base/cancel" "$fixture/scripts_common.sh" "$base/launch_receipt" "$base/memory_encryption_guard.sh"; do
     hash="$(sha256sum "$file")"
     hashes+=("${hash%% *}")
 done
@@ -29,6 +29,11 @@ done
 [ "$("$base/ccv1_lifecycle" execute cancel "${hashes[@]}" 11111111-2222-4333-8444-555555555555 fixture-host CCV1 one-12 12 fixture-host)" = FIXTURE_EFFECT ]
 if "$base/ccv1_lifecycle" execute cancel "${hashes[@]}" 11111111-2222-4333-8444-555555555555 fixture-host CCV1 one-13 12 fixture-host; then
     echo "Unexpected protected remote admission" >&2
+    exit 1
+fi
+[ "$("$base/ccv1_lifecycle" execute launch_receipt "${hashes[@]}" /fixture/deployment READ aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee '')" = FIXTURE_EFFECT ]
+if "$base/ccv1_lifecycle" execute launch_receipt "${hashes[@]}" /fixture/deployment READ aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee supplied-result; then
+    echo "Unexpected observation input authority" >&2
     exit 1
 fi
 printf 'export LIBVIRT_URI=qemu:///session\n' > "$fixture/etc/vmm/kvm/kvmrc"

@@ -16,6 +16,7 @@
 
 #include "VirtualMachineManager.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "SecurityGroupPool.h"
 #include "LifeCycleManager.h"
@@ -138,40 +139,77 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
         auto vm = vmpool->get(id);
         if (!vm)
             return;
+        if (native_vm_memory_mode(vm.get()) == MemoryEncryptionMode::INVALID)
+        {
+            vm->log("VMM", Log::ERROR, "Ignored deploy result for invalid native memory/RAW configuration");
+            return; // Never reinterpret an invalid protected kind as ordinary.
+        }
         if (memory_encryption::requires_protection(*vm))
         {
             istringstream input(msg->payload());
-            string generation, deploy_id, trailing;
+            string generation, evidence;
             input >> generation;
             const auto state = vm->get_lcm_state();
-            if (!vm->confidential_generation_matches(generation) ||
-                !vm->confidential_action_matches("DEPLOY") ||
+            const auto attempt = native_launch_pending_token(vm.get());
+            const auto mode = native_vm_memory_mode(vm.get());
+            if ((mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+                !vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("DEPLOY") || attempt.empty() ||
+                vm->get_state() != VirtualMachine::ACTIVE ||
                 (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
-                 state != VirtualMachine::BOOT_UNDEPLOY))
+                 state != VirtualMachine::BOOT_UNDEPLOY && state != VirtualMachine::UNKNOWN) ||
+                vm->confidential_action_result("UNKNOWN") ||
+                vm->confidential_action_result("NO_EFFECT") ||
+                vm->confidential_action_result("SUCCESS"))
             {
-                vm->log("VMM", Log::ERROR, "Ignored unmatched protected deploy result");
+                vm->log("VMM", Log::ERROR, "Ignored unmatched or settled protected deploy result");
                 return;
             }
             auto lcm = Nebula::instance().get_lcm();
+            input >> evidence;
+            if (evidence == "CCV2_OBSERVATION_UNAVAILABLE")
+            {
+                // A failed READ can never prove that an earlier dispatch had
+                // no effect. Malformed observational results also change no
+                // claim, status, quota, resources or historical receipt.
+                const bool exact = msg->status() != "SUCCESS" &&
+                    native_launch_observation_unavailable(msg->payload(), generation, attempt) &&
+                    !vm->has_confidential_recovery_marker();
+                vm->log("VMM", exact ? Log::WARNING : Log::ERROR,
+                    exact ? "Original launch receipt observation unavailable; custody unchanged" :
+                            "Ignored malformed protected launch observation; custody unchanged");
+                return;
+            }
             if (msg->status() != "SUCCESS")
             {
-                string evidence;
-                input >> evidence;
-                const bool no_effect = evidence == "CCV2_NO_EFFECT" && !(input >> trailing);
-                log_error(vm.get(), "", "Protected deployment failed or outcome unknown");
-                if (!vm->acknowledge_confidential_action(no_effect ? "NO_EFFECT" : "UNKNOWN") ||
-                    vmpool->update(vm.get()) != 0)
+                const auto failure = native_launch_failure(msg->payload(), generation);
+                if (failure == NativeLaunchFailure::INVALID)
+                {
+                    vm->log("VMM", Log::ERROR, "Ignored malformed protected launch failure; custody unchanged");
                     return;
+                }
+                const bool no_effect = failure == NativeLaunchFailure::NO_EFFECT;
+                log_error(vm.get(), "", "Protected deployment failed or outcome unknown");
+                if (!vm->acknowledge_confidential_action(no_effect ? "NO_EFFECT" : "UNKNOWN"))
+                    return;
+                if (no_effect)
+                    vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+                if (vmpool->update(vm.get()) != 0)
+                {
+                    if (no_effect)
+                        vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", attempt);
+                    return;
+                }
                 vm.reset();
                 lcm->trigger_deploy_failed_verified(id, generation, no_effect);
                 return;
             }
-            input >> deploy_id;
+            string deploy_id;
             const auto* os = vm->get_template_attribute("OS");
-            if (!os || deploy_id.empty() || (input >> trailing) ||
-                !one_util::icasecmp(os->vector_value("UUID"), deploy_id))
+            if (!native_launch_receipt(msg->payload(), generation, attempt, deploy_id) ||
+                !os || !one_util::icasecmp(os->vector_value("UUID"), deploy_id))
             {
-                log_error(vm.get(), "", "Protected deployment UUID acknowledgement mismatch");
+                log_error(vm.get(), "", "Protected deployment generation, attempt or UUID acknowledgement mismatch");
                 if (!vm->acknowledge_confidential_action("UNKNOWN") || vmpool->update(vm.get()) != 0)
                     return;
                 vm.reset();
@@ -180,9 +218,16 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
             }
             if (!vm->acknowledge_confidential_action("SUCCESS"))
                 return;
+            const string previous_id = vm->get_deploy_id();
             vm->set_deploy_id(deploy_id);
+            vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+            if (state == VirtualMachine::UNKNOWN)
+                vm->set_state(VirtualMachine::BOOT);
             if (vmpool->update(vm.get()) != 0)
             {
+                vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", attempt);
+                vm->set_deploy_id(previous_id);
+                vm->set_state(state);
                 vm->log("VMM", Log::ERROR, "Protected deployment acknowledgement could not be persisted");
                 return;
             }
@@ -204,7 +249,22 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
 
             is >> deploy_id;
 
-            if (!deploy_id.empty())
+            if (native_launch_pending(vm.get()))
+            {
+                // An attempt without the exact protected native kind is not
+                // an ordinary launch and cannot use a different receipt parser.
+                action = &LifeCycleManager::trigger_deploy_failure;
+                log_error(vm.get(), "", "Unqualified native launch kind; original attempt retained");
+            }
+            else if (const auto mode = native_vm_memory_mode(vm.get());
+                     mode == MemoryEncryptionMode::SEV || mode == MemoryEncryptionMode::SEV_ES)
+            {
+                // Duplicate or legacy receipt without an outstanding attempt
+                // cannot promote a protected VM or overwrite its deploy ID.
+                vm->log("VMM", Log::WARNING, "Ignoring unbound protected launch acknowledgment.");
+                return;
+            }
+            else if (!deploy_id.empty())
             {
                 vm->set_deploy_id(deploy_id);
             }
@@ -219,6 +279,15 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
     }
     else
     {
+        if (auto vm = vmpool->get_ro(id); vm && !native_launch_pending(vm.get()))
+        {
+            const auto mode = native_vm_memory_mode(vm.get());
+            if (mode == MemoryEncryptionMode::SEV || mode == MemoryEncryptionMode::SEV_ES)
+            {
+                return; // no outstanding protected dispatch; stale failure
+            }
+        }
+
         action = &LifeCycleManager::trigger_deploy_failure;
         log_error(id, msg->payload(), vm_msg_t::type_str(VMManagerMessages::DEPLOY));
     }

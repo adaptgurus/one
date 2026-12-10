@@ -20,6 +20,7 @@
 #include "ConfidentialActiveTermination.h"
 #include "LifeCycleManager.h"
 #include "AcceleratorAdmission.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
 #include "ClusterPool.h"
@@ -661,6 +662,32 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    // A guarded initial GPU VM cannot bypass its native release transition.
+    // Check the exact persisted allocation under the original VM lock before
+    // any host capacity, network or deployment-history mutation.
+    if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
+        (vm->get_state() == VirtualMachine::HOLD ||
+         (vm->get_state() == VirtualMachine::PENDING &&
+          (!native_gpu_release_matches(vm.get()) ||
+           !vmpool->gpu_create_committed(vm.get())))))
+    {
+        att.resp_msg = "Native GPU initial deployment requires an unchanged released allocation";
+        return Request::ACTION;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    if (vm->get_state() == VirtualMachine::STOPPED &&
+            !native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Checkpoint deployment is not qualified for this VM encryption or accelerator configuration";
+        return Request::ACTION;
+    }
+
     if ( !check_host(hid, enforce || vm->is_pinned(), vm.get(), att.resp_msg) )
     {
         return Request::ACTION;
@@ -824,6 +851,27 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()) &&
+            (action == VMActions::STOP_ACTION ||
+             action == VMActions::SUSPEND_ACTION ||
+             action == VMActions::REBOOT_HARD_ACTION ||
+             action == VMActions::RESCHED_ACTION ||
+             (action == VMActions::RESUME_ACTION &&
+              (vm->get_state() == VirtualMachine::STOPPED ||
+               vm->get_state() == VirtualMachine::SUSPENDED ||
+               (vm->get_state() == VirtualMachine::ACTIVE &&
+                vm->get_lcm_state() == VirtualMachine::UNKNOWN)))))
+    {
+        att.resp_msg = "Memory checkpoint or movement is not qualified for this VM encryption or accelerator configuration";
+        return Request::ACTION;
     }
 
     switch (action)
@@ -1018,6 +1066,19 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
 
     if (accelerator_admission::restricted_lifecycle(*vm, "migrate", att.resp_msg))
     {
+        return Request::ACTION;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    // Cold relocation is a separately qualified profile as well.
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Migration is not qualified for this VM encryption or accelerator configuration";
         return Request::ACTION;
     }
 
@@ -2918,6 +2979,12 @@ Request::ErrorCode VirtualMachineAPI::snapshot_create(int vid,
     // Check if the action is supported for imported VMs
     if (auto vm = vmpool->get_ro(vid))
     {
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            att.resp_msg = "Full VM snapshot is not qualified for this VM encryption or accelerator configuration";
+            return Request::ACTION;
+        }
+
         auto vm_bck = vm->backups();
 
         if ( vm_bck.configured() && vm_bck.mode() == Backups::INCREMENT )
@@ -3026,6 +3093,12 @@ Request::ErrorCode VirtualMachineAPI::snapshot_revert(int vid,
     if ( auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS )
     {
         return ec;
+    }
+
+    if (auto vm = vmpool->get_ro(vid); vm && !native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Full VM snapshot revert is not qualified for this VM encryption or accelerator configuration";
+        return Request::ACTION;
     }
 
     auto dm = Nebula::instance().get_dm();
@@ -3445,6 +3518,12 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (native_launch_pending(vm.get()) && op != 2)
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
     }
 
     auto dm = Nebula::instance().get_dm();
@@ -4104,6 +4183,12 @@ Request::ErrorCode VirtualMachineAPI::pci_attach(int vid,
 
     if (auto vm = pool->get_ro<VirtualMachine>(vid))
     {
+        if (!native_vm_allows_pci_change(vm.get(), pci))
+        {
+            att.resp_msg = "PCI replacement is not qualified for this encryption or accelerator configuration";
+            return Request::ACTION;
+        }
+
         vm->get_permissions(vm_perms);
 
         if (vm->hasHistory())

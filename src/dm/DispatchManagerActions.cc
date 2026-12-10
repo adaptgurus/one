@@ -33,6 +33,7 @@
 #include "ClusterPool.h"
 #include "HostPool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "VirtualRouterPool.h"
 #include "SecurityGroupPool.h"
@@ -51,6 +52,19 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
     int vid;
 
     if ( vm == nullptr )
+    {
+        return -1;
+    }
+
+    if (native_launch_pending(vm.get()) ||
+        (vm->get_state()==VirtualMachine::STOPPED &&
+         !native_vm_allows_memory_transfer(vm.get())))
+    {
+        return -1;
+    }
+
+    if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
+        vm->get_state() == VirtualMachine::HOLD)
     {
         return -1;
     }
@@ -105,6 +119,12 @@ int DispatchManager::migrate(VirtualMachine * vm, int poff_migrate,
     if (memory_encryption::requires_protection(*vm))
     {
         vm->log("DiM", Log::ERROR, "Unqualified migration of memory-encrypted VM");
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified memory or accelerator migration denied");
         return -1;
     }
 
@@ -169,6 +189,12 @@ int DispatchManager::live_migrate(VirtualMachine * vm,
     if (memory_encryption::requires_protection(*vm))
     {
         vm->log("DiM", Log::ERROR, "Unqualified migration of memory-encrypted VM");
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified memory or accelerator migration denied");
         return -1;
     }
 
@@ -335,6 +361,12 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
     if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
     {
         error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
         return -2;
     }
 
@@ -511,6 +543,12 @@ int DispatchManager::poweroff(int vid, bool hard, const RequestAttributes& ra,
         return -2;
     }
 
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     oss << "Powering off VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -636,6 +674,18 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
 
     if (vm->get_state() == VirtualMachine::HOLD)
     {
+        const bool guarded = native_gpu_guarded(vm.get()) && !vm->hasHistory();
+        // Recheck original native ownership under the same object lock as
+        // the release transition; the earlier API authorization is not a CAS.
+        if (guarded && (!native_gpu_release_matches(vm.get()) ||
+                        !vmpool->gpu_create_committed(vm.get()) ||
+                        vm->get_uid() != ra.uid || vm->get_gid() != ra.gid ||
+                        vm->get_lcm_state() != VirtualMachine::LCM_INIT))
+        {
+            error_str = "Native GPU release does not match original held allocation";
+            return -2;
+        }
+
         set<int> cluster_ids;
         int rc = vm->automatic_requirements(cluster_ids, error_str);
 
@@ -646,9 +696,20 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
             goto error_requirements;
         }
 
+        if (guarded && !native_gpu_release_matches(vm.get()))
+        {
+            error_str = "Native GPU release configuration changed";
+            return -2;
+        }
+
         vm->set_state(VirtualMachine::PENDING);
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && guarded)
+        {
+            vm->set_state(VirtualMachine::HOLD);
+            error_str = "Native GPU release persistence outcome unknown";
+            return -2;
+        }
 
         Nebula::instance().get_sm()->trigger_place();
     }
@@ -702,6 +763,12 @@ int DispatchManager::stop(int vid, const RequestAttributes& ra,
         return -2;
     }
 
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Memory checkpoint or accelerator operation is not qualified";
+        return -2;
+    }
+
     oss << "Stopping VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -748,6 +815,12 @@ int DispatchManager::suspend(int vid, const RequestAttributes& ra,
 
     if (accelerator_admission::restricted_lifecycle(*vm, "suspend", error_str))
     {
+        return -2;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Memory checkpoint or accelerator operation is not qualified";
         return -2;
     }
 
@@ -824,6 +897,22 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
          !vm->hasHistory() || !accelerator_admission::validate_vm(*vm, true, error_str)))
     {
         error_str = "Enrolled GPU resume requires qualified original cold assignment";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()) &&
+        (vm->get_state() == VirtualMachine::STOPPED ||
+         vm->get_state() == VirtualMachine::SUSPENDED ||
+         (vm->get_state() == VirtualMachine::ACTIVE &&
+          vm->get_lcm_state() == VirtualMachine::UNKNOWN)))
+    {
+        error_str = "Memory restore or uncertain accelerator restart is not qualified";
         return -2;
     }
 
@@ -918,6 +1007,13 @@ int DispatchManager::reboot(int vid, bool hard, const RequestAttributes& ra,
         return -2;
     }
 
+    if (native_launch_pending(vm.get()) ||
+        (hard && !native_vm_allows_memory_transfer(vm.get())))
+    {
+        error_str = "Hard reset or unresolved protected launch is not qualified";
+        return -2;
+    }
+
     oss << "Rebooting VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -975,6 +1071,12 @@ int DispatchManager::resched(int vid, bool do_resched,
     if (do_resched &&
         accelerator_admission::restricted_lifecycle(*vm, "reschedule", error_str))
     {
+        return -2;
+    }
+
+    if (do_resched && !native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Rescheduling is not qualified for this encryption or accelerator configuration";
         return -2;
     }
 
@@ -1057,6 +1159,18 @@ int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
+    if (native_vm_has_unqualified_memory_recovery(vm.get()))
+    {
+        error_str = "Unqualified checkpoint or migration requires original native reconciliation";
+        return -2;
+    }
+
     int rc = 0;
     int vid = vm->get_oid();
 
@@ -1106,9 +1220,41 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
         error_str = "Protected recovery dispatch cannot be retried through ordinary lifecycle";
         return -1;
     }
+    if (native_launch_pending(vm.get()))
+    {
+        const auto mode = native_vm_memory_mode(vm.get());
+        const auto state = vm->get_lcm_state();
+        if (vm->get_state() != VirtualMachine::ACTIVE || !vm->hasHistory() ||
+            (state != VirtualMachine::UNKNOWN && state != VirtualMachine::BOOT &&
+             state != VirtualMachine::BOOT_POWEROFF && state != VirtualMachine::BOOT_UNDEPLOY) ||
+            native_launch_pending_token(vm.get()).empty() ||
+            (mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+            !vm->confidential_action_matches("DEPLOY") ||
+            !native_launch_generation(vm->confidential_launch_generation()) ||
+            vm->confidential_action_result("UNKNOWN") ||
+            vm->confidential_action_result("NO_EFFECT") ||
+            vm->confidential_action_result("SUCCESS"))
+        {
+            error_str = "Protected launch observation requires its unchanged original pending claim";
+            return -2;
+        }
+        // The original retry owner performs READ only. It cannot recreate,
+        // resume, clean up or rewrite an immutable confidential outcome.
+        lcm->retry(vm.get());
+        return 0;
+    }
+
     if (accelerator_admission::restricted_lifecycle(*vm, "retry of unqualified lifecycle operation", error_str))
     {
         return -1;
+    }
+
+
+
+    if (native_vm_has_unqualified_memory_recovery(vm.get()))
+    {
+        error_str = "Unqualified checkpoint or migration requires original native reconciliation";
+        return -2;
     }
 
     int rc = 0;
@@ -1148,6 +1294,13 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
         error = "Protected recovery deletion requires original custody settlement";
         return -2;
     }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     ostringstream oss;
 
     HostShareCapacity sr;
@@ -1293,6 +1446,12 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()))
+    {
+        error = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     int rc = 0;
 
     Template vm_quotas_snp;
@@ -1395,6 +1554,12 @@ int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
     if (accelerator_admission::restricted_lifecycle(*vm, "database-only deletion", error_str))
     {
         return -1;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
     }
 
     HostShareCapacity sr;
@@ -1654,6 +1819,12 @@ int DispatchManager::snapshot_create(int vid, string& name, int& snap_id,
         return -1;
     }
 
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Full VM snapshot is not qualified for this encryption or accelerator configuration";
+        return -1;
+    }
+
     if ( vm->get_state()     != VirtualMachine::ACTIVE ||
          vm->get_lcm_state() != VirtualMachine::RUNNING )
     {
@@ -1704,6 +1875,12 @@ int DispatchManager::snapshot_revert(int vid, int snap_id,
 
     if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot revert", error_str))
     {
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Full VM snapshot is not qualified for this encryption or accelerator configuration";
         return -1;
     }
 
@@ -3440,6 +3617,12 @@ int DispatchManager::attach_pci(int vid, VectorAttribute * pci,
         return -1;
     }
 
+    if (!native_vm_allows_pci_change(vm.get(), pci))
+    {
+        error_str = "PCI replacement is not qualified for this encryption or accelerator configuration";
+        return -1;
+    }
+
     if ((vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::UNDEPLOYED) ||
         vm->get_lcm_state() != VirtualMachine::LCM_INIT)
@@ -3551,6 +3734,12 @@ int DispatchManager::detach_pci(int vid, int pci_id, const RequestAttributes& ra
     if (vpci == nullptr)
     {
         error_str = "PCI device not found";
+        return -1;
+    }
+
+    if (!native_vm_allows_pci_change(vm.get(), vpci))
+    {
+        error_str = "PCI replacement is not qualified for this encryption or accelerator configuration";
         return -1;
     }
 

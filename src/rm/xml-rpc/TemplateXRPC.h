@@ -154,6 +154,20 @@ public:
                          RequestAttributesXRPC& att) override;
 };
 
+class TemplateInstantiateGPUXRPC : public RequestXRPC, public TemplateAPI
+{
+public:
+    TemplateInstantiateGPUXRPC() :
+        RequestXRPC("one.template.instantiate_gpu",
+                    "Instantiates a held VM through the native GPU create journal",
+                    "A:sisbsb"),
+        TemplateAPI(static_cast<Request&>(*this))
+    {}
+
+    void request_execute(xmlrpc_c::paramList const& _paramList,
+                         RequestAttributesXRPC& att) override;
+};
+
 /* ------------------------------------------------------------------------- */
 /* ------------------------------------------------------------------------- */
 

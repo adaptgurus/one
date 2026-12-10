@@ -17,6 +17,8 @@
 #include "MemoryEncryptionProfile.h"
 #include "AcceleratorAdmission.h"
 #include "ConfidentialDependentDestruction.h"
+#include "NativeVMMemoryPolicy.h"
+#include "NativeGPUCreateJournal.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -641,6 +643,7 @@ int VirtualMachine::bootstrap(SqlDB * db)
     ostringstream oss_monit(one_db::vm_monitor_db_bootstrap);
     ostringstream oss_hist(one_db::history_db_bootstrap);
     ostringstream oss_showback(one_db::vm_showback_db_bootstrap);
+    ostringstream oss_gpu_create(native_gpu_create_schema);
 
     ostringstream oss_index("CREATE INDEX state_oid_idx on vm_pool (state, oid);");
 
@@ -650,6 +653,7 @@ int VirtualMachine::bootstrap(SqlDB * db)
     rc += db->exec_local_wr(oss_monit);
     rc += db->exec_local_wr(oss_hist);
     rc += db->exec_local_wr(oss_showback);
+    rc += db->exec_local_wr(oss_gpu_create);
 
     return rc;
 };
@@ -890,6 +894,7 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     string prefix;
 
     string value;
+    string gpu_create_id;
     long int ivalue;
     long int memory;
     float fvalue;
@@ -952,6 +957,43 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     }
 
     this->name = name;
+
+    // These attributes are native-owned after allocation. The incoming
+    // create ID is a correlation request, not authorization. Do not copy a
+    // caller's claimed release seal into native TEMPLATE.
+    {
+        std::vector<const SingleAttribute*> ids, seals;
+        std::vector<const VectorAttribute*> id_vectors, seal_vectors;
+        const auto* user = static_cast<const Template*>(user_obj_template.get());
+        user->get("LS_V7_GPU_CREATE_ID", ids);
+        user->get("LS_V7_GPU_CREATE_ID", id_vectors);
+        user->get("LS_V7_GPU_RELEASE_SEAL", seals);
+        user->get("LS_V7_GPU_RELEASE_SEAL", seal_vectors);
+        if (!seals.empty() || !seal_vectors.empty() || !id_vectors.empty() ||
+            ids.size() > 1)
+        {
+            error_str = "Ambiguous native GPU creation metadata";
+            goto error_common;
+        }
+        if (!ids.empty())
+        {
+            gpu_create_id = ids.front()->value();
+            if (state != VirtualMachine::HOLD || !native_gpu_hex(gpu_create_id, 32))
+            {
+                error_str = "Native GPU creation requires an exact held allocation";
+                goto error_common;
+            }
+            std::string request_hash;
+            if (!native_vm_exact_scalar(this, "LS_V7_GPU_REQUEST_HASH", request_hash) ||
+                !native_gpu_hex(request_hash,64))
+            {
+                error_str = "Native GPU allocation has no durable create request binding";
+                goto error_common;
+            }
+            user_obj_template->erase("LS_V7_GPU_CREATE_ID");
+            obj_template->add("LS_V7_GPU_CREATE_ID", gpu_create_id);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Move known attributes that doesn't need additional procesing to template
@@ -1273,6 +1315,17 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
             obj_template->add("IMPORTED", "YES");
             deploy_id = value;
         }
+    }
+
+    if (!gpu_create_id.empty())
+    {
+        const auto seal = native_gpu_current_seal(this);
+        if (seal.empty())
+        {
+            error_str = "Native GPU allocation has an unqualified portable PCI configuration";
+            goto error_rollback;
+        }
+        obj_template->add("LS_V7_GPU_RELEASE_SEAL", seal);
     }
 
     // ------------------------------------------------------------------------
@@ -1836,6 +1889,12 @@ int VirtualMachine::automatic_requirements(set<int>& cluster_ids,
         {
             oss << " & (KVM_CPU_FEATURES = \"*" << feature << "*\")";
         }
+    }
+
+    if (native_vm_memory_mode(this) == MemoryEncryptionMode::INVALID)
+    {
+        error_str = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
     }
 
     const auto encryption = memory_encryption::from_vm(*this);
