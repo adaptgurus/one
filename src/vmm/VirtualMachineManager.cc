@@ -20,6 +20,11 @@
 #include "XenDriver.h"
 #include "XMLDriver.h"
 #include "LibVirtDriver.h"
+#include "MemoryEncryptionProfile.h"
+#include "ConfidentialNICAttachment.h"
+#include "ConfidentialActiveTermination.h"
+#include "AcceleratorAdmission.h"
+#include "NativeVMMemoryPolicy.h"
 #include "NebulaUtil.h"
 #include "TransferManager.h"
 #include "LifeCycleManager.h"
@@ -160,6 +165,20 @@ int VirtualMachineManager::start()
 
 int VirtualMachineManager::validate_raw(const Template * vmt, string& error_str)
 {
+    vector<const VectorAttribute *> raw_fragments;
+    vmt->get("RAW", raw_fragments);
+
+    for (const auto* fragment : raw_fragments)
+    {
+        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM") &&
+                !kvm_raw_memory_safe(fragment->vector_value("DATA"),
+                                     MemoryEncryptionMode::NONE))
+        {
+            error_str = "RAW XML conflicts with managed launch security";
+            return -1;
+        }
+    }
+
     const VectorAttribute * raw = vmt->get("RAW");
 
     if (raw == nullptr)
@@ -209,6 +228,20 @@ int VirtualMachineManager::validate_template(const string& vmm_mad,
         return -1;
     }
 
+    if (!memory_encryption::valid_for_driver(memory_encryption::from_vm(*vm), vmm_mad))
+    {
+        error = "Unsupported or invalid MEMORY_ENCRYPTION profile for selected VMM driver";
+        return -1;
+    }
+
+    if (accelerator_admission::guarded(*vm) &&
+        ((accelerator_admission::enrolled(*vm) && vmm_mad != "kvm") ||
+         !accelerator_admission::validate_vm(*vm, false, error)))
+    {
+        error = "Native GPU allocation receipt requires matching KVM configuration";
+        return -1;
+    }
+
     return vmmd->validate_template(vm, hid, cluster_id, error);
 }
 
@@ -228,7 +261,7 @@ string VirtualMachineManager::format_message(
         const string& tmpl,
         int ds_id,
         int sgid,
-        int nicid)
+        int nicid, bool reconcile_launch)
 {
     ostringstream oss;
 
@@ -320,6 +353,11 @@ string VirtualMachineManager::format_message(
         oss << "<VIRTUAL_NETWORK_ID>" << nicid << "</VIRTUAL_NETWORK_ID>";
     }
 
+    if (reconcile_launch)
+    {
+        oss << "<LS_RECONCILE_LAUNCH>YES</LS_RECONCILE_LAUNCH>";
+    }
+
     oss << tmpl
         << ds_tmpl
         << "</VMM_DRIVER_ACTION_DATA>";
@@ -398,6 +436,7 @@ void VirtualMachineManager::trigger_deploy(int vid)
 
         int uid;
         int owner_id;
+        std::string launch_attempt;
 
         if ( auto vm = vmpool->get(vid) )
         {
@@ -418,6 +457,43 @@ void VirtualMachineManager::trigger_deploy(int vid)
             return;
         }
 
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        std::string generation;
+        if (native_launch_pending(vm.get()))
+        {
+            vm->log("VMM", Log::ERROR, "Protected launch outcome unresolved; refusing redispatch.");
+            return;
+        }
+        if (protected_vm)
+        {
+            const auto state = vm->get_lcm_state();
+            const auto mode = native_vm_memory_mode(vm.get());
+            if ((mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+                !memory_encryption::valid_for_driver(memory_encryption::from_vm(*vm), vm->get_vmm_mad()) ||
+                !(state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF ||
+                  state == VirtualMachine::BOOT_UNDEPLOY) ||
+                !vm->begin_confidential_action("DEPLOY"))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native action has no available original dispatch claim");
+                return;
+            }
+            generation = vm->confidential_launch_generation();
+            launch_attempt = one_util::uuid();
+            if (!native_launch_generation(generation) || !native_launch_uuid(launch_attempt))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch identity is unavailable");
+                return;
+            }
+            vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", launch_attempt);
+            // The same native VM row owns both identities before any driver
+            // effect. A failed persistence never permits dispatch or retry.
+            if (vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch claim could not be persisted");
+                return;
+            }
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -429,6 +505,13 @@ void VirtualMachineManager::trigger_deploy(int vid)
         if ( vmd == nullptr )
         {
             goto error_driver;
+        }
+
+        if (!memory_encryption::valid_for_driver(memory_encryption::from_vm(*vm),
+                                                  vm->get_vmm_mad()))
+        {
+            os << "Unsupported or invalid MEMORY_ENCRYPTION profile for selected VMM driver";
+            goto error_common;
         }
 
         //Generate VM description file
@@ -450,6 +533,15 @@ void VirtualMachineManager::trigger_deploy(int vid)
             goto error_no_tm_command;
         }
 
+        if (!launch_attempt.empty())
+        {
+            if (vmpool->update(vm.get()) != 0)
+            {
+                os << "Protected launch attempt persistence failed; no remote dispatch";
+                goto error_common;
+            }
+        }
+
         // Invoke driver method
         drv_msg = format_message(
                 vm->get_hostname(),
@@ -469,7 +561,10 @@ void VirtualMachineManager::trigger_deploy(int vid)
 
         vmd->deploy(vid, drv_msg);
 
-        vmpool->update(vm.get());
+        if (launch_attempt.empty())
+        {
+            vmpool->update(vm.get());
+        }
 
         return;
 
@@ -492,10 +587,78 @@ error_no_tm_command:
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_deploy_failure(vid);
+        if (protected_vm)
+        {
+            // This label is reachable only before vmd->deploy. Persist the
+            // exact no-effect settlement and attempt removal in one VM row.
+            if (vm->acknowledge_confidential_action("NO_EFFECT"))
+            {
+                vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+                if (vmpool->update(vm.get()) == 0)
+                    lcm->trigger_deploy_failed_verified(vid, generation, true);
+                else
+                    vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", launch_attempt);
+            }
+        }
+        else
+            lcm->trigger_deploy_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
+    });
+}
+
+/* -------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------- */
+
+void VirtualMachineManager::trigger_reconcile_launch(int vid)
+{
+    trigger([this, vid]
+    {
+        auto vm = vmpool->get(vid);
+
+        if (!vm || !vm->hasHistory() || vm->get_state() != VirtualMachine::ACTIVE ||
+            native_launch_pending_token(vm.get()).empty())
+        {
+            return;
+        }
+
+        // Observation cannot re-open an immutable UNKNOWN or recovery-owned
+        // action. It only reads the already dispatched original DEPLOY claim.
+        if (vm->has_confidential_recovery_marker() ||
+            !vm->confidential_action_matches("DEPLOY") ||
+            !native_launch_generation(vm->confidential_launch_generation()) ||
+            vm->confidential_action_result("UNKNOWN") ||
+            vm->confidential_action_result("NO_EFFECT") ||
+            vm->confidential_action_result("SUCCESS"))
+            return;
+
+        const auto mode = native_vm_memory_mode(vm.get());
+        const auto state = vm->get_lcm_state();
+        if ((mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+            (state != VirtualMachine::UNKNOWN && state != VirtualMachine::BOOT &&
+             state != VirtualMachine::BOOT_POWEROFF && state != VirtualMachine::BOOT_UNDEPLOY))
+        {
+            return;
+        }
+
+        const auto* vmd = get(vm->get_vmm_mad());
+        if (!vmd)
+        {
+            return;
+        }
+
+        // Reuse the authenticated original native driver and recorded host.
+        // No deployment-file generation, context update or lifecycle replay.
+        // An older MAD that does not recognize LS_RECONCILE_LAUNCH sees
+        // an empty /dev/null deployment file and rejects before any effect.
+        string vm_tmpl;
+        auto message = format_message(vm->get_hostname(), "", "",
+                "/dev/null", vm->get_remote_deployment_file(),
+                "", "", "", "", vm->to_xml(vm_tmpl), vm->get_ds_id(),
+                -1, -1, true);
+        if (!one_drs_driver::bind_launch_observation(vm.get(), message)) return;
+        vmd->deploy(vid, message);
     });
 }
 
@@ -521,6 +684,18 @@ void VirtualMachineManager::trigger_save(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory checkpoint";
+            goto error_common;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "save_action, unqualified VM encryption or accelerator configuration";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -613,9 +788,12 @@ error_common:
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void VirtualMachineManager::trigger_shutdown(int vid)
+void VirtualMachineManager::trigger_shutdown(int vid,
+        const confidential_destruction::ActiveTerminationGrant* grant)
 {
-    trigger([this, vid]
+    // Copy immediately. No queued task borrows an RPC or LCM stack frame.
+    const auto terminal = grant ? *grant : confidential_destruction::ActiveTerminationGrant{};
+    trigger([this, vid, terminal]
     {
         const VirtualMachineManagerDriver * vmd;
 
@@ -632,6 +810,33 @@ void VirtualMachineManager::trigger_shutdown(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        const bool recovery_owned = vm->has_confidential_recovery_marker();
+        if ((recovery_owned && !confidential_destruction::verify_active(*vm, terminal, true)) ||
+            (!recovery_owned && !terminal.empty()))
+        {
+            vm->log("VMM", Log::ERROR, "Protected recovery shutdown lacks current signed terminal custody");
+            return;
+        }
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        std::string generation;
+        if (protected_vm)
+        {
+            const auto state = vm->get_lcm_state();
+            if (!(state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF ||
+                       state == VirtualMachine::SHUTDOWN_UNDEPLOY) ||
+                !vm->begin_confidential_action("SHUTDOWN"))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native action has no available original dispatch claim");
+                return;
+            }
+            generation = vm->confidential_launch_generation();
+            if (generation.empty() || vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch claim could not be persisted");
+                return;
+            }
         }
 
         if (!vm->hasHistory())
@@ -679,6 +884,15 @@ void VirtualMachineManager::trigger_shutdown(int vid)
                           ds_id,
                           -1);
 
+        // The driver generation was persisted above. Recheck the same
+        // independently enrolled key and authorization lifetime at the
+        // actual driver-send boundary; never dispatch an expired grant.
+        if (recovery_owned && !confidential_destruction::verify_active_signature(vid, terminal))
+        {
+            os << "Protected terminal grant expired or changed before driver send";
+            goto error_common;
+        }
+
         if (!one_drs_driver::prepare(vm.get(), vmpool, "SHUTDOWN", drv_msg)) return;
 
         vmd->shutdown(vid, drv_msg);
@@ -699,7 +913,13 @@ error_driver:
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_shutdown_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("NO_EFFECT") && vmpool->update(vm.get()) == 0)
+                lcm->trigger_shutdown_failed_verified(vid, generation, true);
+        }
+        else
+            lcm->trigger_shutdown_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -725,6 +945,12 @@ void VirtualMachineManager::trigger_reboot(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (native_launch_pending(vm.get()))
+        {
+            os << "Unqualified encryption or accelerator reboot/reset";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -791,6 +1017,12 @@ void VirtualMachineManager::trigger_reset(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "Unqualified encryption or accelerator reboot/reset";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -862,6 +1094,26 @@ void VirtualMachineManager::trigger_cancel(int vid)
             return;
         }
 
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        std::string generation;
+        if (protected_vm)
+        {
+            const auto state = vm->get_lcm_state();
+            if (!(state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF ||
+                       state == VirtualMachine::SHUTDOWN_UNDEPLOY) ||
+                !vm->begin_confidential_action("CANCEL"))
+            {
+                vm->log("VMM", Log::ERROR, "Protected native action has no available original dispatch claim");
+                return;
+            }
+            generation = vm->confidential_launch_generation();
+            if (generation.empty() || vmpool->update(vm.get()) != 0)
+            {
+                vm->log("VMM", Log::ERROR, "Protected native dispatch claim could not be persisted");
+                return;
+            }
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -927,7 +1179,13 @@ error_driver:
 error_common://LCMAction::cancel_failure_action will check state
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_shutdown_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("NO_EFFECT") && vmpool->update(vm.get()) == 0)
+                lcm->trigger_shutdown_failed_verified(vid, generation, true);
+        }
+        else
+            lcm->trigger_shutdown_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -1201,6 +1459,18 @@ void VirtualMachineManager::trigger_migrate(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: migration";
+            goto error_common;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "migrate_action, unqualified VM encryption or accelerator configuration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1304,6 +1574,18 @@ void VirtualMachineManager::trigger_restore(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory checkpoint restore";
+            goto error_common;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "restore_action, unqualified VM encryption or accelerator configuration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1381,6 +1663,11 @@ void VirtualMachineManager::trigger_driver_cancel(int vid)
 
         if (vm == nullptr)
         {
+            return;
+        }
+        if (memory_encryption::requires_protection(*vm))
+        {
+            vm->log("VMM", Log::ERROR, "Protected original action cannot be superseded by generic driver cancel");
             return;
         }
 
@@ -1710,6 +1997,18 @@ void VirtualMachineManager::trigger_snapshot_create(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory snapshot create";
+            goto error_common;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "snapshot_create_action, unqualified VM encryption or accelerator configuration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1791,6 +2090,18 @@ void VirtualMachineManager::trigger_snapshot_revert(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory snapshot revert";
+            goto error_common;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            os << "snapshot_revert_action, unqualified VM encryption or accelerator configuration";
+            goto error_common;
+        }
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -1870,6 +2181,12 @@ void VirtualMachineManager::trigger_snapshot_delete(int vid)
             vm->log("VMM", Log::ERROR, shared_state_error);
             Nebula::instance().get_lcm()->trigger_snapshot_delete_failure(vid);
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: memory snapshot delete";
+            goto error_common;
         }
 
         if (!vm->hasHistory())
@@ -2192,6 +2509,12 @@ void VirtualMachineManager::trigger_update_conf(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM configuration replacement";
+            goto error;
+        }
+
         if (!vm->hasHistory())
         {
             os << "update_conf_action, VM has no history";
@@ -2248,9 +2571,11 @@ error:
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-void VirtualMachineManager::trigger_attach_nic(int vid)
+void VirtualMachineManager::trigger_attach_nic(int vid,const confidential_network::AttachGrant* grant)
 {
-    trigger([this, vid]
+    const bool authorized=grant!=nullptr;
+    const auto selected=grant?*grant:confidential_network::AttachGrant{};
+    trigger([this, vid, authorized, selected]
     {
         const VirtualMachineManagerDriver * vmd;
 
@@ -2294,6 +2619,11 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
             return;
         }
 
+        const bool protected_vm=vm->has_confidential_recovery_marker();
+        if ((protected_vm && (!authorized || !confidential_network::assigned(*vm,selected))) ||
+            (!protected_vm && (authorized || memory_encryption::requires_protection(*vm))))
+            return;
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -2307,7 +2637,7 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
             goto error_driver;
         }
 
-        if ( do_context_command(vm.get(), password, prolog_cmd, disk_path) == -1 )
+        if (!protected_vm && do_context_command(vm.get(), password, prolog_cmd, disk_path) == -1)
         {
             goto error_no_tm_command;
         }
@@ -2327,6 +2657,8 @@ void VirtualMachineManager::trigger_attach_nic(int vid)
                 vm->get_ds_id(),
                 -1);
 
+        if (protected_vm && !confidential_network::assigned(*vm,selected))
+            return;
         vmd->attach_nic(vid, drv_msg);
 
         vmpool->update(vm.get());
@@ -2351,7 +2683,13 @@ error_no_tm_command:
 error_common:
         LifeCycleManager *  lcm = Nebula::instance().get_lcm();
 
-        lcm->trigger_attach_nic_failure(vid);
+        if (protected_vm)
+        {
+            if (vm->acknowledge_confidential_action("UNKNOWN"))
+                vmpool->update(vm.get());
+        }
+        else
+            lcm->trigger_attach_nic_failure(vid);
 
         vm->log("VMM", Log::ERROR, os);
         return;
@@ -2660,6 +2998,15 @@ void VirtualMachineManager::trigger_backup(int vid)
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) &&
+            (!vm->confidential_action_matches("BACKUP") ||
+             vm->confidential_launch_generation().empty() ||
+             vm->confidential_action_result("SUCCESS") ||
+             vm->confidential_action_result("UNKNOWN") ||
+             vm->confidential_action_result("NO_EFFECT") ||
+             vm->get_lcm_state() != VirtualMachine::BACKUP_POWEROFF))
+            return;
+
         if (!vm->hasHistory())
         {
             goto error_history;
@@ -2668,6 +3015,11 @@ void VirtualMachineManager::trigger_backup(int vid)
         // Generate Backup commands for VM disks
         if ( tm->backup_transfer_commands(vm.get(), xfr) == -1 )
         {
+            if (memory_encryption::requires_protection(*vm))
+            {
+                if (vm->acknowledge_confidential_action("UNKNOWN"))
+                    vmpool->update(vm.get());
+            }
             return;
         }
 
@@ -2841,6 +3193,12 @@ void VirtualMachineManager::trigger_exec(int vid)
         if (vm == nullptr)
         {
             return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            os << "Unqualified memory-encrypted VM operation: host-mediated guest command";
+            goto error_common;
         }
 
         if (!vm->hasHistory())

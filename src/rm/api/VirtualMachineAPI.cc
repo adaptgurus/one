@@ -16,6 +16,12 @@
 
 #include "OneDRSSharedSecurity.h"
 #include "VirtualMachineAPI.h"
+#include "MemoryEncryptionProfile.h"
+#include "ConfidentialNICAttachment.h"
+#include "ConfidentialActiveTermination.h"
+#include "LifeCycleManager.h"
+#include "AcceleratorAdmission.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VMGroupPool.h"
 #include "RequestLogger.h"
 #include "ClusterPool.h"
@@ -398,8 +404,18 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
                                              int ds_id,
                                              const std::string& str_tmpl,
                                              RequestAttributes& att,
-                                             const std::function<bool(const VirtualMachine&)>& scheduler_validate)
+                                             const std::function<bool(const VirtualMachine&)>& scheduler_validate,
+                                             const std::string& confidential_start_binding)
 {
+    // Only the explicitly enrolled original native administrator can use
+    // this route. It never replaces ordinary VM/host/datastore ACLs.
+    const bool protected_start = !confidential_start_binding.empty();
+    if (protected_start && (!att.is_oneadmin() || !enforce || ds_id < 0 ||
+        !str_tmpl.empty() || confidential_start_binding.size() != 265))
+    {
+        att.resp_msg = "Exact original protected recovery start required";
+        return Request::AUTHORIZATION;
+    }
     Nebula&             nd = Nebula::instance();
     DatastorePool * dspool = nd.get_dspool();
 
@@ -639,6 +655,77 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
         return Request::ACTION;
     }
 
+    if (vm->has_confidential_recovery_marker() || protected_start)
+    {
+        std::string binding, host_constraint, ds_constraint;
+        using memory_encryption::Profile;
+        const auto profile = memory_encryption::from_vm(*vm);
+        const accelerator_admission::NativeTemplateView<VirtualMachine> native{*vm};
+        if (!protected_start || !vm->has_confidential_recovery_marker() ||
+            (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+            vm->get_state() != VirtualMachine::HOLD ||
+            vm->get_lcm_state() != VirtualMachine::LCM_INIT || vm->hasHistory() ||
+            vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+            vm->confidential_action_pending() || vm->confidential_action_sequence() != 0 ||
+            !vm->get_deploy_id().empty() || vmm_mad != "kvm" ||
+            !vm->confidential_recovery_start_binding(binding) || binding != confidential_start_binding ||
+            !vm->get_user_template_attribute("SCHED_REQUIREMENTS", host_constraint) ||
+            !vm->get_user_template_attribute("SCHED_DS_REQUIREMENTS", ds_constraint) ||
+            host_constraint != "CLUSTER_ID = " + std::to_string(cluster_id) + " & ID = " + std::to_string(hid) ||
+            ds_constraint != "ID = " + std::to_string(ds_id))
+        {
+            att.resp_msg = "Protected recovery VM is not the exact original held allocation";
+            return Request::ACTION;
+        }
+        for (const auto* field : {"NIC", "NIC_ALIAS", "CONTEXT", "RAW", "TPM", "PCI", "GRAPHICS",
+                                  "IMPORTED", "VMGROUP", "VROUTER", "FILESYSTEM", "MEMORY_MAX", "VCPU_MAX",
+                                  "MEMORY_SLOTS", "MEMORY_RESIZE_MODE"})
+        {
+            if (accelerator_admission::present(native, field))
+            {
+                att.resp_msg = "Protected isolated recovery forbids network and unqualified attachments";
+                return Request::ACTION;
+            }
+        }
+        if (accelerator_admission::guarded(*vm))
+        {
+            att.resp_msg = "Protected recovery accelerator profile unavailable";
+            return Request::ACTION;
+        }
+    }
+
+    if (vm->get_state() == VirtualMachine::STOPPED &&
+        accelerator_admission::restricted_lifecycle(*vm, "deploy from memory checkpoint", att.resp_msg))
+    {
+        return Request::ACTION;
+    }
+
+    // A guarded initial GPU VM cannot bypass its native release transition.
+    // Check the exact persisted allocation under the original VM lock before
+    // any host capacity, network or deployment-history mutation.
+    if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
+        (vm->get_state() == VirtualMachine::HOLD ||
+         (vm->get_state() == VirtualMachine::PENDING &&
+          (!native_gpu_release_matches(vm.get()) ||
+           !vmpool->gpu_create_committed(vm.get())))))
+    {
+        att.resp_msg = "Native GPU initial deployment requires an unchanged released allocation";
+        return Request::ACTION;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    if (vm->get_state() == VirtualMachine::STOPPED &&
+            !native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Checkpoint deployment is not qualified for this VM encryption or accelerator configuration";
+        return Request::ACTION;
+    }
+
     if ( !check_host(hid, enforce || vm->is_pinned(), vm.get(), att.resp_msg) )
     {
         return Request::ACTION;
@@ -760,7 +847,8 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
     placement_group.reset();
     if (dm->deploy(std::move(vm), att) != 0)
     {
-        att.resp_msg = "Cannot persist native deployment dispatch state";
+        att.resp_msg = protected_start ? "Protected recovery dispatch outcome requires reconciliation" :
+            "Cannot persist native deployment dispatch state";
         return Request::INTERNAL;
     }
 
@@ -812,6 +900,27 @@ Request::ErrorCode VirtualMachineAPI::action(int vid,
     if (vm->driver_request_pending() || vm->capacity_admission_pending())
     {
         att.resp_msg = "Native admission or driver request is unresolved; wait for completion or reconcile";
+        return Request::ACTION;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()) &&
+            (action == VMActions::STOP_ACTION ||
+             action == VMActions::SUSPEND_ACTION ||
+             action == VMActions::REBOOT_HARD_ACTION ||
+             action == VMActions::RESCHED_ACTION ||
+             (action == VMActions::RESUME_ACTION &&
+              (vm->get_state() == VirtualMachine::STOPPED ||
+               vm->get_state() == VirtualMachine::SUSPENDED ||
+               (vm->get_state() == VirtualMachine::ACTIVE &&
+                vm->get_lcm_state() == VirtualMachine::UNKNOWN)))))
+    {
+        att.resp_msg = "Memory checkpoint or movement is not qualified for this VM encryption or accelerator configuration";
         return Request::ACTION;
     }
 
@@ -1004,6 +1113,24 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
         att.resp_id = vid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "migrate", att.resp_msg))
+    {
+        return Request::ACTION;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    // Cold relocation is a separately qualified profile as well.
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Migration is not qualified for this VM encryption or accelerator configuration";
+        return Request::ACTION;
     }
 
     if (scheduler_validate && !scheduler_validate(*vm))
@@ -1485,6 +1612,11 @@ Request::ErrorCode VirtualMachineAPI::disk_save_as(int vid,
     // -------------------------------------------------------------------------
     if ( auto vm = vmpool->get(vid) )
     {
+        if (memory_encryption::lifecycle_unqualified(*vm, "disk export", att.resp_msg))
+        {
+            return Request::ACTION;
+        }
+
         if (vm->set_saveas_state() != 0)
         {
             att.resp_msg = "VM has to be RUNNING, POWEROFF or SUSPENDED to save disks.";
@@ -2533,9 +2665,27 @@ Request::ErrorCode VirtualMachineAPI::disk_resize(int vid,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+Request::ErrorCode VirtualMachineAPI::confidential_attach_nic(int vid, int network_id,
+        const std::string& binding, const std::string& identity, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature,
+        RequestAttributes& att)
+{
+    if (att.uid!=0 || network_id<0)
+        return Request::AUTHORIZATION;
+    confidential_network::AttachGrant grant{network_id,binding,identity,settlement,issued,expires,signature};
+    if (!confidential_network::signature(vid,grant))
+        return Request::AUTHORIZATION;
+    // No caller-controlled device template. Native IPAM assigns the lease.
+    VirtualMachineTemplate tmpl;
+    if (tmpl.parse_str_or_xml("NIC=[NETWORK_ID=\""+std::to_string(network_id)+"\",MODEL=\"virtio\"]",att.resp_msg)!=0)
+        return Request::ACTION;
+    return nic_attach(vid,tmpl,att,&grant);
+}
+
 Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
                                                  VirtualMachineTemplate& tmpl,
-                                                 RequestAttributes& att)
+                                                 RequestAttributes& att,
+                                                 const confidential_network::AttachGrant* grant)
 {
     att.set_auth_op(VMActions::NIC_ATTACH_ACTION);
     if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
@@ -2569,6 +2719,12 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
 
     if (auto vm = vmpool->get_ro(vid))
     {
+        if ((vm->has_confidential_recovery_marker() && (!grant || att.uid!=0 || !confidential_network::initial(*vm,*grant))) ||
+            (!vm->has_confidential_recovery_marker() && grant))
+        {
+            att.resp_msg = "Protected recovery NIC mutation requires its original network authority";
+            return Request::ACTION;
+        }
         vm->get_permissions(vm_perms);
 
         running_quota = vm->is_running_quota();
@@ -2694,7 +2850,12 @@ Request::ErrorCode VirtualMachineAPI::nic_attach(int vid,
     // -------------------------------------------------------------------------
     auto dm = nd.get_dm();
 
-    int rc = dm->attach_nic(vid, &tmpl, att, att.resp_msg);
+    int rc = dm->attach_nic(vid, &tmpl, att, att.resp_msg, grant);
+
+    // A protected native lease/claim may already exist. An uncertain
+    // result is not permission to release its quota or retry attachment.
+    if (grant && rc == -3)
+        return Request::ACTION;
 
     if ( rc != 0 )
     {
@@ -2848,6 +3009,11 @@ Request::ErrorCode VirtualMachineAPI::nic_update(int vid,
     // -------------------------------------------------------------------------
     if (auto vm = vmpool->get(vid))
     {
+        if (vm->has_confidential_recovery_marker())
+        {
+            att.resp_msg = "Protected recovery NIC mutation requires its original network authority";
+            return Request::ACTION;
+        }
         if (vm->is_vrouter())
         {
             att.resp_msg = "Action is not supported for virtual router VMs";
@@ -3063,6 +3229,12 @@ Request::ErrorCode VirtualMachineAPI::snapshot_create(int vid,
     // Check if the action is supported for imported VMs
     if (auto vm = vmpool->get_ro(vid))
     {
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            att.resp_msg = "Full VM snapshot is not qualified for this VM encryption or accelerator configuration";
+            return Request::ACTION;
+        }
+
         auto vm_bck = vm->backups();
 
         if ( vm_bck.configured() && vm_bck.mode() == Backups::INCREMENT )
@@ -3181,6 +3353,12 @@ Request::ErrorCode VirtualMachineAPI::snapshot_revert(int vid,
     if ( auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS )
     {
         return ec;
+    }
+
+    if (auto vm = vmpool->get_ro(vid); vm && !native_vm_allows_memory_transfer(vm.get()))
+    {
+        att.resp_msg = "Full VM snapshot revert is not qualified for this VM encryption or accelerator configuration";
+        return Request::ACTION;
     }
 
     auto dm = Nebula::instance().get_dm();
@@ -3406,6 +3584,12 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
         return Request::INTERNAL;
     }
 
+    if (memory_encryption::has_encryption_attribute(tmpl))
+    {
+        att.resp_msg = "MEMORY_ENCRYPTION is immutable native VM configuration";
+        return Request::ACTION;
+    }
+
     auto uc_tmpl = tmpl.get_updateconf_template();
 
     /* ---------------------------------------------------------------------- */
@@ -3429,6 +3613,12 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
 
         return Request::NO_EXISTS;
     }
+    if (vm->has_confidential_recovery_marker())
+    {
+        att.resp_msg = "Protected recovery native configuration is immutable";
+        return Request::ACTION;
+    }
+
 
     if (vm->driver_request_pending() || vm->capacity_admission_pending())
     {
@@ -3504,6 +3694,63 @@ Request::ErrorCode VirtualMachineAPI::update_conf(int vid,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+Request::ErrorCode VirtualMachineAPI::confidential_terminate_active(int vid,
+        const std::string& binding, const std::string& identity, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature,
+        RequestAttributes& att)
+{
+    if (att.uid != 0)
+    {
+        att.resp_msg = "Independent terminal custody requires native administrator";
+        return Request::AUTHORIZATION;
+    }
+    att.set_auth_op(VMActions::TERMINATE_ACTION);
+    if (auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS)
+        return ec;
+    confidential_destruction::ActiveTerminationGrant grant{binding, identity, settlement, issued, expires, signature};
+    auto vm = vmpool->get(vid);
+    if (!vm)
+    {
+        att.resp_id = vid;
+        return Request::NO_EXISTS;
+    }
+    if (!confidential_destruction::verify_active(*vm, grant))
+    {
+        att.resp_msg = "Original active recovery terminal custody not verified";
+        return Request::ACTION;
+    }
+    vm.reset();
+    Nebula::instance().get_lcm()->trigger_confidential_termination(vid, att, grant);
+    return Request::SUCCESS; // queue admission only
+}
+
+Request::ErrorCode VirtualMachineAPI::confidential_destroy_held(int vid, const std::string& binding, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature, RequestAttributes& att)
+{
+    if (att.uid != 0)
+    {
+        att.resp_msg = "Independent cleanup requires native administrator";
+        return Request::AUTHORIZATION;
+    }
+    att.set_auth_op(VMActions::DELETE_ACTION);
+    if (auto ec = vm_authorization(vid, 0, 0, att, 0, 0, 0); ec != Request::SUCCESS)
+        return ec;
+    auto vm = vmpool->get(vid);
+    if (!vm)
+    {
+        att.resp_id = vid;
+        return Request::NO_EXISTS;
+    }
+    std::string error;
+    if (Nebula::instance().get_dm()->confidential_delete_held(std::move(vm),
+            binding, settlement, issued, expires, signature, error) != 0)
+    {
+        att.resp_msg = error;
+        return Request::ACTION;
+    }
+    return Request::SUCCESS;
+}
+
 Request::ErrorCode VirtualMachineAPI::recover(int vid,
                                               int op,
                                               RequestAttributes& att)
@@ -3556,6 +3803,26 @@ Request::ErrorCode VirtualMachineAPI::recover(int vid,
     }
 
     if (!one_drs_shared_security::recovery_allowed(*vm, op, att.resp_msg)) return Request::ACTION;
+
+    if (native_launch_pending(vm.get()) && op != 2)
+    {
+        att.resp_msg = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return Request::ACTION;
+    }
+
+    // Observation of an unresolved protected DEPLOY uses the existing
+    // same-instance driver ticket. It cannot retire a ticket or free a plan.
+    if (native_launch_pending(vm.get()))
+    {
+        if (!one_drs_driver::launch_observation_allowed(vm.get()))
+        {
+            att.resp_msg = "Original launch ticket is unavailable for observation";
+            return Request::ACTION;
+        }
+        auto dm = Nebula::instance().get_dm();
+        return dm->retry(std::move(vm), att, att.resp_msg) == 0 ?
+            Request::SUCCESS : Request::ACTION;
+    }
 
     if (!one_drs_driver::manual_recovery(vm.get(), vmpool, att.resp_msg))
     {
@@ -3951,13 +4218,20 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
                                              int backup_ds_id,
                                              bool reset,
                                              int bj_id,
-                                             RequestAttributes& att)
+                                             RequestAttributes& att,
+                                             const std::string& confidential_expected)
 {
     att.set_auth_op(VMActions::BACKUP_ACTION);
     if (auto authorization = basic_authorization(vid, att); authorization != Request::SUCCESS) return authorization;
     if (auto enrolled = vmpool->get_ro(vid))
         if (!one_drs_shared_security::action_allowed(*enrolled, "backup", att.resp_msg)) return Request::ACTION;
 
+    if (!confidential_expected.empty() &&
+        (!att.is_oneadmin() || !reset || bj_id != -1 || confidential_expected.size() > 128))
+    {
+        att.resp_msg = "Protected disk-only backup requires explicit native owner admission";
+        return Request::AUTHORIZATION;
+    }
 
     Nebula&        nd = Nebula::instance();
     DatastorePool* dspool = nd.get_dspool();
@@ -4042,6 +4316,11 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
 
     if ( auto ds = dspool->get_ro(backup_ds_id) )
     {
+        if (!confidential_expected.empty() && ds->get_ds_mad() != "rsync")
+        {
+            att.resp_msg = "Protected FULL archive requires the original retained rsync Backup format";
+            return Request::ACTION;
+        }
         if (ds->get_type() != Datastore::BACKUP_DS)
         {
             att.resp_msg = "Datastore needs to be of type BACKUP";
@@ -4110,7 +4389,7 @@ Request::ErrorCode VirtualMachineAPI::backup(int vid,
     // ------------------------------------------------------------------------
     auto dm = nd.get_dm();
 
-    if (dm->backup(vid, backup_ds_id, reset, att, att.resp_msg) < 0)
+    if (dm->backup(vid, backup_ds_id, reset, att, att.resp_msg, confidential_expected) < 0)
     {
         quota_rollback(&quota_tmpl, Quotas::DATASTORE, att_quota);
 
@@ -4306,6 +4585,12 @@ Request::ErrorCode VirtualMachineAPI::pci_attach(int vid,
 
     if (auto vm = pool->get_ro<VirtualMachine>(vid))
     {
+        if (!native_vm_allows_pci_change(vm.get(), pci))
+        {
+            att.resp_msg = "PCI replacement is not qualified for this encryption or accelerator configuration";
+            return Request::ACTION;
+        }
+
         vm->get_permissions(vm_perms);
 
         if (vm->hasHistory())
@@ -4702,12 +4987,12 @@ bool VirtualMachineAPI::check_host(int hid,
         return false;
     }
 
-    if ( enforce )
+    if ( enforce || memory_encryption::requires_protection(sr.encryption_profile) )
     {
         test = host->test_capacity(sr, capacity_error, enforce);
     }
 
-    if (enforce && !test)
+    if (!test)
     {
         ostringstream oss;
 
@@ -4777,6 +5062,8 @@ Request::ErrorCode VirtualMachineAPI::vmgroup_add(int vid,
         att.resp_msg = "VMGroup membership cannot change during checked migration admission";
         return Request::ACTION;
     }
+    if (accelerator_admission::restricted_lifecycle(*vm, "VM group placement", att.resp_msg))
+        return Request::ACTION;
 
     // Check the VM is not a member of VM Group
     if ( vm->get_template_attribute("VMGROUP") != nullptr )

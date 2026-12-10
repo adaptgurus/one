@@ -18,6 +18,10 @@
 #define VIRTUAL_MACHINE_MANAGER_H_
 
 #include "VirtualMachineManagerDriver.h"
+
+namespace confidential_network { struct AttachGrant; }
+
+namespace confidential_destruction { struct ActiveTerminationGrant; }
 #include "DriverManager.h"
 #include "Listener.h"
 
@@ -386,7 +390,7 @@ private:
             const std::string& tmpl,
             int ds_id,
             int sgid = -1,
-            int nicid = -1);
+            int nicid = -1, bool reconcile_launch = false);
 
 public:
     /**
@@ -395,6 +399,9 @@ public:
      *    @param vid the id of the VM to be deployed.
      */
     void trigger_deploy(int vid);
+
+    // Read the original protected launch receipt; never redeploy.
+    void trigger_reconcile_launch(int vid);
 
     /**
      *  Function to stop a running VM and generate a checkpoint file. This
@@ -407,7 +414,7 @@ public:
      *  Shutdowns a VM when a SHUTDOWN action is received.
      *    @param vid the id of the VM.
      */
-    void trigger_shutdown(int vid);
+    void trigger_shutdown(int vid, const confidential_destruction::ActiveTerminationGrant* grant = nullptr);
 
     /**
      *  Cancels a VM when a CANCEL action is received.
@@ -479,7 +486,7 @@ public:
      * attribute ATTACH = YES
      *    @param vid the id of the VM.
      */
-    void trigger_attach_nic(int vid);
+    void trigger_attach_nic(int vid, const confidential_network::AttachGrant* grant = nullptr);
 
     /**
      * Detaches a NIC from a VM. The VM must have a NIC with the

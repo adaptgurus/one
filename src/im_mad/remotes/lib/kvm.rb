@@ -26,6 +26,7 @@ require 'csv'
 
 require_relative 'process_list'
 require_relative 'domain'
+require_relative 'memory_encryption_capabilities'
 
 ENV['LANG'] = 'C'
 ENV['LC_ALL'] = 'C'
@@ -190,7 +191,7 @@ class Domain < BaseDomain
 
         @vm[:deploy_id] = hash['UUID']
 
-        m = @vm[:name].match(/^one-(\d*)$/)
+        m = @vm[:name].match(/\Aone-(\d+)\z/)
 
         if m
             @vm[:id] = m[1]
@@ -223,8 +224,15 @@ class Domain < BaseDomain
         @vm[:state]  = state
         @vm[:reason] = reason
 
-        # Get VM virsh dumpxml ONE metadata
+        # Get current VM configuration and native metadata. Only the
+        # live read may classify an ordinary legacy reservation.
+        @vm[:memory_observation_at] = Time.now.to_i
+        @vm[:memory_observation] = 'UNKNOWN'
         xml, _e, s = KVM.virsh(:dumpxml, @name)
+        if s.success? && @vm[:state] == 'RUNNING' &&
+                MemoryEncryptionCapabilities.ordinary_live_domain(xml, @vm[:name], @vm[:uuid])
+            @vm[:memory_observation] = 'ORDINARY'
+        end
 
         begin
             dkeys = [:system_datastore, :pci_devices]
@@ -251,6 +259,11 @@ class Domain < BaseDomain
         return '' if s.exitstatus != 0
 
         doc = REXML::Document.new(xml)
+
+        # A wild encrypted domain cannot be faithfully represented by the
+        # ordinary import template below. Retain inventory, but never offer
+        # a generated plaintext import template for it.
+        return '' unless MemoryEncryptionCapabilities.ordinary_live_domain(xml, @vm[:name], @vm[:uuid])
 
         name = REXML::XPath.first(doc, '/domain/name').text
         uuid = REXML::XPath.first(doc, '/domain/uuid').text
@@ -762,11 +775,18 @@ module DomainList
             mon_s = ''
 
             @vms.each do |_uuid, vm|
-                next if vm[:id] != -1 || vm[:template].empty?
+                next if vm[:id] != -1
 
-                mon_s << "VM = [ID=\"#{vm[:id]}\", DEPLOY_ID=\"#{vm[:deploy_id]}\","
-                mon_s << " VM_NAME=\"#{vm.name}\","
-                mon_s << " IMPORT_TEMPLATE=\"#{vm[:template]}\"]\n"
+                uuid = vm[:deploy_id].to_s
+                next unless uuid.match?(/\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/)
+
+                name = vm.name.to_s
+                name = uuid unless name.match?(/\A[A-Za-z0-9_.:-]+\z/)
+                mon_s << "VM = [ID=\"-1\", DEPLOY_ID=\"#{uuid}\", VM_NAME=\"#{name}\""
+                unless vm[:template].to_s.empty?
+                    mon_s << ", IMPORT_TEMPLATE=\"#{vm[:template]}\""
+                end
+                mon_s << "]\n"
             end
 
             mon_s

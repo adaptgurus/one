@@ -26,6 +26,7 @@
 
 class AuthRequest;
 class Snapshots;
+namespace confidential_dependent { struct RecoveryConsumer; }
 
 
 /**
@@ -198,7 +199,8 @@ public:
                      int&               image_id,
                      Snapshots **       snaps,
                      bool               attach,
-                     std::string&       error_str);
+                     std::string&       error_str,
+                     const confidential_dependent::RecoveryConsumer* recovery=nullptr);
     /**
      *  Generates a DISK attribute for VM templates using the Image metadata
      *

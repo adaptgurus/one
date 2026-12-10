@@ -44,7 +44,8 @@ public:
                                           const std::string& str_uattrs,
                                           Template* extra_tmpl,
                                           int& vid,
-                                          RequestAttributes& att);
+                                          RequestAttributes& att,
+                                          bool gpu_route = false);
 
 protected:
     /* API calls */
@@ -54,7 +55,12 @@ protected:
                                    std::string extra_tmpl,
                                    bool persistent,
                                    int& vid,
-                                   RequestAttributes& att);
+                                   RequestAttributes& att,
+                                   bool gpu_route = false);
+
+    Request::ErrorCode confidential_destroy(int oid, const std::string& binding,
+        const std::string& settlement, const std::string& issued,
+        const std::string& expires, const std::string& signature, RequestAttributes& att);
 
     Request::ErrorCode clone(int source_id,
                              const std::string& name,

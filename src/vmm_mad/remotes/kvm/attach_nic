@@ -1,4 +1,78 @@
 #!/usr/bin/env ruby
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
+
+# Independently authorized protected recovery uses a finite native virtio
+# TAP profile. Do not run the ordinary shell-generated NIC/context path.
+if ENV['LAYERSENTRY_CCV1_NIC_CHECKED'] == '1'
+    require 'open3'
+    require 'rexml/document'
+    require 'tempfile'
+    begin
+        raise unless ENV['LAYERSENTRY_CCV1_REMOTE_CHECKED'] == '2' && ARGV.length == 7
+        uuid, name, mac, target, marker, id, _host = ARGV
+        raise unless uuid.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/) &&
+            id.match?(/\A(?:0|[1-9][0-9]*)\z/) && name == "one-#{id}" && marker == 'CCV1' &&
+            mac.match?(/\A(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\z/) &&
+            target.match?(/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\z/)
+        raw = STDIN.read(4_194_305)
+        raise if raw.bytesize > 4_194_304 || raw.include?('<!DOCTYPE')
+        record = REXML::Document.new(raw)
+        vm = record.elements['/VM'] || record.elements['/*/VM']
+        raise unless vm && vm.elements['ID']&.text == id &&
+            vm.elements['DEPLOY_ID']&.text == uuid &&
+            vm.elements['LCM_STATE']&.text == '25' &&
+            vm.elements['CONFIDENTIAL_NATIVE_ACTION']&.text == '2:ATTACH_NIC:PENDING'
+        nics = vm.get_elements('TEMPLATE/NIC')
+        raise unless nics.length == 1 && nics.first.elements['MAC']&.text == mac &&
+            nics.first.elements['TARGET']&.text == target &&
+            nics.first.elements['VN_MAD']&.text == 'layersentry_ovn' &&
+            nics.first.elements['BRIDGE']&.text == 'br-int' &&
+            nics.first.elements['BRIDGE_TYPE']&.text == 'openvswitch' &&
+            nics.first.elements['MODEL']&.text == 'virtio' &&
+            nics.first.elements['ATTACH']&.text == 'YES'
+        virsh = lambda do |*args|
+            out, _err, status = Open3.capture3({'LANG'=>'C','LC_ALL'=>'C'},
+                '/usr/bin/timeout','30s','/usr/bin/virsh','--connect','qemu:///system',*args)
+            raise unless status.success? && out.bytesize <= 4_194_304
+            out
+        end
+        domain = lambda do
+            raise unless virsh.call('domstate',uuid).strip == 'running'
+            data = virsh.call('dumpxml',uuid)
+            raise if data.include?('<!DOCTYPE')
+            d = REXML::Document.new(data).root
+            policy = d.elements['launchSecurity/policy']&.text
+            raise unless d.name == 'domain' && d.elements['name']&.text == name &&
+                d.elements['uuid']&.text == uuid && d.elements['launchSecurity']&.attributes&.[]('type') == 'sev' &&
+                policy && [11,15].include?(Integer(policy)) &&
+                d.get_elements('devices/hostdev').empty?
+            d
+        end
+        raise unless domain.call.get_elements('devices/interface').empty?
+        Tempfile.create('ls-confidential-nic') do |file|
+            file.chmod(0600)
+            file.write("<interface type='bridge'><mac address='#{mac}'/><source bridge='br-int'/><virtualport type='openvswitch'/><target dev='#{target}'/><model type='virtio'/></interface>")
+            file.flush
+            file.fsync
+            virsh.call('attach-device',uuid,file.path,'--live')
+        end
+        interfaces = domain.call.get_elements('devices/interface')
+        raise unless interfaces.length == 1
+        n = interfaces.first
+        raise unless n.attributes['type'] == 'bridge' && n.elements['mac']&.attributes&.[]('address') == mac &&
+            n.elements['source']&.attributes&.[]('bridge') == 'br-int' &&
+            n.elements['target']&.attributes&.[]('dev') == target &&
+            n.elements['model']&.attributes&.[]('type') == 'virtio' &&
+            n.elements['virtualport']&.attributes&.[]('type') == 'openvswitch' &&
+            n.elements['virtualport/parameters']&.attributes&.[]('interfaceid').to_s.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/)
+        puts 'CCV1_NIC_ATTACHED'
+        exit 0
+    rescue StandardError
+        warn 'Protected NIC attachment requires original reconciliation'
+        exit 1
+    end
+end
+
 
 # -------------------------------------------------------------------------- #
 # Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #

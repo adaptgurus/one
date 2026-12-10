@@ -16,6 +16,9 @@ class NativeUnknownReschedule(unittest.TestCase):
         p=OptimizerParser.__new__(OptimizerParser)
         p.mode='PLACE';p.config={'DIFFERENT_VNETS':True,'PREDICTIVE':0}
         p._curr_alloc={4:2};p._used_shared_dstores={4:102};p._used_local_dstores={}
+        p._confidential_profiles={4:"STANDARD"}
+        p._confidential_capacity={}
+        p._confidential_restricted=set()
         p._system_shared_dstore_attrs={102:{'TYPE':'SYSTEM_DS','SHARED':'YES','TM_MAD':'SHARED'}}
         h=N(oid=4,seq=5,hid=2,ds_id=102,etime=0,tm_mad='shared')
         v=N(id=4,state=3,lcm_state=16,resched=1,history_records=N(history=[h]),
@@ -38,6 +41,13 @@ class NativeUnknownReschedule(unittest.TestCase):
         self.assertEqual(result.host_ids,{0,1,3})
         self.assertEqual(result.memory,1024)
         self.assertEqual((v.state,v.lcm_state,v.resched),(3,16,1))
+
+    def test_confidential_recovery_is_not_granted_by_ordinary_fencing(self):
+        p,v,r,h=self.fixture()
+        p._confidential_profiles={4:"SEV"}
+        p._confidential_restricted={4}
+        with self.assertRaisesRegex(ValueError,"not qualified for protected workload"):
+            self.parse(p)
 
     def test_direct_unknown_mapping_still_rejected(self):
         with self.assertRaises(ValueError):OptimizerParser._map_vm_state(3,16)

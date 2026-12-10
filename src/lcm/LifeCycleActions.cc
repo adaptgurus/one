@@ -24,6 +24,7 @@
 #include "ImagePool.h"
 #include "SecurityGroupPool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "Request.h"
 #include "PlanManager.h"
@@ -33,6 +34,8 @@
 #include "OneDRSNativeContext.h"
 #include "OneDRSFencedRecovery.h"
 #include "OneDRSSharedSecurity.h"
+#include "MemoryEncryptionProfile.h"
+#include "ConfidentialActiveTermination.h"
 
 using namespace std;
 
@@ -94,6 +97,15 @@ void LifeCycleManager::trigger_deploy(int vid, int admission_sequence)
         if (admission_sequence >= 0 && vm->history_sequence() != admission_sequence)
         {
             vm->log("LCM", Log::INFO, "Ignoring a superseded native admission event");
+            return;
+        }
+
+        if (native_launch_pending(vm.get()) ||
+            (vm->hasPreviousHistory() &&
+             vm->get_previous_action()==VMActions::STOP_ACTION &&
+             !native_vm_allows_memory_transfer(vm.get())))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified checkpoint deployment denied");
             return;
         }
 
@@ -174,7 +186,9 @@ void LifeCycleManager::trigger_deploy(int vid, int admission_sequence)
             }
             if (rc != 0)
             {
-                // Missing host or refused enforced admission: no TM/VMM request.
+                // Host disappeared, capacity is exhausted, or durable
+                // reservation failed. Do not start a VM without admission.
+                vm->log("LCM", Log::ERROR, "Host capacity reservation failed");
                 trigger_prolog_failure(vid);
             }
             else
@@ -211,6 +225,13 @@ void LifeCycleManager::trigger_suspend(int vid, const RequestAttributes& ra)
         if (vm->capacity_admission_pending())
         {
             vm->log("LCM", Log::ERROR, "Refusing VM action during native capacity admission");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             reject_native_plan_action(vm, plan_action);
             return;
         }
@@ -264,6 +285,13 @@ void LifeCycleManager::trigger_stop(int vid, const RequestAttributes& ra)
         if (vm->capacity_admission_pending())
         {
             vm->log("LCM", Log::ERROR, "Refusing VM action during native capacity admission");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             reject_native_plan_action(vm, plan_action);
             return;
         }
@@ -758,6 +786,12 @@ void LifeCycleManager::trigger_migrate(int vid, const RequestAttributes& ra,
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
+            return;
+        }
+
         if (vm->get_state()     == VirtualMachine::ACTIVE &&
             (vm->get_lcm_state() == VirtualMachine::RUNNING ||
              vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING))
@@ -1032,6 +1066,12 @@ void LifeCycleManager::trigger_live_migrate(int vid, const RequestAttributes& ra
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
+            return;
+        }
+
         if (vm->get_state()     == VirtualMachine::ACTIVE &&
             (vm->get_lcm_state() == VirtualMachine::RUNNING ||
              vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING))
@@ -1130,6 +1170,38 @@ void LifeCycleManager::trigger_live_migrate(int vid, const RequestAttributes& ra
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+// The owner RPC only acknowledges queue admission. Verify the signed
+// original native identity again under the VM lock at the effect boundary.
+void LifeCycleManager::trigger_confidential_termination(int vid,
+        const RequestAttributes& ra,
+        const confidential_destruction::ActiveTerminationGrant& grant)
+{
+    const int uid = ra.uid, gid = ra.gid, req_id = ra.req_id;
+    trigger([this, vid, uid, gid, req_id, grant]
+    {
+        auto vm = vmpool->get(vid);
+        if (!vm || uid != 0 || !confidential_destruction::verify_active(*vm, grant))
+            return;
+
+        // Persist the native terminal transition before submitting the
+        // existing protected shutdown action. The VMM records its own
+        // generation and verifies actual domain absence before cleanup.
+        // A lost DB outcome remains quarantined; never send another effect.
+        vm->set_state(VirtualMachine::SHUTDOWN);
+        vm->set_action(VMActions::TERMINATE_ACTION, uid, gid, req_id);
+        vm->set_resched(false);
+        if (vmpool->update_history(vm.get()) != 0 || vmpool->update(vm.get()) != 0)
+        {
+            vm->log("LCM", Log::ERROR, "Protected terminal intent persistence unresolved");
+            return;
+        }
+        vmm->trigger_shutdown(vid, &grant);
+    });
+}
+
+/* -------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------- */
+
 void LifeCycleManager::trigger_shutdown(int vid, bool hard,
                                         const RequestAttributes& ra)
 {
@@ -1155,6 +1227,20 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
             return;
         }
 
+        if (vm->has_confidential_recovery_marker())
+        {
+            vm->log("LCM", Log::ERROR, "Protected recovery shutdown requires independent terminal custody");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+        {
+            vm->log("LCM", Log::ERROR, "Original protected native action requires reconciliation");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
         int uid = vm->get_uid();
         int gid = vm->get_gid();
 
@@ -1173,7 +1259,8 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
 
         auto lcm_state = vm->get_lcm_state();
 
-        if (hard && (vm->get_state() == VirtualMachine::ACTIVE &&
+        if (hard && !memory_encryption::requires_protection(*vm) &&
+                    (vm->get_state() == VirtualMachine::ACTIVE &&
                      lcm_state == VirtualMachine::SHUTDOWN))
         {
             if (!plan_action.generation.empty())
@@ -1222,6 +1309,22 @@ void LifeCycleManager::trigger_shutdown(int vid, bool hard,
         else if (vm->get_state() == VirtualMachine::SUSPENDED ||
                  vm->get_state() == VirtualMachine::POWEROFF)
         {
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // Revalidate physical absence on the original host before
+                // storage cleanup and host reservation release.
+                vm->set_state(VirtualMachine::ACTIVE);
+                vm->set_state(VirtualMachine::SHUTDOWN);
+                vm->set_action(VMActions::TERMINATE_ACTION, uid, gid, req_id);
+                vm->set_resched(false);
+                vmpool->update_history(vm.get());
+                vmpool->update(vm.get());
+                vm.reset();
+                Quotas::vm_add(uid, gid, &quota_tmpl);
+                vmm->trigger_shutdown(vid);
+                return;
+            }
+
             vm->set_state(VirtualMachine::ACTIVE);
             vm->set_state(VirtualMachine::EPILOG);
 
@@ -1294,9 +1397,17 @@ void LifeCycleManager::trigger_undeploy(int vid, bool hard,
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+        {
+            vm->log("LCM", Log::ERROR, "Original protected native action requires reconciliation");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
         auto lcm_state = vm->get_lcm_state();
 
-        if (hard && (vm->get_state() == VirtualMachine::ACTIVE &&
+        if (hard && !memory_encryption::requires_protection(*vm) &&
+                    (vm->get_state() == VirtualMachine::ACTIVE &&
                      lcm_state == VirtualMachine::SHUTDOWN_UNDEPLOY))
         {
             if (!plan_action.generation.empty())
@@ -1359,6 +1470,22 @@ void LifeCycleManager::trigger_undeploy(int vid, bool hard,
             vm->get_template_attribute("CPU", cpu);
 
             vm->get_quota_template(quota_tmpl, false, true);
+
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // Same-site cold undeploy is a positive path to retire the
+                // original reservation and return to native placement.
+                vm->set_state(VirtualMachine::ACTIVE);
+                vm->set_state(VirtualMachine::SHUTDOWN_UNDEPLOY);
+                vm->set_action(VMActions::UNDEPLOY_ACTION, uid, gid, req_id);
+                vm->set_resched(false);
+                vmpool->update_history(vm.get());
+                vmpool->update(vm.get());
+                vm.reset();
+                Quotas::vm_add(quota_uid, quota_gid, &quota_tmpl);
+                vmm->trigger_shutdown(vid);
+                return;
+            }
 
             vm->set_state(VirtualMachine::ACTIVE);
             vm->set_state(VirtualMachine::EPILOG_UNDEPLOY);
@@ -1430,9 +1557,17 @@ void LifeCycleManager::trigger_poweroff(int vid, bool hard,
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+        {
+            vm->log("LCM", Log::ERROR, "Original protected native action requires reconciliation");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
         auto lcm_state = vm->get_lcm_state();
 
-        if (hard && (vm->get_state() == VirtualMachine::ACTIVE &&
+        if (hard && !memory_encryption::requires_protection(*vm) &&
+                    (vm->get_state() == VirtualMachine::ACTIVE &&
                      lcm_state == VirtualMachine::SHUTDOWN_POWEROFF))
         {
             if (!plan_action.generation.empty())
@@ -1513,6 +1648,13 @@ void LifeCycleManager::trigger_restore(int vid, const RequestAttributes& ra)
             return;
         }
 
+        if (!native_vm_allows_memory_transfer(vm.get()))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
         if (vm->get_state() == VirtualMachine::SUSPENDED)
         {
             time_t the_time = time(0);
@@ -1574,6 +1716,36 @@ void LifeCycleManager::trigger_restart(int vid, const RequestAttributes& ra)
         if (vm->capacity_admission_pending())
         {
             vm->log("LCM", Log::ERROR, "Refusing VM action during native capacity admission");
+            reject_native_plan_action(vm, plan_action);
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            std::string error;
+            auto profile = memory_encryption::from_vm(*vm);
+            if (profile == memory_encryption::Profile::INVALID || vm->confidential_action_pending() ||
+                vm->get_state() != VirtualMachine::POWEROFF || !vm->hasHistory())
+            {
+                vm->log("LCM", Log::ERROR, "Unresolved protected restart rejected at effect boundary");
+                reject_native_plan_action(vm, plan_action);
+            return;
+            }
+            auto host = hpool->get_ro(vm->get_hid());
+            if (!host || !host->test_encryption_capacity(profile, vid, error, true))
+            {
+                vm->log("LCM", Log::ERROR, "Protected restart lacks its durable host reservation");
+                reject_native_plan_action(vm, plan_action);
+            return;
+            }
+        }
+
+        if (native_launch_pending(vm.get()) ||
+            (vm->get_state() == VirtualMachine::ACTIVE &&
+             vm->get_lcm_state() == VirtualMachine::UNKNOWN &&
+             !native_vm_allows_memory_transfer(vm.get())))
+        {
+            vm->log("LCM", Log::ERROR, "Unqualified encryption or accelerator lifecycle operation denied");
             reject_native_plan_action(vm, plan_action);
             return;
         }
@@ -1646,6 +1818,12 @@ void LifeCycleManager::trigger_delete(int vid, const RequestAttributes& ra)
             {
                 vm->log("LCM", Log::ERROR, "clean_action, VM in a wrong state.");
 
+                return;
+            }
+
+            if (memory_encryption::requires_protection(*vm))
+            {
+                vm->log("LCM", Log::ERROR, "Protected cleanup requires verified termination");
                 return;
             }
 
@@ -1793,6 +1971,11 @@ void LifeCycleManager::clean_up_vm(VirtualMachine * vm, bool dispose,
 
     VirtualMachine::VmState state = vm->get_state();
     VirtualMachine::LcmState lcmstate = vm->get_lcm_state();
+    if (lcmstate == VirtualMachine::CHECKED_MIGRATE_PENDING)
+    {
+        vm->log("LCM", Log::ERROR, "Checked migration admission cannot be cleaned up as an ordinary VM");
+        return;
+    }
     int vid   = vm->get_oid();
 
     if (dispose)
@@ -1847,6 +2030,8 @@ void LifeCycleManager::clean_up_vm(VirtualMachine * vm, bool dispose,
     }
     else switch (lcmstate)
         {
+            case VirtualMachine::CHECKED_MIGRATE_PENDING:
+                return; // Guarded before any cleanup, capacity or quota write.
             case VirtualMachine::PROLOG:
             case VirtualMachine::PROLOG_RESUME:
             case VirtualMachine::PROLOG_RESUME_FAILURE:
@@ -2092,7 +2277,19 @@ void LifeCycleManager::recover(VirtualMachine * vm, bool success,
         return;
     }
 
+    if (native_launch_pending(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Protected launch outcome unresolved; recovery/retry blocked.");
+        return;
+    }
+
     string action;
+    if (native_vm_has_unqualified_memory_recovery(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Unqualified checkpoint or migration recovery denied");
+        return;
+    }
+
     int vim = vm->get_oid();
 
     switch (vm->get_lcm_state())
@@ -2390,10 +2587,24 @@ void LifeCycleManager::recover(VirtualMachine * vm, bool success,
 
 void LifeCycleManager::retry(VirtualMachine * vm)
 {
-    if (vm->driver_request_pending() || vm->checked_capacity_pending() ||
+    if ((vm->driver_request_pending() && !native_launch_pending(vm)) || vm->checked_capacity_pending() ||
         vm->get_lcm_state() == VirtualMachine::CHECKED_MIGRATE_PENDING)
     {
         vm->log("LCM", Log::WARNING, "Retry cannot supersede unresolved native admission or driver custody");
+        return;
+    }
+
+    if (native_launch_pending(vm))
+    {
+        // Reconcile only the original attempt. The VMM callback independently
+        // validates the current state and exact durable receipt.
+        vmm->trigger_reconcile_launch(vm->get_oid());
+        return;
+    }
+
+    if (native_vm_has_unqualified_memory_recovery(vm))
+    {
+        vm->log("LCM", Log::ERROR, "Unqualified checkpoint or migration recovery denied");
         return;
     }
 

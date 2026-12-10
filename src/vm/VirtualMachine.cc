@@ -17,6 +17,11 @@
 #include "OneDRSSharedSecurity.h"
 #include "HostPool.h"
 #include "VirtualMachine.h"
+#include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
+#include "ConfidentialDependentDestruction.h"
+#include "NativeVMMemoryPolicy.h"
+#include "NativeGPUCreateJournal.h"
 #include "VirtualMachineManager.h"
 #include "VirtualNetworkPool.h"
 #include "VMGroupPool.h"
@@ -648,6 +653,7 @@ int VirtualMachine::bootstrap(SqlDB * db)
     ostringstream oss_monit(one_db::vm_monitor_db_bootstrap);
     ostringstream oss_hist(one_db::history_db_bootstrap);
     ostringstream oss_showback(one_db::vm_showback_db_bootstrap);
+    ostringstream oss_gpu_create(native_gpu_create_schema);
 
     ostringstream oss_index("CREATE INDEX state_oid_idx on vm_pool (state, oid);");
 
@@ -657,6 +663,7 @@ int VirtualMachine::bootstrap(SqlDB * db)
     rc += db->exec_local_wr(oss_monit);
     rc += db->exec_local_wr(oss_hist);
     rc += db->exec_local_wr(oss_showback);
+    rc += db->exec_local_wr(oss_gpu_create);
 
     return rc;
 };
@@ -897,6 +904,7 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     string prefix;
 
     string value;
+    string gpu_create_id;
     long int ivalue;
     long int memory;
     float fvalue;
@@ -909,6 +917,17 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
 
     //Decrypt attributes before parsing them
     decrypt();
+
+    // The final optional GPU precondition is consumed into the native
+    // internal template, not trusted from an arbitrary USER_TEMPLATE.
+    // A legacy core that ignores it cannot produce this native receipt.
+    if (!accelerator_admission::validate(*user_obj_template, get_gid(),
+            state == HOLD, error_str) ||
+        parse_vector_attribute(accelerator_admission::FIELD,
+            {"VERSION", "MODE", "TEMPLATE_ID", "GROUP_ID"}, error_str) != 0)
+    {
+        return -1;
+    }
 
     // ------------------------------------------------------------------------
     // Set a name if the VM has not got one and VM_ID
@@ -948,6 +967,43 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     }
 
     this->name = name;
+
+    // These attributes are native-owned after allocation. The incoming
+    // create ID is a correlation request, not authorization. Do not copy a
+    // caller's claimed release seal into native TEMPLATE.
+    {
+        std::vector<const SingleAttribute*> ids, seals;
+        std::vector<const VectorAttribute*> id_vectors, seal_vectors;
+        const auto* user = static_cast<const Template*>(user_obj_template.get());
+        user->get("LS_V7_GPU_CREATE_ID", ids);
+        user->get("LS_V7_GPU_CREATE_ID", id_vectors);
+        user->get("LS_V7_GPU_RELEASE_SEAL", seals);
+        user->get("LS_V7_GPU_RELEASE_SEAL", seal_vectors);
+        if (!seals.empty() || !seal_vectors.empty() || !id_vectors.empty() ||
+            ids.size() > 1)
+        {
+            error_str = "Ambiguous native GPU creation metadata";
+            goto error_common;
+        }
+        if (!ids.empty())
+        {
+            gpu_create_id = ids.front()->value();
+            if (state != VirtualMachine::HOLD || !native_gpu_hex(gpu_create_id, 32))
+            {
+                error_str = "Native GPU creation requires an exact held allocation";
+                goto error_common;
+            }
+            std::string request_hash;
+            if (!native_vm_exact_scalar(this, "LS_V7_GPU_REQUEST_HASH", request_hash) ||
+                !native_gpu_hex(request_hash,64))
+            {
+                error_str = "Native GPU allocation has no durable create request binding";
+                goto error_common;
+            }
+            user_obj_template->erase("LS_V7_GPU_CREATE_ID");
+            obj_template->add("LS_V7_GPU_CREATE_ID", gpu_create_id);
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Move known attributes that doesn't need additional procesing to template
@@ -1247,6 +1303,13 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
     // Get and set DEPLOY_ID for imported VMs
     // -------------------------------------------------------------------------
     user_obj_template->get("DEPLOY_ID", value);
+
+    if (!value.empty() &&
+        memory_encryption::lifecycle_unqualified(*this, "import", error_str))
+    {
+        // Disk and network reservations have already been acquired.
+        goto error_rollback;
+    }
     user_obj_template->erase("DEPLOY_ID");
 
     if (!value.empty())
@@ -1262,6 +1325,17 @@ int VirtualMachine::insert(SqlDB * db, string& error_str)
             obj_template->add("IMPORTED", "YES");
             deploy_id = value;
         }
+    }
+
+    if (!gpu_create_id.empty())
+    {
+        const auto seal = native_gpu_current_seal(this);
+        if (seal.empty())
+        {
+            error_str = "Native GPU allocation has an unqualified portable PCI configuration";
+            goto error_rollback;
+        }
+        obj_template->add("LS_V7_GPU_RELEASE_SEAL", seal);
     }
 
     // ------------------------------------------------------------------------
@@ -1827,31 +1901,23 @@ int VirtualMachine::automatic_requirements(set<int>& cluster_ids,
         }
     }
 
-    const VectorAttribute * memory_encryption = obj_template->get("MEMORY_ENCRYPTION");
-
-    if (memory_encryption != nullptr)
+    if (native_vm_memory_mode(this) == MemoryEncryptionMode::INVALID)
     {
-        std::string type = memory_encryption->vector_value("TYPE");
+        error_str = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
+    }
 
-        if (!type.empty())
-        {
-            std::string requirement;
-
-            if (type == "SEV")
-            {
-                requirement = "SEV*";
-            }
-            else if (type == "SEV-ES")
-            {
-                requirement = "SEV-*";
-            }
-            else // SEV-SNP, TDX
-            {
-                requirement = type;
-            }
-
-            oss << " & (MEMORY_ENCRYPTION = \"" << requirement << "\")";
-        }
+    const auto encryption = memory_encryption::from_vm(*this);
+    const char* capability = memory_encryption::capability_field(encryption);
+    if (capability)
+    {
+        // The selected host is revalidated for freshness at the actual
+        // deployment boundary; no inference from a highest-mode label.
+        oss << " & (" << capability << " = \"YES\")";
+    }
+    else if (encryption == memory_encryption::Profile::INVALID)
+    {
+        oss << " & (ID = -1)";
     }
 
     obj_template->add("AUTOMATIC_REQUIREMENTS", oss.str());
@@ -2287,6 +2353,9 @@ bool VirtualMachine::checked_migration_supported(int target_hid, int target_cid,
 void VirtualMachine::get_capacity(HostShareCapacity& sr) const
 {
     sr.set(oid, *obj_template);
+    sr.confidential_recovery=has_confidential_recovery_marker();
+    if (sr.confidential_recovery)
+        confidential_recovery_start_binding(sr.confidential_recovery_binding);
 }
 
 void VirtualMachine::get_previous_capacity(HostShareCapacity& sr, Template &tmpl) const
@@ -2320,6 +2389,9 @@ void VirtualMachine::get_previous_capacity(HostShareCapacity& sr, Template &tmpl
     }
 
     sr.set(oid, tmpl);
+    sr.confidential_recovery=has_confidential_recovery_marker();
+    if (sr.confidential_recovery)
+        confidential_recovery_start_binding(sr.confidential_recovery_binding);
 
     ObjectXML::free_nodes(content);
 
@@ -2727,8 +2799,15 @@ string& VirtualMachine::to_xml_extended(string& xml, int n_history, bool sa) con
         << "<RESCHED>"   << resched   << "</RESCHED>"
         << "<STIME>"     << stime     << "</STIME>"
         << "<ETIME>"     << etime     << "</ETIME>"
-        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>"
-        << lock_db_to_xml(lock_str)
+        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>";
+    if (memory_encryption::requires_protection(*this) || confidential_action.pending())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION>" << confidential_action.encode()
+            << "</CONFIDENTIAL_NATIVE_ACTION>";
+    if (!confidential_action.encode_placement().empty())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>"
+            << confidential_action.encode_placement()
+            << "</CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>";
+    oss << lock_db_to_xml(lock_str)
         << monitoring.to_xml()
         << _sched_actions.to_xml(tmp_xml)
         << obj_template->to_xml(template_xml, sas_xml)
@@ -2866,7 +2945,20 @@ string& VirtualMachine::to_xml_short(string& xml)
         << "<RESCHED>"   << resched   << "</RESCHED>"
         << "<STIME>"     << stime     << "</STIME>"
         << "<ETIME>"     << etime     << "</ETIME>"
-        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>";
+        << "<DEPLOY_ID>" << deploy_id << "</DEPLOY_ID>"
+        << "<CONFIDENTIAL_CONFIGURED_PROFILE>"
+        << memory_encryption::configured_name(memory_encryption::from_vm(*this))
+        << "</CONFIDENTIAL_CONFIGURED_PROFILE>";
+    // Preserve the controller-owned claim in short inventory. Publish
+    // placement only when the current history still matches the original
+    // durable action. A stale/missing placement remains unresolved in BFF.
+    if (memory_encryption::requires_protection(*this) || confidential_action.pending())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION>" << confidential_action.encode()
+            << "</CONFIDENTIAL_NATIVE_ACTION>";
+    const auto placement = confidential_launch_generation();
+    if (!placement.empty())
+        oss << "<CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>" << placement
+            << "</CONFIDENTIAL_NATIVE_ACTION_PLACEMENT>";
 
     if (locked != PoolObjectSQL::ST_NONE)
     {
@@ -2946,6 +3038,46 @@ int VirtualMachine::from_xml(const string &xml_str)
     rc += xpath<time_t>(etime, "/VM/ETIME", 0);
     rc += xpath(deploy_id, "/VM/DEPLOY_ID", "");
 
+    // Do not normalize a malformed persisted claim into an idle dispatch.
+    std::vector<xmlNodePtr> action_nodes;
+    ObjectXML::get_nodes("/VM/CONFIDENTIAL_NATIVE_ACTION", action_nodes);
+    const bool legacy_action_record = action_nodes.empty();
+    confidential_action = ConfidentialNativeAction{};
+    if (!action_nodes.empty())
+    {
+        const auto node = action_nodes.front();
+        if (action_nodes.size() != 1 || node->ns != nullptr ||
+            node->properties != nullptr || node->children == nullptr ||
+            node->children->next != nullptr || node->children->type != XML_TEXT_NODE ||
+            node->children->content == nullptr ||
+            !confidential_action.load(reinterpret_cast<const char*>(node->children->content)))
+            confidential_action.quarantine();
+    }
+    ObjectXML::free_nodes(action_nodes);
+
+    // The placement is controller-owned and stored alongside the original
+    // dispatch/receipt. Pre-upgrade pending records without it are held;
+    // never adopt a placement from the current history on a reload.
+    std::vector<xmlNodePtr> placement_nodes;
+    ObjectXML::get_nodes("/VM/CONFIDENTIAL_NATIVE_ACTION_PLACEMENT", placement_nodes);
+    if (confidential_action.pending())
+    {
+        if (placement_nodes.size() != 1)
+            confidential_action.quarantine();
+        else
+        {
+            const auto node = placement_nodes.front();
+            if (node->ns != nullptr || node->properties != nullptr ||
+                node->children == nullptr || node->children->next != nullptr ||
+                node->children->type != XML_TEXT_NODE || node->children->content == nullptr ||
+                !confidential_action.load_placement(reinterpret_cast<const char*>(node->children->content)))
+                confidential_action.quarantine();
+        }
+    }
+    else if (!placement_nodes.empty())
+        confidential_action.quarantine();
+    ObjectXML::free_nodes(placement_nodes);
+
     // Permissions
     rc += perms_from_xml();
 
@@ -2976,6 +3108,15 @@ int VirtualMachine::from_xml(const string &xml_str)
         return -1;
     }
     rc += obj_template->from_xml_node(content[0]);
+
+    // A pre-upgrade transient/UNKNOWN protected VM has no reliable original
+    // action claim. Preserve it for reconciliation, not automatic dispatch.
+    if (legacy_action_record && memory_encryption::requires_protection(*this) &&
+        state == ACTIVE && (lcm_state == UNKNOWN || lcm_state == BOOT ||
+        lcm_state == BOOT_POWEROFF || lcm_state == BOOT_UNDEPLOY ||
+        lcm_state == SHUTDOWN || lcm_state == SHUTDOWN_POWEROFF ||
+        lcm_state == SHUTDOWN_UNDEPLOY || lcm_state == HOTPLUG_NIC))
+        confidential_action.quarantine();
 
     // Bug #6996: Remove Scheduled Action from the template
     obj_template->erase("SCHED_ACTION");
@@ -3098,6 +3239,41 @@ void VirtualMachine::load_monitoring()
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+bool VirtualMachine::has_confidential_recovery_marker() const
+{
+    const auto* field = "LAYERSENTRY_CONFIDENTIAL_STAGE";
+    return (user_obj_template && accelerator_admission::present(*user_obj_template, field)) ||
+           accelerator_admission::present(accelerator_admission::NativeTemplateView<VirtualMachine>{*this}, field);
+}
+
+bool VirtualMachine::confidential_recovery_start_binding(std::string& binding) const
+{
+    // Native-generated metadata may only be read from the original user
+    // template. A second vector or a shadow native attribute is ambiguous.
+    const accelerator_admission::NativeTemplateView<VirtualMachine> native{*this};
+    const char* fields[] = {
+        "LAYERSENTRY_RECOVERY_SCOPE", "LAYERSENTRY_CONFIDENTIAL_STAGE",
+        "LAYERSENTRY_RECOVERY_REQUEST", "LAYERSENTRY_CONFIDENTIAL_TEMPLATE_RECEIPT"
+    };
+    if (!user_obj_template)
+        return false;
+    std::string result = "CCRS1";
+    for (auto field : fields)
+    {
+        std::string value;
+        if (accelerator_admission::present(native, field) ||
+            !accelerator_admission::scalar(*user_obj_template, field, value) ||
+            value.size() != 64 || value.find_first_not_of('0') == std::string::npos ||
+            !std::all_of(value.begin(), value.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }))
+            return false;
+        result += ":" + value;
+    }
+    binding = std::move(result);
+    return true;
+}
+
 int VirtualMachine::replace_template(
         const string&   tmpl_str,
         bool            keep_restricted,
@@ -3110,6 +3286,20 @@ int VirtualMachine::replace_template(
 
     if ( new_tmpl->parse_str_or_xml(tmpl_str, error) != 0 )
     {
+        return -1;
+    }
+
+    if (has_confidential_recovery_marker() ||
+        accelerator_admission::present(*new_tmpl, "LAYERSENTRY_CONFIDENTIAL_STAGE"))
+    {
+        error = "Protected recovery user metadata is immutable";
+        return -1;
+    }
+
+    if (memory_encryption::has_encryption_attribute(*new_tmpl) ||
+        accelerator_admission::present(*new_tmpl, accelerator_admission::FIELD))
+    {
+        error = "Native memory-encryption and accelerator receipts are not mutable user metadata";
         return -1;
     }
 
@@ -3163,6 +3353,20 @@ int VirtualMachine::append_template(
 
     if ( new_tmpl->parse_str_or_xml(tmpl_str, error) != 0 )
     {
+        return -1;
+    }
+
+    if (has_confidential_recovery_marker() ||
+        accelerator_admission::present(*new_tmpl, "LAYERSENTRY_CONFIDENTIAL_STAGE"))
+    {
+        error = "Protected recovery user metadata is immutable";
+        return -1;
+    }
+
+    if (memory_encryption::has_encryption_attribute(*new_tmpl) ||
+        accelerator_admission::present(*new_tmpl, accelerator_admission::FIELD))
+    {
+        error = "Native memory-encryption and accelerator receipts are not mutable user metadata";
         return -1;
     }
 
@@ -3288,6 +3492,11 @@ static void replace_vector_values(Template *old_tmpl, Template *new_tmpl,
 int VirtualMachine::updateconf(VirtualMachineTemplate* tmpl, string &err,
                                bool append)
 {
+    if (accelerator_admission::restricted_lifecycle(*this, "configuration replacement", err))
+    {
+        return -1;
+    }
+
     bool context_changed = false;
 
     switch (state)
@@ -3638,7 +3847,24 @@ int VirtualMachine::get_disk_images(string& error_str)
 
     bool is_q35 = test_machine_type({"q35", "virt"});
 
-    return disks.get_images(oid, uid, tm_mad_sys, adisks, context, is_q35, error_str);
+    confidential_dependent::RecoveryConsumer recovery;
+    const confidential_dependent::RecoveryConsumer* consumer=nullptr;
+    if (has_confidential_recovery_marker())
+    {
+        std::string binding;
+        if (!confidential_recovery_start_binding(binding) ||
+            !accelerator_admission::scalar(*user_obj_template,"LAYERSENTRY_RECOVERY_OPERATION",recovery.operation) ||
+            recovery.operation.empty() || uid<=0 || gid<0 || context || adisks.empty())
+        {
+            error_str="Original protected recovery image scope unavailable";
+            return -1;
+        }
+        recovery.scope=binding.substr(6,64);
+        recovery.uid=uid;
+        recovery.gid=gid;
+        consumer=&recovery;
+    }
+    return disks.get_images(oid, uid, tm_mad_sys, adisks, context, is_q35, error_str, consumer);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -4302,6 +4528,9 @@ int VirtualMachine::get_vmgroup(string& error)
     {
         return 0;
     }
+
+    if (memory_encryption::lifecycle_unqualified(*this, "VM group placement", error))
+        return -1;
 
     VectorAttribute * thegroup = vmgroups.begin()->release();
 

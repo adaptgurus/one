@@ -35,6 +35,20 @@ CUSTODY_REMOTE_DRIVERS = {
     "/var/lib/one/remotes/vmm/kvm/deploy",
     "/var/lib/one/remotes/vmm/kvm/cancel",
     "/var/lib/one/remotes/vmm/kvm/shutdown",
+    "/var/lib/one/remotes/vmm/kvm/attach_nic",
+    "/var/lib/one/remotes/vmm/kvm/ccv1_lifecycle",
+    "/var/lib/one/remotes/vmm/kvm/launch_receipt",
+    "/var/lib/one/remotes/im/kvm-probes.d/host/system/memory_encryption.rb",
+    "/usr/lib/one/mads/one_vmm_exec.rb",
+}
+# Only these finite additional targets may extend the verified R14 file list.
+# Remote modes and ownership follow the existing original server RPM.
+PROTECTED_ADDITIONS = {
+    "/var/lib/one/remotes/vmm/kvm/ccv1_lifecycle": (0o750, "oneadmin", "oneadmin"),
+    "/var/lib/one/remotes/vmm/kvm/launch_receipt": (0o750, "oneadmin", "oneadmin"),
+    "/var/lib/one/remotes/vmm/kvm/memory_encryption_guard.sh": (0o640, "oneadmin", "oneadmin"),
+    "/var/lib/one/remotes/im/lib/memory_encryption_capabilities.rb": (0o640, "oneadmin", "oneadmin"),
+    "/usr/lib/one/ruby/onedb/patches/layersentry_gpu_create_claims.rb": (0o644, "root", "root"),
 }
 PYTHON_ROOT = "/usr/lib/one/python"
 SCHEDULER_ROOT = "/var/lib/one/remotes/scheduler/one_drs"
@@ -271,13 +285,15 @@ def native_artifacts(args, metadata, payload, receipt):
             "Native build and final source inputs differ")
     artifacts = built.get("artifacts", [])
     if isinstance(artifacts, dict):
-        keys = ("src/nebula/oned", "src/monitor/src/monitor/onemonitord")
+        keys = ("src/nebula/oned", "src/monitor/src/monitor/onemonitord",
+                "src/schedm_mad/remotes/rank/src/sched/place")
         require(set(artifacts) == set(keys), "Unexpected native build outputs")
         artifacts = [dict(artifacts[key], path=str(Path(built["build_tree"]) / key))
                      for key in keys]
-    require(len(artifacts) == 2, "Exact controller and monitor build required")
+    require(len(artifacts) == 3, "Exact controller, monitor and rank placement build required")
     changes = []
-    for artifact, installed in zip(artifacts, ("/usr/bin/oned", "/usr/lib/one/mads/onemonitord")):
+    for artifact, installed in zip(artifacts, ("/usr/bin/oned", "/usr/lib/one/mads/onemonitord",
+                                               "/var/lib/one/remotes/scheduler/rank/place")):
         source = Path(artifact["path"])
         require(source.name == Path(installed).name and sha(source) == artifact["sha256"],
                 "Native artifact identity differs")
@@ -302,7 +318,9 @@ def native_artifacts(args, metadata, payload, receipt):
                 metadata.pop(str(PurePosixPath(old_link).parent), None)
         before = sha(target)
         shutil.copy2(source, target)
-        target.chmod(0o755)
+        mode = metadata[installed]["mode"]
+        require(stat.S_ISREG(mode) and mode & 0o100, "Native binary metadata differs")
+        target.chmod(stat.S_IMODE(mode))
         changes.append(dict(path=installed, before_sha256=before, sha256=sha(target),
                             old_build_id=old_id, new_build_id=new_id))
     receipt["native_build"] = dict(receipt_sha256=sha(args.native_build_receipt),
@@ -399,6 +417,11 @@ def overlay(files, payload, metadata, component):
                     and original["user"] == "root" and original["group"] == "root"
                     and original["flags"] == 0 and original["verify"] == 4294967295,
                     "Protected executable RPM metadata differs: " + name)
+        elif name in PROTECTED_ADDITIONS:
+            require(component == "opennebula" and name not in metadata and not target.exists()
+                    and target.parent.is_dir(), "Unexpected original protected target: " + name)
+            mode, user, group = PROTECTED_ADDITIONS[name]
+            metadata[name] = new_attrs(stat.S_IFREG | mode, user, group)
         elif name not in metadata:
             require(name in SCHEDULER_CONTEXT_MODULES or name.startswith(SCHEDULER_ROOT + "/lib/") or name.startswith(SCHEMA_ROOT + "/"),
                     "New runtime file requires reviewed ownership: " + name)
@@ -438,6 +461,14 @@ def verify_custody_cohort(files, payload, metadata):
     expected = {"/" + item["path"]: item for item in files
                 if item["rpm_component"] == "opennebula"}
     paths = CUSTODY_ROOT_EXECUTABLES | CUSTODY_REMOTE_DRIVERS
+    for name, (mode, user, group) in PROTECTED_ADDITIONS.items():
+        require(name in expected and name in metadata, "Missing original protected artifact: " + name)
+        entry = metadata[name]
+        target = payload / name.lstrip("/")
+        require((entry["mode"], entry["user"], entry["group"]) == (stat.S_IFREG | mode, user, group)
+                and stat.S_IMODE(target.stat().st_mode) == mode and target.stat().st_nlink == 1
+                and not target.is_symlink() and sha(target) == expected[name]["sha256"],
+                "Protected artifact bytes or ownership differ: " + name)
     require(paths <= set(expected), "Incomplete frozen custody runtime cohort")
     observed = {}
     for name in sorted(paths):

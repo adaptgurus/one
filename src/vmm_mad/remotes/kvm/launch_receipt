@@ -1,0 +1,29 @@
+#!/bin/bash
+
+# -------------------------------------------------------------------------- #
+# Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #
+#                                                                            #
+# Licensed under the Apache License, Version 2.0 (the "License"); you may    #
+# not use this file except in compliance with the License. You may obtain    #
+# a copy of the License at                                                   #
+#                                                                            #
+# http://www.apache.org/licenses/LICENSE-2.0                                 #
+#                                                                            #
+# Unless required by applicable law or agreed to in writing, software        #
+# distributed under the License is distributed on an "AS IS" BASIS,          #
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.   #
+# See the License for the specific language governing permissions and        #
+# limitations under the License.                                             #
+#--------------------------------------------------------------------------- #
+
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
+# The original VMM driver supplies the authoritative native VM XML on stdin.
+source "$(dirname "$0")/../../etc/vmm/kvm/kvmrc" || exit 1
+source "$(dirname "$0")/../../scripts_common.sh" || exit 1
+source "$(dirname "$0")/memory_encryption_guard.sh" || exit 1
+[[ $# == 4 && "${LAYERSENTRY_CCV1_REMOTE_CHECKED:-}" == 2 ]] || exit 1
+VM_XML=$(cat) || exit 1
+kvm_memory_final_receipt "$VM_XML" "$1" "$2" "$3" "$4" || {
+    error_message "NATIVE_LAUNCH_OUTCOME_UNKNOWN: original network-post receipt or live identity unavailable."
+    exit 1
+}

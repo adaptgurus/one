@@ -15,6 +15,10 @@
 /* -------------------------------------------------------------------------- */
 
 #include "VirtualMachinePool.h"
+#include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
+#include "NativeVMMemoryPolicy.h"
+#include <charconv>
 
 #include "NebulaLog.h"
 #include "Nebula.h"
@@ -66,16 +70,16 @@ int VirtualMachinePool::update(PoolObjectSQL * objsql)
         return -1;
     }
 
-    if ( HookStateVM::trigger(vm) )
-    {
-        std::string event = HookStateVM::format_message(vm);
-
-        Nebula::instance().get_hm()->trigger_send_event(event);
-    }
+    const bool changed = HookStateVM::trigger(vm);
+    std::string event = changed ? HookStateVM::format_message(vm) : "";
 
     vm->set_prev_state();
-
-    return vm->update(db);
+    const int rc = vm->update(db);
+    if (rc != 0)
+        return rc;
+    if (changed)
+        Nebula::instance().get_hm()->trigger_send_event(event);
+    return 0;
 };
 
 
@@ -91,12 +95,65 @@ int VirtualMachinePool::allocate(
         unique_ptr<VirtualMachineTemplate> vm_template,
         int *          oid,
         string&        error_str,
-        bool           on_hold)
+        bool           on_hold,
+        bool           original_confidential_template,
+        const NativeGPUCreateClaim* gpu_claim)
 {
+    const bool recovery=accelerator_admission::present(*vm_template,"LAYERSENTRY_CONFIDENTIAL_STAGE");
+    if (recovery!=original_confidential_template || (recovery && !on_hold))
+    {
+        *oid=-1;
+        error_str="Protected recovery requires the original claimed native template";
+        return -1;
+    }
+    // Recheck the final native template at allocation, not an earlier
+    // template preview. Protected VMs require an explicit held allocation.
+    const auto profile = memory_encryption::from_template(*vm_template);
+    if (!memory_encryption::allocation_allowed(profile, on_hold))
+    {
+        *oid = -1;
+        error_str = "Invalid memory-encryption profile or explicit HOLD required";
+        return -1;
+    }
+
+    // Native template instantiation can race with a prior BFF preview.
+    // Check the optional original portable GPU request against the final
+    // effective native template before any allocation or guest effect.
+    if (!accelerator_admission::validate(*vm_template, gid, on_hold, error_str))
+    {
+        *oid = -1;
+        return -1;
+    }
+
+    // Native direct VM allocation must not bypass the durable template
+    // creation owner. Only the original claimed template path can supply
+    // this internal parameter.
+    std::vector<const SingleAttribute*> ids, hashes;
+    std::vector<const VectorAttribute*> vectors, hash_vectors;
+    const auto* input = static_cast<const Template*>(vm_template.get());
+    input->get("LS_V7_GPU_CREATE_ID", ids);
+    input->get("LS_V7_GPU_CREATE_ID", vectors);
+    input->get("LS_V7_GPU_REQUEST_HASH", hashes);
+    input->get("LS_V7_GPU_REQUEST_HASH", hash_vectors);
+    if (!hashes.empty() || !hash_vectors.empty() || !vectors.empty() ||
+        (!ids.empty() && (!gpu_claim || !gpu_claim->valid() || !on_hold ||
+                          ids.size() != 1 || ids.front()->value() != gpu_claim->create_id ||
+                          uid != gpu_claim->uid || gid != gpu_claim->gid)) ||
+        (gpu_claim && ids.empty()))
+    {
+        *oid = -1;
+        error_str = "Native GPU allocation requires its original durable request claim";
+        return -1;
+    }
     // ------------------------------------------------------------------------
     // Build a new Virtual Machine object
     // ------------------------------------------------------------------------
     VirtualMachine vm {-1, uid, gid, uname, gname, umask, move(vm_template)};
+
+    if (gpu_claim)
+    {
+        vm.add_template_attribute("LS_V7_GPU_REQUEST_HASH", gpu_claim->request_hash);
+    }
 
     if ( _submit_on_hold || on_hold )
     {
@@ -137,6 +194,155 @@ int VirtualMachinePool::allocate(
     }
 
     return *oid;
+}
+
+/* -------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------- */
+
+namespace
+{
+class GPUClaimRow : public Callbackable
+{
+public:
+    std::string hash;
+    int gid = -1;
+    int vm_id = -1;
+    bool found = false;
+
+    int read(void*, int num, char** values, char**)
+    {
+        if (found || num != 3 || !values || !values[0] || !values[1] || !values[2])
+        {
+            return -1;
+        }
+        std::string group = values[0];
+        const auto group_parsed = std::from_chars(group.data(),group.data()+group.size(),gid);
+        hash = values[1];
+        std::string id = values[2];
+        const auto parsed = std::from_chars(id.data(),id.data()+id.size(),vm_id);
+        if (group_parsed.ec != std::errc() || group_parsed.ptr != group.data()+group.size() ||
+            gid < 0 || !native_gpu_hex(hash,64) || parsed.ec != std::errc() ||
+            parsed.ptr != id.data()+id.size() || vm_id < -1)
+        {
+            return -1;
+        }
+        found = true;
+        return 0;
+    }
+};
+
+bool read_gpu_claim(SqlDB* db, const NativeGPUCreateClaim& claim, GPUClaimRow& row)
+{
+    const auto query = native_gpu_claim_select(claim);
+    if (query.empty()) return false;
+    std::ostringstream sql(query);
+    row.set_callback(static_cast<Callbackable::Callback>(&GPUClaimRow::read));
+    const auto rc = db->exec_rd(sql,&row);
+    row.unset_callback();
+    return rc == 0;
+}
+
+bool gpu_claim_vm_matches(const VirtualMachine* vm, const NativeGPUCreateClaim& claim)
+{
+    std::string id, hash;
+    return vm && vm->get_uid() == claim.uid && vm->get_gid() == claim.gid &&
+           native_vm_exact_scalar(vm,"LS_V7_GPU_CREATE_ID",id) && id == claim.create_id &&
+           native_vm_exact_scalar(vm,"LS_V7_GPU_REQUEST_HASH",hash) && hash == claim.request_hash;
+}
+}
+
+NativeGPUCreateAdmission VirtualMachinePool::claim_gpu_create(
+        const NativeGPUCreateClaim& claim, int& vm_id)
+{
+    vm_id = -1;
+    GPUClaimRow existing;
+    if (!claim.valid() || !read_gpu_claim(db,claim,existing))
+    {
+        return NativeGPUCreateAdmission::UNKNOWN;
+    }
+    if (existing.found)
+    {
+        const auto result = native_gpu_existing_claim(claim,existing.gid,existing.hash,existing.vm_id);
+        if (result == NativeGPUCreateAdmission::REPLAY)
+        {
+            auto vm = get_ro(existing.vm_id);
+            if (!gpu_claim_vm_matches(vm.get(),claim))
+            {
+                return NativeGPUCreateAdmission::UNKNOWN;
+            }
+            vm_id = existing.vm_id;
+        }
+        if (result == NativeGPUCreateAdmission::UNKNOWN &&
+            existing.vm_id == -1 && existing.gid == claim.gid &&
+            existing.hash == claim.request_hash)
+        {
+            // A controller may have persisted the complete native VM row
+            // but failed before publishing the journal's VM ID. Recover that
+            // exact row only; absence/ambiguity is never permission to create.
+            const auto where = native_gpu_claim_candidate_where(claim);
+            std::vector<int> candidates;
+            if (!where.empty() && search(candidates, where) == 0 &&
+                candidates.size() == 1 && finish_gpu_create(claim, candidates.front()))
+            {
+                vm_id = candidates.front();
+                return NativeGPUCreateAdmission::REPLAY;
+            }
+        }
+        return result;
+    }
+
+    // The database primary key, not a local mutex, selects one winner
+    // across concurrent requests and oned restarts. Never treat an insert
+    // error (including a lost acknowledgment) as authority to allocate.
+    std::ostringstream sql(native_gpu_claim_insert(claim));
+    if (db->exec_wr(sql) != 0)
+    {
+        return NativeGPUCreateAdmission::UNKNOWN;
+    }
+    GPUClaimRow after;
+    if (!read_gpu_claim(db,claim,after) || !after.found ||
+        after.gid != claim.gid || after.hash != claim.request_hash || after.vm_id != -1)
+    {
+        return NativeGPUCreateAdmission::UNKNOWN;
+    }
+    return NativeGPUCreateAdmission::ACQUIRED;
+}
+
+bool VirtualMachinePool::finish_gpu_create(const NativeGPUCreateClaim& claim, int vm_id)
+{
+    if (!claim.valid() || vm_id < 0) return false;
+    // Use the same native object lock as release. Only the complete, sealed
+    // initial held allocation can finish an unresolved journal claim. A
+    // CLONING VM may be reconciled after native cloning reaches HOLD.
+    auto vm = get(vm_id);
+    if (!gpu_claim_vm_matches(vm.get(),claim) ||
+        vm->get_state() != VirtualMachine::HOLD ||
+        vm->get_lcm_state() != VirtualMachine::LCM_INIT ||
+        vm->hasHistory() || !native_gpu_release_matches(vm.get()))
+    {
+        return false;
+    }
+    std::ostringstream sql(native_gpu_claim_finish(claim,vm_id));
+    if (db->exec_wr(sql) != 0) return false;
+    GPUClaimRow after;
+    return read_gpu_claim(db,claim,after) && after.found &&
+           after.gid == claim.gid && after.hash == claim.request_hash && after.vm_id == vm_id;
+}
+
+bool VirtualMachinePool::gpu_create_committed(const VirtualMachine* vm)
+{
+    NativeGPUCreateClaim claim;
+    claim.uid = vm->get_uid();
+    claim.gid = vm->get_gid();
+    if (!native_vm_exact_scalar(vm,"LS_V7_GPU_CREATE_ID",claim.create_id) ||
+        !native_vm_exact_scalar(vm,"LS_V7_GPU_REQUEST_HASH",claim.request_hash) ||
+        !claim.valid())
+    {
+        return false;
+    }
+    GPUClaimRow row;
+    return read_gpu_claim(db,claim,row) && row.found &&
+           row.gid == claim.gid && row.hash == claim.request_hash && row.vm_id == vm->get_oid();
 }
 
 /* -------------------------------------------------------------------------- */

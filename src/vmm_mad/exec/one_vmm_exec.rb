@@ -47,6 +47,7 @@ require 'getoptlong'
 require 'ssh_stream'
 require 'rexml/document'
 require 'shellwords'
+require 'digest'
 
 # VmmAction
 class VmmAction
@@ -74,6 +75,11 @@ class VmmAction
         end
 
         @data = {}
+
+        if @main_action == :deploy
+            @data[:protected_launch_attempt] =
+                @xml_data.elements['VM/TEMPLATE/LS_NATIVE_LAUNCH_ATTEMPT']&.text
+        end
 
         # Check if SSH Forward Agent should be activated
         forward = @vmm.options[:delegate_actions].key?(action.to_s.upcase)
@@ -145,7 +151,19 @@ class VmmAction
     #  @param [Array] of steps
     #  @param [String] additional informartion to prepend to action information
     def run(steps, extra_info = nil)
-        result = execute_steps(steps)
+        protected = protected_lifecycle?
+        observation = @main_action == :deploy && @xml_data.elements['LS_RECONCILE_LAUNCH']&.text == 'YES'
+        protected_backup = @main_action == :backup && protected_vm?
+        pre_effect_rejected = (protected || protected_backup) &&
+            (steps.empty? || !(protected_backup ? prepare_protected_backup : prepare_protected_lifecycle))
+        if pre_effect_rejected
+            result = DriverExecHelper::RESULT[:failure]
+            @vmm.log(@id, 'Protected native action rejected before original effect steps')
+            @data[:failed_info] = 'CCV2_NO_EFFECT'
+            extra_info = nil
+        else
+            result = execute_steps(steps)
+        end
 
         @ssh_src.close if @ssh_src
         @ssh_dst.close if @ssh_dst
@@ -157,10 +175,76 @@ class VmmAction
             info = ''
         end
 
+        if !DriverExecHelper.failed?(result) && @main_action == :deploy &&
+           @data[:protected_launch_attempt] && !@data[:protected_launch_receipt]
+            result = DriverExecHelper::RESULT[:failure]
+            @data[:failed_info] = 'NATIVE_LAUNCH_OUTCOME_UNKNOWN: durable final receipt missing.'
+        end
+
         if DriverExecHelper.failed?(result)
             info << (@data[:failed_info] || '-')
+        elsif @main_action == :deploy && @data[:protected_launch_attempt]
+            # The final receipt is sent only after the original native
+            # network post-boot step has also completed successfully.
+            info << (@data[:protected_launch_receipt] || '-')
         elsif !@data["#{@main_action}_info".to_sym].nil?
             info << @data["#{@main_action}_info".to_sym]
+        end
+
+        # Preserve deploy_info as a UUID for the existing VNM post hook.
+        # Correlate the final controller response only, after all steps finish.
+        if protected
+            generation = protected_generation
+            if generation
+                # The reserved NO_EFFECT marker is generated exclusively by
+                # this controller-side preflight. A remote stderr/step error
+                # is never authority to release a dispatched action claim.
+                if DriverExecHelper.failed?(result)
+                    info = if observation
+                               "CCV2_OBSERVATION_UNAVAILABLE #{@data[:protected_launch_attempt]} READ"
+                           else
+                               pre_effect_rejected ? 'CCV2_NO_EFFECT' : 'CCV2_OUTCOME_UNKNOWN'
+                           end
+                elsif @main_action == :deploy
+                    receipt = protected_launch_receipt(@data[:protected_launch_receipt].to_s)
+                    unless receipt
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = observation ? "CCV2_OBSERVATION_UNAVAILABLE #{@data[:protected_launch_attempt]} READ" : 'CCV2_OUTCOME_UNKNOWN'
+                    else
+                        # Preserve the original remote proof, with exactly one
+                        # matching generation prefix in the final core reply.
+                        info = receipt[1..].join(' ')
+                    end
+                elsif @main_action == :attach_nic
+                    if @data[:attach_nic_info] == 'CCV1_NIC_ATTACHED'
+                        info = 'CCV1_NIC_ATTACHED'
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'CCV2_OUTCOME_UNKNOWN'
+                    end
+                elsif @data["#{@main_action}_info".to_sym] != 'CCV1_ABSENT'
+                    result = DriverExecHelper::RESULT[:failure]
+                    info = 'CCV2_OUTCOME_UNKNOWN'
+                else
+                    info = 'CCV1_ABSENT'
+                end
+                info = "#{generation} #{info}"
+            else
+                result = DriverExecHelper::RESULT[:failure]
+                info = 'Protected native action placement unavailable'
+            end
+        end
+
+        if protected_backup
+            generation = protected_generation
+            native = @data[:backup_info].to_s
+            if generation && !DriverExecHelper.failed?(result) &&
+               native.match?(/\A[0-9a-z]{1,64} [1-9][0-9]{0,18} (raw|qcow2)\z/)
+                info = "#{generation} #{native}"
+            else
+                result = DriverExecHelper::RESULT[:failure]
+                info = generation ? "#{generation} CCV2_OUTCOME_UNKNOWN" : 'Protected backup placement unavailable'
+            end
         end
 
         @vmm.send_message(VirtualMachineDriver::ACTION[@main_action],
@@ -168,6 +252,212 @@ class VmmAction
     end
 
     private
+
+    PROTECTED_LIFECYCLE = [:deploy, :shutdown, :cancel, :attach_nic].freeze
+    PROTECTED_EFFECTS = (PROTECTED_LIFECYCLE + [:launch_receipt]).freeze
+    PROTECTED_REMOTE_FILES = %w[ccv1_lifecycle deploy shutdown cancel ../../scripts_common.sh launch_receipt memory_encryption_guard.sh].freeze
+    PROTECTED_REMOTE_MARKER = '# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2'.freeze
+
+    def protected_lifecycle?
+        PROTECTED_LIFECYCLE.include?(@main_action) && protected_vm?
+    end
+
+    def protected_vm?
+        @xml_data.get_elements('VM/*').any? do |element|
+            %w[CONFIDENTIAL_NATIVE_ACTION CONFIDENTIAL_NATIVE_ACTION_PLACEMENT].any? do |name|
+                element.name.casecmp?(name)
+            end
+        end || @xml_data.get_elements('VM/TEMPLATE/*').any? do |element|
+            element.name.casecmp?('MEMORY_ENCRYPTION')
+        end
+    end
+
+    def protected_generation
+        records = @xml_data.get_elements('VM/HISTORY_RECORDS')
+        return nil unless records.length == 1
+        history = records.first.get_elements('HISTORY').last
+        return nil unless history
+
+        values = %w[SEQ HID STIME].map do |key|
+            nodes = history.get_elements(key)
+            nodes.length == 1 ? nodes.first.text : nil
+        end
+        seq, hid, stime = values
+        hosts = history.get_elements('HOSTNAME')
+        return nil unless hosts.length == 1 && exact_protected_scalar?(hosts.first) &&
+                          !hosts.first.text.to_s.empty? && hosts.first.text == @data[:host]
+        return nil unless seq&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
+                          hid&.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
+                          stime&.match?(/\A[1-9][0-9]{0,11}\z/)
+
+        claims = @xml_data.get_elements('VM/*').select { |node| node.name.casecmp?('CONFIDENTIAL_NATIVE_ACTION') }
+        return nil unless claims.length == 1 && claims.first.name == 'CONFIDENTIAL_NATIVE_ACTION' &&
+                          exact_protected_scalar?(claims.first)
+        match = claims.first.text.to_s.match(/\A([1-9][0-9]{0,15}):(DEPLOY|SHUTDOWN|CANCEL|BACKUP|ATTACH_NIC):PENDING\z/)
+        return nil unless match && match[1].to_i <= 9_007_199_254_740_991 &&
+                          match[2] == @main_action.to_s.upcase
+
+        candidate = "CCV2:#{seq}:#{hid}:#{stime}:#{match[1]}:#{match[2]}"
+        placement = @xml_data.get_elements('VM/*').select { |node| node.name.casecmp?('CONFIDENTIAL_NATIVE_ACTION_PLACEMENT') }
+        return nil unless placement.length == 1 && placement.first.name == 'CONFIDENTIAL_NATIVE_ACTION_PLACEMENT' &&
+                          exact_protected_scalar?(placement.first) &&
+                          placement.first.text == candidate
+
+        candidate
+    end
+
+    def protected_launch_receipt(info)
+        fields = info.strip.split
+        uuid = /\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/
+        return nil unless fields.length == 4 && fields[0] == protected_generation &&
+                          uuid.match?(fields[1]) && @protected_uuid&.casecmp?(fields[1]) &&
+                          fields[2] == 'LS_NATIVE_LAUNCH_VERIFIED' &&
+                          fields[3] == @data[:protected_launch_attempt] && uuid.match?(fields[3])
+
+        fields
+    end
+
+    def exact_protected_scalar?(element)
+        element.namespace.empty? && element.attributes.empty? &&
+            element.children.length == 1 && element.children.first.instance_of?(REXML::Text)
+    end
+
+    def protected_parameters(values)
+        values.map { |value| Shellwords.escape(value.is_a?(Symbol) ? @data[value].to_s : value.to_s) }.join(' ')
+    end
+
+    def prepare_protected_backup
+        return false unless protected_generation &&
+            File.basename(@vmm.local_scripts_path) == 'kvm' &&
+            @xml_data.get_elements('VM/ID').length == 1 &&
+            @xml_data.elements['VM/ID'].text == @id.to_s &&
+            @xml_data.elements['VM/STATE']&.text == '3' &&
+            @xml_data.elements['VM/LCM_STATE']&.text == '70'
+        templates = @xml_data.get_elements('VM/TEMPLATE')
+        return false unless templates.length == 1
+        template = templates.first
+        types = template.get_elements('MEMORY_ENCRYPTION/TYPE')
+        return false unless types.length == 1 && %w[SEV SEV-ES].include?(types.first.text)
+        return false unless template.get_elements('TPM').empty? &&
+            template.get_elements('RAW').empty? && template.get_elements('PCI').empty?
+        uuid = template.elements['OS/UUID']&.text
+        uuid && uuid == @xml_data.elements['VM/DEPLOY_ID']&.text &&
+            uuid.match?(/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/)
+    rescue StandardError
+        false
+    end
+
+    def prepare_protected_lifecycle
+        # Validated by the original worker against this action and VM at
+        # construction. A backup or NIC claim does not mint a deploy ticket.
+        return false if [:deploy, :shutdown, :cancel].include?(@main_action) &&
+                        !@one_drs_request
+        return false unless protected_generation &&
+                            File.basename(@vmm.local_scripts_path) == 'kvm' &&
+                            @id.to_s.match?(/\A(?:0|[1-9][0-9]{0,9})\z/) &&
+                            @xml_data.get_elements('VM/ID').length == 1 &&
+                            @xml_data.elements['VM/ID']&.text == @id.to_s
+
+        # Do not route the protected effect through a local/custom alias.
+        # The admitted capability and physical reservation belong to the
+        # selected remote KVM host, not to the management frontend.
+        return false if (PROTECTED_EFFECTS + [:ccv1_lifecycle]).any? { |action| @vmm.action_is_local?(action) }
+
+        templates = @xml_data.get_elements('VM/TEMPLATE')
+        return false unless templates.length == 1
+        profiles = templates.first.get_elements('*').select { |element| element.name.casecmp?('MEMORY_ENCRYPTION') }
+        return false unless profiles.length == 1 && profiles.first.name == 'MEMORY_ENCRYPTION' &&
+                            profiles.first.namespace.empty? && profiles.first.attributes.empty? &&
+                            profiles.first.get_elements('*').length == 1
+        types = profiles.first.get_elements('TYPE')
+        return false unless types.length == 1 && types.first.namespace.empty? &&
+                            types.first.attributes.empty? && types.first.elements.empty? &&
+                            %w[SEV SEV-ES].include?(types.first.text)
+        records = @xml_data.get_elements('VM/TEMPLATE/OS/UUID')
+        return false unless records.length == 1
+        @protected_uuid = records.first.text.to_s
+        return false unless @protected_uuid.match?(/\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/)
+
+        if @main_action == :deploy
+            attempts = templates.first.get_elements('*').select { |element| element.name.casecmp?('LS_NATIVE_LAUNCH_ATTEMPT') }
+            return false unless attempts.length == 1 && attempts.first.name == 'LS_NATIVE_LAUNCH_ATTEMPT' &&
+                                exact_protected_scalar?(attempts.first) &&
+                                attempts.first.text == @data[:protected_launch_attempt] &&
+                                attempts.first.text.to_s.match?(/\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/)
+        end
+
+        # Use the actual locally installed remotes candidate, rather than
+        # accepting an old remote's success marker after it has executed.
+        bundle_files = PROTECTED_REMOTE_FILES
+        if @main_action == :attach_nic
+            t = templates.first
+            nics = t.get_elements('NIC')
+            return false unless @xml_data.elements['VM/LCM_STATE']&.text == '25' &&
+                @xml_data.elements['VM/DEPLOY_ID']&.text == @protected_uuid &&
+                nics.length == 1 && %w[NIC_ALIAS PCI RAW CONTEXT NIC_DEFAULT].all? { |field| t.get_elements(field).empty? }
+            nic = nics.first
+            exact = lambda do |field, value|
+                nodes = nic.get_elements(field)
+                nodes.length == 1 && exact_protected_scalar?(nodes.first) && nodes.first.text == value
+            end
+            return false unless exact.call('NIC_ID','0') && exact.call('ATTACH','YES') &&
+                exact.call('VN_MAD','layersentry_ovn') && exact.call('BRIDGE','br-int') &&
+                exact.call('BRIDGE_TYPE','openvswitch') && exact.call('MODEL','virtio')
+            @protected_nic_mac = nic.elements['MAC']&.text
+            @protected_nic_target = nic.elements['TARGET']&.text
+            return false unless @protected_nic_mac&.match?(/\A(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\z/) &&
+                @protected_nic_target&.match?(/\A[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\z/) &&
+                exact.call('MAC',@protected_nic_mac) && exact.call('TARGET',@protected_nic_target)
+            bundle_files = PROTECTED_REMOTE_FILES + ['attach_nic']
+        end
+        bundle = bundle_files.map do |name|
+            path = File.expand_path(name, @vmm.local_scripts_path)
+            return false unless File.file?(path) && File.size(path).between?(1, 1_048_576)
+            body = File.binread(path)
+            return false unless body.lines.any? { |line| line.chomp == PROTECTED_REMOTE_MARKER }
+            Digest::SHA256.hexdigest(body)
+        end
+        result, info = @vmm.do_action(
+            protected_parameters(['check', @main_action.to_s] + bundle),
+            @id, @data[:host], :ccv1_lifecycle,
+            :respond => false, :ssh_stream => @ssh_src, :stdin => '',
+            :no_extra_params => true, :is_local => false
+        )
+        return false unless result == DriverExecHelper::RESULT[:success] && info.strip == 'CCV1_REMOTE_READY'
+
+        @protected_bundle = bundle
+        true
+    rescue StandardError
+        false
+    end
+
+    def protected_effect(step, host, ssh, stdin)
+        return [DriverExecHelper::RESULT[:failure], 'Protected native effect boundary changed'] unless
+            @protected_bundle && !step[:destination] && !step[:is_local] &&
+            host == @data[:host] && ssh == @ssh_src
+
+        # The original rollback cancel is also a protected effect, even
+        # when its parent action is DEPLOY. Use the original UUID/name.
+        parameters = if [:deploy, :launch_receipt].include?(step[:action])
+                         step[:parameters]
+                     elsif step[:action] == :attach_nic
+                         [@protected_uuid, "one-#{@id}", @protected_nic_mac, @protected_nic_target, 'CCV1']
+                     else
+                         [@protected_uuid, :host, 'CCV1', "one-#{@id}"]
+                     end
+        if [:deploy, :shutdown, :cancel].include?(step[:action])
+            return [DriverExecHelper::RESULT[:failure], 'Missing original driver request'] unless @one_drs_request
+            parameters += [@id.to_s, host, @one_drs_request[:header],
+                           @one_drs_request[:action].to_s]
+        end
+        @vmm.do_action(
+            protected_parameters(['execute', step[:action].to_s] + @protected_bundle + parameters),
+            @id, host, :ccv1_lifecycle,
+            :respond => false, :ssh_stream => ssh, :stdin => stdin,
+            :no_extra_params => step[:action] != :attach_nic,
+            :is_local => false
+        )
+    end
 
     # List of xpaths required by the VNM driver actions. TEMPLATE/NIC is
     # also required but added separately to the driver xml
@@ -253,18 +543,22 @@ class VmmAction
                     no_extra_params = true
                 end
 
-                result, info = @vmm.do_action(
-                    get_parameters(parameters),
-                    @id,
-                    host,
-                    step[:action],
-                    :script_name => step[:script_name],
-                    :ssh_stream => ssh,
-                    :respond => false,
-                    :stdin => stdin,
-                    :no_extra_params => no_extra_params,
-                    :is_local => step[:is_local]
-                )
+                if protected_lifecycle? && PROTECTED_EFFECTS.include?(step[:action])
+                    result, info = protected_effect(step, host, ssh, stdin)
+                else
+                    result, info = @vmm.do_action(
+                        get_parameters(parameters),
+                        @id,
+                        host,
+                        step[:action],
+                        :script_name => step[:script_name],
+                        :ssh_stream => ssh,
+                        :respond => false,
+                        :stdin => stdin,
+                        :no_extra_params => no_extra_params,
+                        :is_local => step[:is_local]
+                    )
+                end
 
             when :vnm
                 if step[:destination]
@@ -294,18 +588,60 @@ class VmmAction
                 info   = "No driver in #{step[:action]}"
             end
 
+            # Candidate remote scripts must establish their own evidence.
+            # The Ruby execution wrapper cannot manufacture a success marker.
+            if protected_lifecycle? && step[:driver] == :vmm &&
+               PROTECTED_EFFECTS.include?(step[:action]) &&
+               result == DriverExecHelper::RESULT[:success]
+                case step[:action]
+                when :deploy, :launch_receipt
+                    receipt = protected_launch_receipt(info)
+                    if !receipt || (@data[:protected_launch_domain] &&
+                                    !@data[:protected_launch_domain].casecmp?(receipt[1]))
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'Protected launch generation, attempt or UUID acknowledgement unavailable'
+                    else
+                        @data[:protected_launch_domain] = receipt[1]
+                        @data[:protected_launch_receipt] = receipt.join(' ') if step[:action] == :launch_receipt
+                        info = receipt[1] # VNM still receives only the original UUID.
+                    end
+                when :attach_nic
+                    if info.strip.lines.last&.strip == 'CCV1_NIC_ATTACHED'
+                        info = 'CCV1_NIC_ATTACHED'
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'Protected NIC acknowledgement unavailable'
+                    end
+                when :shutdown, :cancel
+                    if info.strip.lines.last&.strip == 'CCV1_ABSENT'
+                        info = 'CCV1_ABSENT'
+                    else
+                        result = DriverExecHelper::RESULT[:failure]
+                        info = 'Protected domain absence acknowledgement unavailable'
+                    end
+                end
+            end
+
             # Save the step info
             @data["#{step[:action]}_info".to_sym] = info.strip
 
             # Roll back steps, store failed info and break steps
             if DriverExecHelper.failed?(result)
-                execute_steps(step[:fail_actions]) if step[:fail_actions]
+                # An uncertain protected launch is not proof that resources
+                # can be destroyed or networking removed. Retain native custody.
+                protected_effect = @main_action == :deploy && @data[:protected_launch_attempt] &&
+                                   [:deploy, :post, :launch_receipt].include?(step[:action])
+                execute_steps(step[:fail_actions]) if step[:fail_actions] && !protected_effect
                 @data[:failed_info] = info
 
                 @vmm.log(@id,
                          "Failed to execute #{DRIVER_NAMES[step[:driver]]} " \
                          "operation: #{step[:action]}.")
 
+                # A failed protected native step cannot be masked by the
+                # generic no_fail cleanup policy. Its outcome is unresolved.
+                break if protected_lifecycle? && step[:driver] == :vmm &&
+                         PROTECTED_EFFECTS.include?(step[:action])
                 break unless step[:no_fail]
 
                 result = DriverExecHelper::RESULT[:success]
@@ -410,15 +746,44 @@ class ExecDriver < VirtualMachineDriver
     #
     def deploy(id, drv_message)
         action = VmmAction.new(self, id, :deploy, drv_message)
+        xml_data = decode(drv_message)
+        reconcile = xml_data.elements['LS_RECONCILE_LAUNCH']
+        attempt = action.data[:protected_launch_attempt]
+        if attempt || reconcile
+            uuid_pattern = /\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/
+            # Qualify only the original remote native KVM implementation,
+            # not a configured replacement or local deployment script.
+            if !attempt || !uuid_pattern.match?(attempt) ||
+               @hypervisor != 'kvm' || action_is_local?(:deploy) || action_is_local?(:launch_receipt)
+                send_message(ACTION[:deploy], RESULT[:failure], id,
+                             'NATIVE_LAUNCH_OUTCOME_UNKNOWN: original protected driver unavailable.')
+                return
+            end
+        end
+
+        if reconcile
+            if reconcile.text != 'YES' || !action.data[:remote_dfile]
+                send_message(ACTION[:deploy], RESULT[:failure], id,
+                             'NATIVE_LAUNCH_OUTCOME_UNKNOWN: invalid reconciliation request.')
+                return
+            end
+            # No transfer, deployment-file rewrite, network pre/post, create,
+            # resume, cancel or cleanup is replayed by reconciliation.
+            action.run([{
+                :driver => :vmm, :action => :launch_receipt,
+                :parameters => [:remote_dfile, 'READ', :protected_launch_attempt, ''],
+                :stdin => xml_data.elements['VM'].to_s, :no_extra_params => true
+            }])
+            return
+        end
 
         # ----------------------------------------------------------------------
         #  Initialization of deployment data
         # ----------------------------------------------------------------------
         local_dfile = action.data[:local_dfile]
 
-        if !local_dfile || File.empty?(local_dfile)
-            send_message(ACTION[:deploy], RESULT[:failure], id,
-                         "Cannot open deployment file #{local_dfile}")
+        if !local_dfile || !File.file?(local_dfile) || File.empty?(local_dfile)
+            action.run([], 'Cannot open deployment file')
             return
         end
 
@@ -435,8 +800,6 @@ class ExecDriver < VirtualMachineDriver
         # ----------------------------------------------------------------------
         #  Deployment Steps
         # ----------------------------------------------------------------------
-        xml_data = decode(drv_message)
-
         tm_command = xml_data.elements['TM_COMMAND']
         tm_command = tm_command.text if tm_command
 
@@ -517,6 +880,14 @@ class ExecDriver < VirtualMachineDriver
                              ]
                          }
                      ])
+
+        if attempt
+            steps << {
+                :driver => :vmm, :action => :launch_receipt,
+                :parameters => [dfile, 'COMMIT', :protected_launch_attempt, :deploy_info],
+                :stdin => xml_data.elements['VM'].to_s, :no_extra_params => true
+            }
+        end
 
         action.run(steps)
     end
@@ -1051,6 +1422,19 @@ class ExecDriver < VirtualMachineDriver
         model = '-' if model.nil?
 
         action = VmmAction.new(self, id, :attach_nic, drv_message)
+        # Protected recovery hotplug admits only the original OVN pre,
+        # attach and post path. No guest context operation, speculative
+        # detach rollback or generic driver retries.
+        if xml_data.get_elements('VM/CONFIDENTIAL_NATIVE_ACTION').any? ||
+           xml_data.get_elements('VM/TEMPLATE/MEMORY_ENCRYPTION').any?
+            steps = [
+                {:driver => :vnm, :action => :pre},
+                {:driver => :vmm, :action => :attach_nic},
+                {:driver => :vnm, :action => :post, :parameters => [:deploy_id, :host]}
+            ]
+            action.run(steps)
+            return
+        end
 
         if !nic_alias
             steps = [
@@ -1538,13 +1922,26 @@ class ExecDriver < VirtualMachineDriver
 
     def destroy(id, drv_message, signal)
         action = VmmAction.new(self, id, signal, drv_message)
+        parameters = [:deploy_id, :host]
+        record = decode(drv_message)
+        if @hypervisor == 'kvm' && record.elements['VM/TEMPLATE/MEMORY_ENCRYPTION']
+            uuid = record.elements['VM/TEMPLATE/OS/UUID']&.text
+            if !uuid || !uuid.match?(/\A[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\z/) ||
+               !id.to_s.match?(/\A(?:0|[1-9][0-9]*)\z/)
+                action.run([], 'Protected shutdown identity unavailable')
+                return
+            end
+            # Use native configured UUID even after a lost deploy acknowledgement.
+            action.data[:deploy_id] = uuid
+            parameters += ['CCV1', "one-#{id}"]
+        end
 
         steps = [
             # Shutdown the Virtual Machine
             {
                 :driver     => :vmm,
                 :action     => signal,
-                :parameters => [:deploy_id, :host]
+                :parameters => parameters
             },
             # Execute networking clean up operations
             {

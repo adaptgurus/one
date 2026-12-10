@@ -18,6 +18,8 @@
 #define DISPATCH_MANAGER_H_
 
 #include "Listener.h"
+
+namespace confidential_network { struct AttachGrant; }
 #include "VMActions.h"
 
 //Forward definitions
@@ -198,6 +200,12 @@ public:
      */
     int delete_vm(int vid, const RequestAttributes& ra, std::string& error_str);
 
+    // A separate, signed custody settlement is required under the VM lock.
+    int confidential_delete_held(std::unique_ptr<VirtualMachine> vm,
+        const std::string& binding, const std::string& settlement,
+        const std::string& issued, const std::string& expires,
+        const std::string& signature, std::string& error_str);
+
     /**
      *  Moves a VM to PENDING state preserving any resource (i.e. leases) and id
      *    @param vm VirtualMachine object
@@ -296,7 +304,8 @@ public:
      *    @return 0 on success, -1 otherwise
      */
     int attach_nic(int vid, VirtualMachineTemplate * tmpl,
-                   const RequestAttributes& ra, std::string& error_str);
+                   const RequestAttributes& ra, std::string& error_str,
+                   const confidential_network::AttachGrant* grant = nullptr);
 
     /**
      * Starts the detach NIC action.
@@ -490,7 +499,8 @@ public:
      *  @return 0 on success, -1 otherwise
      */
     int backup(int vid, int bck_ds_id, bool reset,
-               const RequestAttributes& ra, std::string& error_str);
+               const RequestAttributes& ra, std::string& error_str,
+               const std::string& confidential_expected = "");
 
     /**
      * Cancel ongoing backup operation
@@ -596,6 +606,7 @@ public:
     void trigger_undeploy_success(int vid);
 
     void trigger_poweroff_success(int vid);
+    void trigger_poweroff_verified(const VirtualMachine& vm, const std::string& generation);
 
     // Capture the original History and request while LCM still holds the VM.
     void trigger_poweroff_success(const VirtualMachine& vm);
@@ -612,7 +623,8 @@ public:
 
 private:
     void trigger_poweroff_completion(int vid, const std::string& physical_identity,
-                                    const std::string& request_identity = "");
+                                    const std::string& request_identity = "",
+                                    const std::string& cc_generation = "");
 
     /**
      *  Pointer to the Host Pool, to access hosts

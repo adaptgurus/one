@@ -29,6 +29,18 @@ MAD_RUBY_FILES = {
     "src/mad/ruby/DriverExecHelper.rb": ("usr/lib/one/ruby/DriverExecHelper.rb", "opennebula"),
 }
 COHORT_SINGLE_FILES = {
+    # Protected remote bundle, original IM probes, MAD and explicit offline migration.
+    'src/vmm_mad/exec/one_vmm_exec.rb': ('usr/lib/one/mads/one_vmm_exec.rb', 'opennebula'),
+    'src/vmm_mad/remotes/lib/kvm/memory_encryption_guard.sh': ('var/lib/one/remotes/vmm/kvm/memory_encryption_guard.sh', 'opennebula'),
+    'src/mad/sh/scripts_common.sh': ('var/lib/one/remotes/scripts_common.sh', 'opennebula'),
+    'src/onedb/patches/layersentry_gpu_create_claims.rb': ('usr/lib/one/ruby/onedb/patches/layersentry_gpu_create_claims.rb', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/attach_nic': ('var/lib/one/remotes/vmm/kvm/attach_nic', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/ccv1_lifecycle': ('var/lib/one/remotes/vmm/kvm/ccv1_lifecycle', 'opennebula'),
+    'src/vmm_mad/remotes/kvm/launch_receipt': ('var/lib/one/remotes/vmm/kvm/launch_receipt', 'opennebula'),
+    'src/im_mad/remotes/kvm-probes.d/host/system/memory_encryption.rb': ('var/lib/one/remotes/im/kvm-probes.d/host/system/memory_encryption.rb', 'opennebula'),
+    'src/im_mad/remotes/lib/kvm.rb': ('var/lib/one/remotes/im/lib/kvm.rb', 'opennebula'),
+    'src/im_mad/remotes/lib/probe_db.rb': ('var/lib/one/remotes/im/lib/probe_db.rb', 'opennebula'),
+    'src/im_mad/remotes/lib/memory_encryption_capabilities.rb': ('var/lib/one/remotes/im/lib/memory_encryption_capabilities.rb', 'opennebula'),
     'share/etc/oned.conf': ('etc/one/oned.conf', 'opennebula'),
     'src/authm_mad/remotes/server_cipher/authenticate': ('var/lib/one/remotes/auth/server_cipher/authenticate', 'opennebula'),
     'src/authm_mad/remotes/server_cipher/server_cipher_auth.rb': ('usr/lib/one/ruby/opennebula/server_cipher_auth.rb', 'opennebula-libs'),
@@ -50,7 +62,10 @@ ROOT_EXECUTABLES = frozenset({
     'usr/libexec/onedrs-shared-security',
 })
 EXECUTABLE_SOURCES = frozenset(source for source, (target, _) in COHORT_SINGLE_FILES.items()
-                               if target in ROOT_EXECUTABLES or target.startswith('var/lib/one/remotes/vmm/kvm/'))
+                               if target in ROOT_EXECUTABLES or
+                               source.startswith('src/vmm_mad/remotes/kvm/') or
+                               target in {'usr/lib/one/mads/one_vmm_exec.rb',
+                                          'var/lib/one/remotes/im/kvm-probes.d/host/system/memory_encryption.rb'})
 FORBIDDEN_HELPER_ALIASES = frozenset(
     'var/lib/one/remotes/vmm/kvm/' + PurePosixPath(path).name for path in ROOT_EXECUTABLES)
 
@@ -183,6 +198,9 @@ def runtime_files(blobs: dict[str, tuple[str, bytes]]) -> list[dict]:
             **({"required_mode": 0o755, "required_rpm_user": "root",
                 "required_rpm_group": "root"} if target in ROOT_EXECUTABLES else {}),
         })
+        if source == "src/mad/sh/scripts_common.sh":
+            # Both system paths originate from this one Git blob (install.sh).
+            files.append(dict(files[-1], path="usr/lib/one/sh/scripts_common.sh"))
     paths = [item["path"] for item in files]
     if len(paths) != len(set(paths)):
         raise ValueError("Duplicate installed path")

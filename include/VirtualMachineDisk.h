@@ -27,6 +27,7 @@
 #include "NebulaUtil.h"
 
 class AuthRequest;
+namespace confidential_dependent { struct RecoveryConsumer; }
 
 /**
  * The VirtualMachine DISK attribute
@@ -584,7 +585,8 @@ public:
      */
     int get_images(int vm_id, int uid, const std::string& tm_mad_sys,
                    std::vector<VectorAttribute *>& disks, VectorAttribute * context,
-                   bool is_q35, std::string& error_str);
+                   bool is_q35, std::string& error_str,
+                   const confidential_dependent::RecoveryConsumer* recovery=nullptr);
 
     /**
      *  Release the images in the disk set

@@ -19,6 +19,7 @@
 
 #include "Template.h"
 #include "Attribute.h"
+#include "MemoryEncryptionProfile.h"
 
 #include "VirtualMachine.h"
 
@@ -53,6 +54,11 @@ struct HostShareCapacity
 
     bool is_q35;
 
+    memory_encryption::Profile encryption_profile = memory_encryption::Profile::INVALID;
+    bool encryption_classified_standard = false;
+    bool confidential_recovery = false;
+    std::string confidential_recovery_binding;
+
     std::string vgpu_profile;
 
     std::vector<VectorAttribute *> pci;
@@ -78,8 +84,30 @@ struct HostShareCapacity
         vgpu_profile = "";
 
         is_q35 = false;
+        topology = nullptr;
 
         vmid = vid;
+        confidential_recovery=false;
+        confidential_recovery_binding.clear();
+
+        const Template& encryption_template = tmpl;
+        std::vector<const VectorAttribute*> encryption_blocks;
+        std::vector<const SingleAttribute*> encryption_scalars;
+        encryption_template.get("MEMORY_ENCRYPTION", encryption_blocks);
+        encryption_template.get("MEMORY_ENCRYPTION", encryption_scalars);
+        encryption_profile = memory_encryption::from_attributes(encryption_blocks,
+                                                                 encryption_scalars);
+        std::vector<const SingleAttribute*> imported;
+        std::vector<const VectorAttribute*> imported_vector;
+        encryption_template.get("IMPORTED", imported);
+        encryption_template.get("IMPORTED", imported_vector);
+        std::vector<const VectorAttribute*> raw;
+        std::vector<const SingleAttribute*> raw_scalar;
+        encryption_template.get("RAW", raw);
+        encryption_template.get("RAW", raw_scalar);
+        encryption_classified_standard =
+            encryption_profile == memory_encryption::Profile::NONE &&
+            imported.empty() && imported_vector.empty() && raw.empty() && raw_scalar.empty();
 
         if ((tmpl.get("MEMORY", mem) == false) ||
             (tmpl.get("CPU", fcpu) == false))

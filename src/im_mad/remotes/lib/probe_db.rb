@@ -198,8 +198,16 @@ class VirtualMachineDB
     private
 
     def vm_to_status(vm, state = vm[:state])
+        memory = ''
+        # Only the current DomainList observation may include memory evidence.
+        # Cached/missing vm_db_to_status rows intentionally never acquire it.
+        if @conf[:hyperv] == 'kvm' && %w[ORDINARY UNKNOWN].include?(vm[:memory_observation]) &&
+                vm[:memory_observation_at].is_a?(Integer) && vm[:memory_observation_at].positive?
+            memory = ", MEMORY_OBSERVATION=\"#{vm[:memory_observation]}\", " \
+                     "MEMORY_OBSERVED_AT=\"#{vm[:memory_observation_at]}\""
+        end
         "VM = [ ID=\"#{vm[:id]}\", DEPLOY_ID=\"#{vm[:deploy_id]}\", " \
-        " STATE=\"#{state}\" ]\n"
+        " STATE=\"#{state}\"#{memory} ]\n"
     end
 
     def vm_db_to_status(vm, state = vm[col_name_to_idx('state')])

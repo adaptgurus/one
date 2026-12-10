@@ -1,4 +1,5 @@
 #!/bin/bash
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
 
 # -------------------------------------------------------------------------- #
 # Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #
@@ -20,17 +21,56 @@ source $(dirname $0)/../../etc/vmm/kvm/kvmrc
 source $(dirname $0)/../../scripts_common.sh
 
 deploy_id=$1
+expected_name=""
+if [ "$3" = "CCV1" ]; then
+    expected_name="$4"
+    [[ "$expected_name" =~ ^one-[0-9]+$ ]] || exit 1
+    [ "${LAYERSENTRY_CCV1_REMOTE_CHECKED:-}" = "2" ] || exit 1
+    if ! kvm_confidential_local_connection; then
+        error_message "Qualified local confidential domain absence cannot be established"
+        exit 1
+    fi
+fi
 
-domxml="$(virsh --connect "$LIBVIRT_URI" dumpxml "$deploy_id" 2>/dev/null)"
+if [ -n "$expected_name" ]; then
+    kvm_domain_absence "$deploy_id" "$expected_name"
+    case $? in
+        0)
+            if [ -f /etc/one/onedrs-shared-security-host.json ]; then
+                sudo -n /usr/libexec/onedrs-shared-security observe-stopped-uuid "$deploy_id" >/dev/null || exit 1
+            fi
+            printf 'CCV1_ABSENT\n'
+            exit 0 ;;
+        1) ;;
+        *) error_message "Protected cancel domain identity unavailable"; exit 1 ;;
+    esac
+    domxml=$(kvm_protected_stopping_xml "$deploy_id" "$expected_name") || {
+        error_message "Protected cancel domain details unavailable"
+        exit 1
+    }
+else
+    domxml="$(virsh --connect "$LIBVIRT_URI" dumpxml "$deploy_id" 2>/dev/null)"
+fi
 shared_security=false
 if [[ "$domxml" == *'urn:layersentry:onedrs:shared-security:1'* ]]; then
     shared_security=true
 fi
 
 if $shared_security || [ -f /etc/one/onedrs-shared-security-host.json ]; then
+    ls_vid="${3:-}"
     ls_request="${5:-}"
-    sudo -n /usr/libexec/onedrs-shared-security stop "${3:-}" "$deploy_id" CANCEL \
-        "${ls_request#ONE_DRS_REQUEST=}" "${6:-}" >/dev/null
+    ls_op="${6:-}"
+    if [ -n "$expected_name" ]; then
+        if $shared_security; then
+            error_message "Conflicting shared and protected lifecycle owners"
+            exit 1
+        fi
+        ls_vid="$5"
+        ls_request="$7"
+        ls_op="$8"
+    fi
+    sudo -n /usr/libexec/onedrs-shared-security stop "$ls_vid" "$deploy_id" CANCEL \
+        "${ls_request#ONE_DRS_REQUEST=}" "$ls_op" >/dev/null
     ls_result=$?
     [ "$ls_result" -eq 0 ] && exit 0
     if [ "$ls_result" -ne 3 ] || $shared_security; then
@@ -43,18 +83,24 @@ TIMEOUT=60
 
 function destroy_and_monitor
 {
-    # Get datastore path to get vm.xml
-    DATASTORE="$(/var/tmp/one/vgpu "DATASTORE" "$deploy_id")"
+    kvm_domain_absence "$deploy_id" "$expected_name"
+    local presence=$?
+    [ "$presence" -eq 0 ] && return 0
+    [ "$presence" -eq 1 ] || return 1
 
-    virsh --connect $LIBVIRT_URI --readonly dominfo $deploy_id > /dev/null 2>&1 || return 0
+    # Only ordinary workloads can have native mediated GPU state.
+    if [ -z "$expected_name" ]; then
+        DATASTORE="$(/var/tmp/one/vgpu "DATASTORE" "$deploy_id")"
+    fi
 
-    virsh --connect $LIBVIRT_URI destroy $deploy_id
+    virsh --connect "$LIBVIRT_URI" destroy "$deploy_id" || return 1
+    kvm_domain_absence "$deploy_id" "$expected_name" || return 1
 
-    # Destroy vGPU (only if suported by node)
-    (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$DATASTORE/vm.xml"
-
-    virsh --connect $LIBVIRT_URI --readonly dominfo $deploy_id > /dev/null 2>&1
-    [ "x$?" != "x0" ]
+    # Destroy vGPU (only if supported by node)
+    if [ -z "$expected_name" ]; then
+        (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "DELETE" "$DATASTORE/vm.xml"
+    fi
+    return 0
 }
 
 retry $TIMEOUT destroy_and_monitor
@@ -74,4 +120,9 @@ fi
 # Compact memory
 if [ "x$CLEANUP_MEMORY_ON_STOP" = "xyes" ]; then
     (sudo -l | grep -q sysctl) && (sudo -n sysctl vm.drop_caches=3 vm.compact_memory=1 &>/dev/null &) || true
+fi
+
+if [ -n "$expected_name" ]; then
+    kvm_domain_absence "$deploy_id" "$expected_name" || exit 1
+    printf 'CCV1_ABSENT\n'
 fi

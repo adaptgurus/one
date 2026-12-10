@@ -173,18 +173,17 @@ int HostPool::update(PoolObjectSQL * objsql)
         return -1;
     }
 
-    if ( HookStateHost::trigger(host) )
-    {
-        std::string event = HookStateHost::format_message(host);
-
-        Nebula::instance().get_hm()->trigger_send_event(event);
-    }
+    const bool changed = HookStateHost::trigger(host);
+    std::string event = changed ? HookStateHost::format_message(host) : "";
 
     host->set_prev_state();
-
+    const int rc = host->update(db);
+    if (rc != 0)
+        return rc;
+    if (changed)
+        Nebula::instance().get_hm()->trigger_send_event(event);
     Nebula::instance().get_im()->update_host(host);
-
-    return host->update(db);
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */

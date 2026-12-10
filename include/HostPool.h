@@ -202,7 +202,12 @@ public:
             admission.finish(0);
             return -1;
         }
-        host->add_capacity(sr);
+        if (host->add_capacity(sr) != 0)
+        {
+            error = "Checked host capacity allocation refused";
+            admission.finish(-1);
+            return -2;
+        }
         // PCI/NUMA allocation can update the VM template through capacity
         // pointers. Its pending record must be durable before the host ledger,
         // so restart can release/reuse the exact committed allocation.
@@ -275,7 +280,14 @@ public:
             admission.finish(0);
             return -2;
         }
-        host->add_capacity(sr);
+        // The original host lock covers both OneDRS demand authorization
+        // and the encrypted context reservation; neither can be superseded.
+        if (host->add_capacity(sr) != 0)
+        {
+            if (error) *error = "Host encryption capacity allocation refused";
+            admission.finish(-1);
+            return -2;
+        }
         if (enforce && persist_request && persist_request() != 0)
         {
             if (error) *error = "Enforced capacity admission could not persist VM allocation metadata";
@@ -284,7 +296,8 @@ public:
         }
         const int rc = update(host.get());
         const int committed = admission.finish(rc);
-        if (enforce && (rc != 0 || (!restore_source && committed != 0)))
+        if ((enforce || memory_encryption::requires_protection(sr.encryption_profile)) &&
+            (rc != 0 || (!restore_source && committed != 0)))
         {
             if (error) *error = "Enforced capacity admission could not persist host accounting";
             return -3;

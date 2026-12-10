@@ -174,6 +174,11 @@ public:
      *  @return true if the backup needs to include volatile disks
      */
     Mode mode() const;
+    bool cbt_mode() const
+    {
+        std::string value;
+        return mode() == INCREMENT && config.get("INCREMENT_MODE", value) && value == "CBT";
+    }
 
     /**
      *  Set of functions to manipulate the LAST_* attributes referring to

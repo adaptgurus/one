@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "ImageManager.h"
+#include "ConfidentialDependentDestruction.h"
 #include "NebulaLog.h"
 #include "ImagePool.h"
 #include "SyncRequest.h"
@@ -29,7 +30,8 @@ using namespace std;
 /* -------------------------------------------------------------------------- */
 
 unique_ptr<Image> ImageManager::acquire_image(int vm_id, int image_id,
-                                              bool attach, string& error)
+                                              bool attach, string& error,
+                                              const confidential_dependent::RecoveryConsumer* recovery)
 {
     int     rc;
 
@@ -44,7 +46,7 @@ unique_ptr<Image> ImageManager::acquire_image(int vm_id, int image_id,
         return nullptr;
     }
 
-    rc = acquire_image(vm_id, img.get(), attach, error);
+    rc = acquire_image(vm_id, img.get(), attach, error, recovery);
 
     if ( rc != 0 )
     {
@@ -73,7 +75,7 @@ unique_ptr<Image> ImageManager::acquire_image(int vm_id, const string& name, int
         return nullptr;
     }
 
-    rc = acquire_image(vm_id, img.get(), attach, error);
+    rc = acquire_image(vm_id, img.get(), attach, error, nullptr);
 
     if ( rc != 0 )
     {
@@ -85,7 +87,8 @@ unique_ptr<Image> ImageManager::acquire_image(int vm_id, const string& name, int
 
 /* -------------------------------------------------------------------------- */
 
-int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& error)
+int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& error,
+                                const confidential_dependent::RecoveryConsumer* recovery)
 {
     int rc = 0;
 
@@ -112,6 +115,38 @@ int ImageManager::acquire_image(int vm_id, Image *img, bool attach, string& erro
 
             error = oss.str();
             return -1;
+    }
+
+    const bool protected_image=confidential_dependent::protected_object(*img,"IMAGE");
+    if (protected_image != (recovery!=nullptr))
+    {
+        error="Protected recovery images require their original held allocation";
+        return -1;
+    }
+    if (protected_image)
+    {
+        constexpr const char* claim="LAYERSENTRY_CONFIDENTIAL_IMAGE_CONSUMER";
+        std::string scope,operation,binding;
+        if (!confidential_dependent::binding(*img,"IMAGE",binding) ||
+            !confidential_dependent::scalar_digest(*img,"LAYERSENTRY_RECOVERY_SCOPE",scope) ||
+            !img->get_template_attribute("LAYERSENTRY_RECOVERY_OPERATION",operation) ||
+            operation.empty() || operation!=recovery->operation || scope!=recovery->scope ||
+            recovery->uid!=img->get_uid() || recovery->gid!=img->get_gid() ||
+            attach || vm_id<0 || img->get_state()!=Image::READY ||
+            img->get_running()!=0 || img->get_cloning()!=0 ||
+            confidential_dependent::present(*img,claim))
+        {
+            error="Protected recovery image already consumed or not eligible";
+            return -1;
+        }
+        // Persist before adding the ordinary native consumer accounting.
+        // Never clear this allocation claim on rollback/VM destruction.
+        img->replace_template_attribute(claim,std::to_string(vm_id));
+        if (ipool->update(img)!=0)
+        {
+            error="Protected recovery image consumer claim requires reconciliation";
+            return -1;
+        }
     }
 
     img->get_template_attribute("PERSISTENT_TYPE", persistent_type);
@@ -459,7 +494,8 @@ int ImageManager::enable_image(int iid, bool to_enable, string& error_str)
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
-int ImageManager::delete_image(int iid, string& error_str)
+int ImageManager::delete_image(int iid, string& error_str,
+                               const confidential_dependent::Grant* grant)
 {
     string   source;
     string   img_tmpl;
@@ -503,6 +539,24 @@ int ImageManager::delete_image(int iid, string& error_str)
     {
         error_str = "Image does not exist";
         return -1;
+    }
+
+    const bool protected_image=confidential_dependent::protected_object(*img,"IMAGE");
+    if (protected_image || grant)
+    {
+        // Ordinary cleanup, force deletion, duplicate DELETE dispatch and
+        // deletion with a live VM/clone consumer are not recovery authority.
+        if (!protected_image || !grant ||
+            !confidential_dependent::verify(*img,"IMAGE",*grant) ||
+            (img->get_state()!=Image::READY && img->get_state()!=Image::DISABLED) ||
+            img->get_running()!=0 || !img->get_running_ids().empty() ||
+            img->get_cloning()!=0 || img->is_locked() || img->get_source().empty() ||
+            img->get_type()==Image::BACKUP ||
+            confidential_dependent::present(*img,"FORCE_DELETE"))
+        {
+            error_str="Original protected image destruction custody is not established";
+            return -1;
+        }
     }
 
     // Check associted VM state for backups. Note VM can no longer exist
@@ -627,13 +681,33 @@ int ImageManager::delete_image(int iid, string& error_str)
 
         image_msg_t msg(ImageManagerMessages::RM, "", iid, drv_msg);
 
-        imd->write(msg);
-
-        img->set_state(Image::DELETE);
-
-        img->clear_cloning_id();
-
-        ipool->update(img.get());
+        if (protected_image)
+        {
+            // Persist native removal intent BEFORE the irreversible driver
+            // effect. A lost response or expiry leaves DELETE for independent
+            // reconciliation; a second call cannot reissue that effect.
+            if (!confidential_dependent::verify(*img,"IMAGE",*grant))
+            {
+                error_str="Protected image destruction authorization expired";
+                return -1;
+            }
+            img->set_state(Image::DELETE);
+            img->clear_cloning_id();
+            if (ipool->update(img.get())!=0 ||
+                !confidential_dependent::verify(*img,"IMAGE",*grant))
+            {
+                error_str="Protected image destruction intent requires reconciliation";
+                return -1;
+            }
+            imd->write(msg);
+        }
+        else
+        {
+            imd->write(msg);
+            img->set_state(Image::DELETE);
+            img->clear_cloning_id();
+            ipool->update(img.get());
+        }
 
         img.reset();
     }
@@ -680,6 +754,11 @@ int ImageManager::can_clone_image(int cloning_id, ostringstream&  oss_error)
         return -1;
     }
 
+    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    {
+        oss_error << "Protected recovery image cannot be cloned";
+        return -1;
+    }
     if (img->get_type() == Image::BACKUP)
     {
         oss_error << "Cannoe clone backup images";
@@ -728,6 +807,11 @@ int ImageManager::set_clone_state(
         return -1;
     }
 
+    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    {
+        error = "Protected recovery image cannot be cloned";
+        return -1;
+    }
     if (img->get_type() == Image::BACKUP)
     {
         error = "Cannoe clone backup images";

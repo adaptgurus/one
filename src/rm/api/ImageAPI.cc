@@ -15,6 +15,8 @@
 /* -------------------------------------------------------------------------- */
 
 #include "ImageAPI.h"
+#include "ConfidentialDependentDestruction.h"
+#include "AclManager.h"
 #include "Nebula.h"
 #include "DatastorePool.h"
 #include "MarketPlacePool.h"
@@ -37,6 +39,12 @@ Request::ErrorCode ImageAPI::del_image(int oid,
         att.resp_id = oid;
 
         return Request::NO_EXISTS;
+    }
+
+    if (confidential_dependent::protected_object(*img,"IMAGE"))
+    {
+        att.resp_msg="Protected recovery image requires independent destruction authority";
+        return Request::AUTHORIZATION;
     }
 
     if (img->is_locked())
@@ -70,6 +78,30 @@ Request::ErrorCode ImageAPI::del_image(int oid,
 
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
+
+Request::ErrorCode ImageAPI::confidential_destroy(int oid,const std::string& binding,
+    const std::string& settlement,const std::string& issued,const std::string& expires,
+    const std::string& signature,RequestAttributes& att)
+{
+    if (att.uid!=0)
+    {
+        att.resp_msg="Protected destruction requires the native administrator";
+        return Request::AUTHORIZATION;
+    }
+    if (auto img=ipool->get_ro(oid))
+        img->to_xml(att.extra_xml);
+    else
+    {
+        att.resp_id=oid;
+        return Request::NO_EXISTS;
+    }
+    const confidential_dependent::Grant grant{binding,settlement,issued,expires,signature};
+    auto& nd=Nebula::instance();
+    if (nd.get_imagem()->delete_image(oid,att.resp_msg,&grant)!=0)
+        return Request::ACTION;
+    nd.get_aclm()->del_resource_rules(oid,PoolObjectSQL::IMAGE);
+    return Request::SUCCESS;
+}
 
 Request::ErrorCode ImageAPI::clone(int source_id,
                                    const std::string& name,

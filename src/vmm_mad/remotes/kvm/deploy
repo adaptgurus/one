@@ -1,4 +1,5 @@
 #!/bin/bash
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
 
 # -------------------------------------------------------------------------- #
 # Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #
@@ -18,18 +19,240 @@
 
 source $(dirname $0)/../../etc/vmm/kvm/kvmrc
 source $(dirname $0)/../../scripts_common.sh
+source "$(dirname "$0")/memory_encryption_guard.sh" || exit 1
 
 DEP_FILE=$1
 DEP_FILE_LOCATION=$(dirname $DEP_FILE)
 
-mkdir -p $DEP_FILE_LOCATION
-cat > $DEP_FILE
+mkdir -p "$DEP_FILE_LOCATION" || exit 1
+cat > "$DEP_FILE" || exit 1
+
+#-------------------------------------------------------------------------------
+# Bind the launch policy to the native VM record, not raw deployment XML.
+# The exec driver writes vm.xml before invoking deploy.
+#-------------------------------------------------------------------------------
+VM_RECORD="$DEP_FILE_LOCATION/vm.xml"
+profile_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION)' "$VM_RECORD" 2>/dev/null) || {
+    error_message "Cannot read native VM memory-encryption request"
+    exit 1
+}
+record_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE)' "$VM_RECORD" 2>/dev/null) || exit 1
+record_alias_count=$(xmllint --nonet --xpath 'count(/VM/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="TEMPLATE"])' "$VM_RECORD" 2>/dev/null) || exit 1
+profile_alias_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="MEMORY_ENCRYPTION"])' "$VM_RECORD" 2>/dev/null) || exit 1
+if [ "$record_count" != "1" ] || [ "$record_alias_count" != "1" ] || [ "$profile_count" != "$profile_alias_count" ]; then
+    error_message "Native VM template missing or ambiguous"
+    exit 1
+fi
+expected_policy=""
+case "$profile_count" in
+    0) ;;
+    1)
+        field_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION/*)' "$VM_RECORD" 2>/dev/null) || exit 1
+        profile=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE)' "$VM_RECORD" 2>/dev/null) || exit 1
+        malformed_fields=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/MEMORY_ENCRYPTION/@* | /VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE/@* | /VM/TEMPLATE/MEMORY_ENCRYPTION/TYPE/* | /VM/TEMPLATE/MEMORY_ENCRYPTION/text()[normalize-space(.)!=""])' "$VM_RECORD" 2>/dev/null) || exit 1
+        if [ "$field_count" != "1" ] || [ "$malformed_fields" != "0" ]; then
+            error_message "Invalid native memory-encryption request"
+            exit 1
+        fi
+        case "$profile" in
+            SEV) expected_policy=3 ;;
+            SEV-ES) expected_policy=7 ;;
+            *) error_message "Unsupported native memory-encryption request"; exit 1 ;;
+        esac
+        ;;
+    *) error_message "Ambiguous native memory-encryption request"; exit 1 ;;
+esac
+
+# Distinguish the exact native recovery owner from ordinary legacy guests.
+# Never let a shadow, duplicate or malformed marker select an ordinary
+# launch policy. These fields originate from the native held allocation.
+recovery_count=$(xmllint --nonet --xpath 'count(/VM/USER_TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="LAYERSENTRY_CONFIDENTIAL_STAGE"] | /VM/TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="LAYERSENTRY_CONFIDENTIAL_STAGE"])' "$VM_RECORD" 2>/dev/null) || exit 1
+recovery_binding=""
+if [ "$recovery_count" != "0" ]; then
+    if [ "$recovery_count" != "1" ] || [ -z "$expected_policy" ]; then
+        error_message "Invalid original protected recovery launch marker"
+        exit 1
+    fi
+    recovery_binding="CCRS1"
+    for field in LAYERSENTRY_RECOVERY_SCOPE LAYERSENTRY_CONFIDENTIAL_STAGE LAYERSENTRY_RECOVERY_REQUEST LAYERSENTRY_CONFIDENTIAL_TEMPLATE_RECEIPT; do
+        alias_count=$(xmllint --nonet --xpath "count(/VM/USER_TEMPLATE/*[translate(local-name(),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ')='$field'] | /VM/TEMPLATE/*[translate(local-name(),'abcdefghijklmnopqrstuvwxyz','ABCDEFGHIJKLMNOPQRSTUVWXYZ')='$field'])" "$VM_RECORD" 2>/dev/null) || exit 1
+        exact_count=$(xmllint --nonet --xpath "count(/VM/USER_TEMPLATE/$field)" "$VM_RECORD" 2>/dev/null) || exit 1
+        malformed=$(xmllint --nonet --xpath "count(/VM/USER_TEMPLATE/$field/@* | /VM/USER_TEMPLATE/$field/*)" "$VM_RECORD" 2>/dev/null) || exit 1
+        value=$(xmllint --nonet --xpath "string(/VM/USER_TEMPLATE/$field)" "$VM_RECORD" 2>/dev/null) || exit 1
+        if [ "$alias_count" != "1" ] || [ "$exact_count" != "1" ] || [ "$malformed" != "0" ] ||
+           ! [[ "$value" =~ ^[0-9a-f]{64}$ ]] || ! [[ "$value" =~ [1-9a-f] ]]; then
+            error_message "Invalid original protected recovery launch binding"
+            exit 1
+        fi
+        recovery_binding="$recovery_binding:$value"
+    done
+    # Exact hexadecimal policy including NOSEND (bit 3).
+    case "$expected_policy" in
+        3) expected_policy=b ;;
+        7) expected_policy=f ;;
+        *) exit 1 ;;
+    esac
+fi
+
+# Accept exactly the native legacy policy, including no-debug, no-key-
+# sharing and, for protected recovery, no-platform-transfer. XML alone
+# is not a hardware attestation.
+verify_launch_policy() {
+    kvm_verify_launch_policy "$1" "$expected_policy" yes
+}
+
+if ! verify_launch_policy "$(cat "$DEP_FILE")"; then
+    error_message "Deployment XML does not match the native memory-encryption request"
+    exit 1
+fi
+
+DOMAIN_ID=$(xmllint --nonet --xpath '/domain/name/text()' "$DEP_FILE") || exit 1
+
+# The original confidential action and the native durable attempt are a
+# single launch kind. Neither can be inferred from a later UUID or receipt.
+VM_XML=$(cat "$VM_RECORD") || exit 1
+case "$expected_policy" in
+    "") MEMORY_MODE=NONE ;;
+    3|b) MEMORY_MODE=SEV ;;
+    7|f) MEMORY_MODE=SEV-ES ;;
+    *) exit 1 ;;
+esac
+MEMORY_ATTEMPT=$(kvm_memory_attempt "$VM_XML" "$MEMORY_MODE") || {
+    error_message "Native launch attempt is missing or ambiguous"
+    exit 1
+}
+MEMORY_GENERATION=""
+if [ -n "$expected_policy" ]; then
+    MEMORY_GENERATION=$(kvm_memory_generation "$VM_XML") || exit 1
+    [[ $(kvm_memory_expected_policy "$VM_XML" "$MEMORY_MODE") == "$expected_policy" ]] || exit 1
+    DEP_FILE_LOCATION=$(kvm_memory_deployment_parent "$VM_XML" "$DEP_FILE") || exit 1
+    DEP_FILE="$DEP_FILE_LOCATION/$(basename -- "$DEP_FILE")"
+    VM_RECORD="$DEP_FILE_LOCATION/vm.xml"
+    DEP_DIRECTORY_IDENTITY=$(stat -c '%d:%i' -- "$DEP_FILE_LOCATION") || exit 1
+fi
+EXPECTED_UUID=$(kvm_memory_xpath "$(cat "$DEP_FILE")" 'string(/domain/uuid)') || exit 1
+if ! kvm_memory_domain_matches "$(cat "$DEP_FILE")" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION"; then
+    error_message "Native deployment differs from its exact original launch tuple"
+    exit 1
+fi
+unset VM_XML
+
+
+import_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/IMPORTED)' "$VM_RECORD" 2>/dev/null) || exit 1
+if [ "$import_count" != "0" ]; then
+    imported=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/IMPORTED)' "$VM_RECORD" 2>/dev/null) || exit 1
+    original_uuid=$(xmllint --nonet --xpath 'string(/VM/DEPLOY_ID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    assigned_uuid=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/OS/UUID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    history_seq=$(xmllint --nonet --xpath 'string(/VM/HISTORY_RECORDS/HISTORY[last()]/SEQ)' "$VM_RECORD" 2>/dev/null) || exit 1
+    uuid_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+    if [ "$import_count" != "1" ] || [ "$imported" != "YES" ] || [ -n "$expected_policy" ] ||
+       ! [[ "$original_uuid" =~ $uuid_pattern && "$assigned_uuid" =~ $uuid_pattern &&
+            "$history_seq" =~ ^(0|[1-9][0-9]{0,9})$ ]]; then
+        error_message "Imported KVM identity or confidentiality is unqualified"
+        exit 1
+    fi
+    kvm_domain_absence "$original_uuid" ""
+    original_presence=$?
+    if [ "$original_presence" = "1" ]; then
+        original_xml=$(timeout 15s virsh --connect "$LIBVIRT_URI" --readonly dumpxml "$original_uuid") || exit 1
+        observed_uuid_count=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'count(/domain/uuid)' - 2>/dev/null) || exit 1
+        observed_uuid=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'string(/domain/uuid)' - 2>/dev/null) || exit 1
+        observed_name=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'string(/domain/name)' - 2>/dev/null) || exit 1
+        observed_type=$(printf '%s\n' "$original_xml" | xmllint --nonet --xpath 'string(/domain/@type)' - 2>/dev/null) || exit 1
+        if [ "$observed_uuid_count" != "1" ] || [ "${observed_uuid,,}" != "${original_uuid,,}" ] ||
+           [ "$observed_type" != "kvm" ] || [ -z "$observed_name" ] ||
+           [[ "$observed_name" =~ ^one-[0-9]+$ ]] ||
+           ! kvm_verify_launch_policy "$original_xml" "" no; then
+            error_message "Original imported KVM domain is not an ordinary unmanaged domain; import refused"
+            exit 1
+        fi
+    elif [ "$original_presence" != "0" ] || [ "$history_seq" = "0" ] ||
+         [ "${original_uuid,,}" != "${assigned_uuid,,}" ] ||
+         ! kvm_domain_absence "$assigned_uuid" "$DOMAIN_ID"; then
+        error_message "Original imported domain or managed cold-restart identity unresolved"
+        exit 1
+    fi
+fi
+
+if [ -n "$expected_policy" ]; then
+    if [ "${LAYERSENTRY_CCV1_REMOTE_CHECKED:-}" != "2" ]; then
+        error_message "Protected launch requires the matched native remote entrypoint"
+        exit 1
+    fi
+    if ! kvm_confidential_local_connection; then
+        error_message "Confidential V1 requires the qualified local system libvirt connection"
+        exit 1
+    fi
+
+    # Reject serialized state from unqualified recovery before touching
+    # firmware variables, device preparation or the original vTPM directory.
+    # Case aliases and copies in TEMPLATE are not an authorized import.
+    injected_tpm=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="TPM_STATE"] | /VM/USER_TEMPLATE/*[translate(local-name(),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")="TPM_STATE"])' "$VM_RECORD" 2>/dev/null) || exit 1
+    if [ "$injected_tpm" != "0" ]; then
+        error_message "Unqualified confidential TPM state import"
+        exit 1
+    fi
+
+    # A confidential guest must not execute until its effective libvirt
+    # domain XML has been read back and checked. Never pause ordinary VMs.
+    vm_id=$(xmllint --nonet --xpath 'string(/VM/ID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    if ! [[ "$vm_id" =~ ^[0-9]+$ ]] || [ "$DOMAIN_ID" != "one-$vm_id" ]; then
+        error_message "Confidential domain identity does not match native VM record"
+        exit 1
+    fi
+    native_uuid=$(xmllint --nonet --xpath 'string(/VM/TEMPLATE/OS/UUID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    native_uuid_count=$(xmllint --nonet --xpath 'count(/VM/TEMPLATE/OS/UUID)' "$VM_RECORD" 2>/dev/null) || exit 1
+    configured_uuid=$(xmllint --nonet --xpath 'string(/domain/uuid)' "$DEP_FILE" 2>/dev/null) || exit 1
+    configured_uuid_count=$(xmllint --nonet --xpath 'count(/domain/uuid)' "$DEP_FILE" 2>/dev/null) || exit 1
+    if [ "$native_uuid_count" != "1" ] || [ "$configured_uuid_count" != "1" ] ||
+       ! [[ "$native_uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] ||
+       [ "${native_uuid,,}" != "${configured_uuid,,}" ]; then
+        error_message "Confidential domain UUID does not match native VM record"
+        exit 1
+    fi
+    # An unsuccessful lookup is not proof of absence. A successful inventory
+    # of both identity namespaces is required, even after a previous failure.
+    domain_uuids=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --uuid) || exit 1
+    domain_names=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --name) || exit 1
+    if printf '%s\n' "$domain_uuids" | grep -Fxiq -- "$native_uuid" ||
+       printf '%s\n' "$domain_names" | grep -Fxq -- "$DOMAIN_ID"; then
+        error_message "Confidential domain identity already exists; reconcile before retry"
+        exit 1
+    fi
+fi
+
+# Reserve the original attempt once, after read-only admission and before
+# firmware, device, network-post or guest effects. Never replace its intent.
+if [ -n "$expected_policy" ]; then
+    attempt_dir="$DEP_FILE_LOCATION/.ls-native-launch-$MEMORY_ATTEMPT"
+    if ! mkdir -m 700 "$attempt_dir"; then
+        error_message "Protected launch attempt already exists; original outcome requires reconciliation"
+        exit 1
+    fi
+    if ! (umask 077; set -o noclobber; printf '%s %s %s %s\n' "$MEMORY_GENERATION" "${native_uuid,,}" "$MEMORY_ATTEMPT" "$DEP_DIRECTORY_IDENTITY" > "$attempt_dir/intent") ||
+       ! sync "$attempt_dir/intent" || ! sync -f "$attempt_dir" || ! sync -f "$DEP_FILE_LOCATION"; then
+        error_message "Protected launch intent could not be retained before dispatch"
+        exit 1
+    fi
+fi
+
+emit_joined_launch_receipt() {
+    local identity observed_uuid observed_attempt observed_boot observed_runtime observed_generation
+    identity=$(kvm_memory_live_identity "$DOMAIN_ID" "$MEMORY_MODE" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION") || return 1
+    read -r observed_uuid observed_attempt observed_boot observed_runtime observed_generation <<< "$identity"
+    [[ "$observed_uuid" == "$UUID" && "$observed_attempt" == "$MEMORY_ATTEMPT" && "$observed_generation" == "$MEMORY_GENERATION" ]] || return 1
+    printf '%s %s LS_NATIVE_LAUNCH_VERIFIED %s\n' "$MEMORY_GENERATION" "$UUID" "$MEMORY_ATTEMPT"
+}
 
 # Native enrollment renders this immutable domain from protected catalog bytes.
 # The root authority owns both create and resume, including their durable
 # attempt records. No legacy seed, TPM restore or second virsh create may run.
 ls_shared="$(xmllint --xpath 'count(/domain/metadata/*[namespace-uri()="urn:layersentry:onedrs:shared-security:1" and local-name()="custody"])' "$DEP_FILE" 2>/dev/null)"
-if [ "$ls_shared" != "0" ] && [ -n "$ls_shared" ]; then
+if [ -z "$ls_shared" ] || { [ "$ls_shared" != "0" ] && [ -n "$expected_policy" ]; }; then
+    error_message "Missing or mixed protected deployment ownership"
+    exit 1
+fi
+if [ "$ls_shared" != "0" ]; then
     ls_shared_name="$(xmllint --xpath 'string(/domain/name)' "$DEP_FILE" 2>/dev/null)"
     if ! [[ "$ls_shared" == "1" && "$ls_shared_name" =~ ^one-([0-9]+)$ ]]; then
         error_message "Malformed native shared-state deployment identity"
@@ -137,14 +360,20 @@ fi
 # Create vGPU following NVIDIA official guide:
 #     https://docs.nvidia.com/grid/latest/pdf/grid-vgpu-user-guide.pdf
 #-------------------------------------------------------------------------------
-(sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "CREATE" "$DEP_FILE_LOCATION/vm.xml"
+# Protected legacy memory profiles exclude PCI/vGPU devices at native
+# admission. Do not invoke an unrelated privileged vGPU preparation helper.
+if [ -z "$expected_policy" ]; then
+    (sudo -l | grep -q vgpu) && sudo /var/tmp/one/vgpu "CREATE" "$DEP_FILE_LOCATION/vm.xml"
+fi
 
 #---------------------------------------------------------------------------
 # Recover vTPM directory
 #---------------------------------------------------------------------------
 
+# Confidential serialized state was rejected before firmware/device
+# preparation. Existing same-site state is not an imported recovery archive.
 # If there's no saved TPM, try to get it from template (after backup restores)
-if [ ! -d "$DEP_FILE_LOCATION/tpm" ]; then
+if [ -z "$expected_policy" ] && [ ! -d "$DEP_FILE_LOCATION/tpm" ]; then
     {
         xmllint --nocdata --xpath 'VM/USER_TEMPLATE/TPM_STATE/text()' "$DEP_FILE_LOCATION/vm.xml" \
             | base64 -d | tar zxf - -C "$DEP_FILE_LOCATION";
@@ -160,16 +389,121 @@ fi
 # LayerSentry security-state preboot verification before the domain starts.
 if [ -n "$ls_ss" ]; then sudo -n /usr/libexec/layersentry-vm-security-state verify-preboot "$ls_ss_dep" "$ls_ss_vm" || { error_message "LayerSentry security-state preboot verification refused"; exit -1; }; fi
 
-DATA=`virsh --connect $LIBVIRT_URI create $DEP_FILE`
-
-if [ "x$?" != "x0" ]; then
-    error_message "Could not create domain from $DEP_FILE"
-    exit -1
+# Recheck the final transformed deployment immediately before the sole
+# original launch path. This does not create or resume a second domain.
+if ! kvm_memory_domain_matches "$(cat "$DEP_FILE")" "$DOMAIN_ID" "$MEMORY_MODE" "$EXPECTED_UUID" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION"; then
+    error_message "Final native deployment differs from original launch admission"
+    exit 1
 fi
 
-DOMAIN_ID=$(xmllint --xpath '/domain/name/text()' "$DEP_FILE")
-UUID=$(virsh --connect $LIBVIRT_URI dominfo $DOMAIN_ID | awk '/UUID:/ {print $2}')
+# Recovery-owned legacy SEV guests use the independent launch owner.
+# The helper creates a paused guest with the owner DH certificate/session,
+# verifies the signed encrypted secret packet, injects it and only then
+# resumes vCPUs. Never fall back to the ordinary legacy encryption path.
+if [ -n "$recovery_binding" ]; then
+    launch_helper=/usr/libexec/layersentry/layersentry-confidential-sev-launch
+    for directory in /usr /usr/libexec /usr/libexec/layersentry; do
+        if [ -L "$directory" ] || [ ! -d "$directory" ] ||
+           [ "$(stat -c '%u' -- "$directory")" != "0" ]; then
+            error_message "Protected launch helper directory is not independently installed"
+            exit 1
+        fi
+        mode=$(stat -c '%a' -- "$directory") || exit 1
+        if ! [[ "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 0022) != 0 )); then
+            error_message "Protected launch helper directory is mutable"
+            exit 1
+        fi
+    done
+    if [ -L "$launch_helper" ] || [ ! -f "$launch_helper" ] || [ ! -x "$launch_helper" ] ||
+       [ "$(stat -c '%u' -- "$launch_helper")" != "0" ]; then
+        error_message "Independent SEV launch helper missing"
+        exit 1
+    fi
+    mode=$(stat -c '%a' -- "$launch_helper") || exit 1
+    if ! [[ "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 06022) != 0 )); then
+        error_message "Protected launch helper is mutable or privileged"
+        exit 1
+    fi
+    UUID=$("$launch_helper" --vm-record "$VM_RECORD" --deployment "$DEP_FILE") || {
+        error_message "Independent launch-secret injection refused; original outcome requires reconciliation"
+        exit 1
+    }
+    if [ "$UUID" != "${native_uuid,,}" ]; then
+        error_message "Independent SEV launch result identity differs"
+        exit 1
+    fi
+    emit_joined_launch_receipt || {
+        error_message "Protected running launch identity could not be verified"
+        exit 1
+    }
+    exit 0
+fi
 
+if [ -n "$expected_policy" ]; then
+    if ! kvm_domain_absence "$native_uuid" "$DOMAIN_ID"; then
+        error_message "Confidential domain absence is not established at launch"
+        exit 1
+    fi
+    if ! virsh --connect "$LIBVIRT_URI" create "$DEP_FILE" --paused >/dev/null; then
+        error_message "Could not create paused confidential domain"
+        exit 1
+    fi
+    UUID=$(virsh --connect "$LIBVIRT_URI" domuuid "$DOMAIN_ID") || {
+        error_message "Paused confidential domain identity unavailable; manual reconciliation required"
+        exit 1
+    }
+    if ! [[ "$UUID" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+        error_message "Paused confidential domain UUID invalid; manual reconciliation required"
+        exit 1
+    fi
+    effective_xml=$(virsh --connect "$LIBVIRT_URI" dumpxml "$UUID") || effective_xml=""
+    effective_name=$(printf '%s' "$effective_xml" | xmllint --nonet --xpath 'string(/domain/name)' - 2>/dev/null)
+    effective_uuid=$(printf '%s' "$effective_xml" | xmllint --nonet --xpath 'string(/domain/uuid)' - 2>/dev/null)
+    paused_state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" domstate "$UUID" 2>/dev/null)
+    if [ "$effective_name" != "$DOMAIN_ID" ] || [ "$effective_uuid" != "$UUID" ] ||
+       [ "${UUID,,}" != "${native_uuid,,}" ] ||
+       [ "$paused_state" != "paused" ] || ! verify_launch_policy "$effective_xml" ||
+       ! kvm_memory_domain_matches "$effective_xml" "$DOMAIN_ID" "$MEMORY_MODE" "$native_uuid" "$MEMORY_ATTEMPT" "$expected_policy" "$MEMORY_GENERATION"; then
+        # Only clean up the newly created domain when its identity can be
+        # confirmed. Never resume an unverified domain or delete an
+        # ambiguously owned resource.
+        if [ "$effective_name" = "$DOMAIN_ID" ] && [ "$effective_uuid" = "$UUID" ] &&
+           [ "${UUID,,}" = "${native_uuid,,}" ] && [ "$paused_state" = "paused" ]; then
+            virsh --connect "$LIBVIRT_URI" destroy "$UUID" >/dev/null ||
+                error_message "Confidential domain cleanup failed; reconcile manually"
+        fi
+        error_message "Effective confidential launch policy could not be verified"
+        exit 1
+    fi
+    if ! virsh --connect "$LIBVIRT_URI" resume "$UUID" >/dev/null; then
+        error_message "Verified confidential domain resume outcome unknown; reconcile before retry"
+        exit 1
+    fi
+    running_state=$(LC_ALL=C virsh --connect "$LIBVIRT_URI" --readonly domstate "$UUID") || exit 1
+    if [ "$running_state" != "running" ]; then
+        error_message "Confidential domain running state not established"
+        exit 1
+    fi
+else
+    DATA=$(virsh --connect $LIBVIRT_URI create $DEP_FILE)
+
+    if [ "x$?" != "x0" ]; then
+        error_message "Could not create domain from $DEP_FILE"
+        exit -1
+    fi
+
+    UUID=$(virsh --connect $LIBVIRT_URI dominfo $DOMAIN_ID | awk '/UUID:/ {print $2}')
+fi
+
+if [ -n "$expected_policy" ]; then
+    # The driver keeps this provisional tuple separate from the final
+    # durable network-post receipt; VNM receives only the exact UUID.
+    emit_joined_launch_receipt || {
+        error_message "Protected running launch identity could not be verified"
+        exit 1
+    }
+    exit 0
+fi
 echo $UUID
 
 #---------------------------------------------------------------------------

@@ -26,6 +26,7 @@
 #include "Image.h"
 #include "NebulaLog.h"
 #include "Backups.h"
+#include "ConfidentialNativeAction.h"
 
 #include <algorithm>
 #include <time.h>
@@ -482,6 +483,60 @@ public:
     {
         return (previous_history!=0);
     };
+
+    std::string confidential_launch_generation() const
+    {
+        return history ? confidential_action.generation(history->seq, history->hid,
+                                                         history->stime) : "";
+    }
+
+    bool begin_confidential_action(const std::string& action)
+    {
+        return hasHistory() && history->seq >= 0 && history->hid >= 0 &&
+               history->stime > 0 &&
+               confidential_action.begin(action, history->seq, history->hid, history->stime);
+    }
+
+    long long confidential_action_sequence() const { return confidential_action.sequence_value(); }
+    bool confidential_action_pending() const { return confidential_action.pending(); }
+    bool has_confidential_recovery_marker() const;
+    bool confidential_recovery_start_binding(std::string& binding) const;
+
+    // Signed terminal authority binds the actual native placement, not just
+    // a recyclable VM number or the original recovery allocation marker.
+    std::string confidential_recovery_terminal_identity() const
+    {
+        if (!history || history->seq < 0 || history->hid < 0 ||
+            history->stime <= 0 || deploy_id.empty() || deploy_id.size() > 128 ||
+            deploy_id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.") != std::string::npos ||
+            confidential_action.sequence_value() <= 0)
+            return "";
+        return "CCAT1:" + deploy_id + ":" + std::to_string(history->hid) +
+            ":" + std::to_string(history->seq) + ":" + std::to_string(history->stime) +
+            ":" + std::to_string(confidential_action.sequence_value());
+    }
+
+    bool confidential_action_matches(const std::string& action) const
+    {
+        return confidential_action.matches(action);
+    }
+
+    bool acknowledge_confidential_action(const std::string& result)
+    {
+        return confidential_action.acknowledge(result);
+    }
+
+    bool confidential_action_result(const std::string& result) const
+    {
+        return confidential_action.has_result(result);
+    }
+
+    void settle_confidential_action() { confidential_action.settle(); }
+
+    bool confidential_generation_matches(const std::string& generation) const
+    {
+        return !generation.empty() && generation == confidential_launch_generation();
+    }
 
     bool is_history_open() const
     {
@@ -2258,6 +2313,8 @@ private:
      *  Deployment specific identification string, as returned by the VM driver
      */
     std::string      deploy_id;
+
+    ConfidentialNativeAction confidential_action;
 
     /**
      *  History record, for the current host

@@ -64,6 +64,8 @@ private:
 
     static constexpr uint32_t POLICY_SEV_ES_REQUIRED = (1u << 2);
 
+    static constexpr uint32_t POLICY_SEND_DISALLOWED = (1u << 3);
+
     int deployment_description(const VirtualMachine * vm,
                                const std::string& fn) const override
     {
@@ -79,6 +81,9 @@ private:
 
     int deployment_description_kvm(const VirtualMachine * v,
                                    const std::string& f) const;
+
+    int validate_memory_encryption(const VirtualMachine* vm, const Host* host,
+                                   const Cluster* cluster, std::string& error) const;
 
     const std::string emulator;
 };

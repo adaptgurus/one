@@ -393,6 +393,8 @@ void VirtualMachineXML::add_requirements(const string& reqs)
 void VirtualMachineXML::get_capacity(HostShareCapacity &sr) const
 {
     sr.vmid = oid;
+    sr.encryption_profile = vm_template ? memory_encryption::from_template(*vm_template) :
+                                          memory_encryption::Profile::INVALID;
 
     sr.pci.clear();
 

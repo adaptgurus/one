@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "DispatchManager.h"
+#include "MemoryEncryptionProfile.h"
 #include "NebulaLog.h"
 #include "Quotas.h"
 #include "Nebula.h"
@@ -234,6 +235,13 @@ void DispatchManager::trigger_poweroff_success(const VirtualMachine& vm)
     trigger_poweroff_completion(vm.get_oid(), "", poweroff_request_identity(vm));
 }
 
+void DispatchManager::trigger_poweroff_verified(const VirtualMachine& vm,
+                                               const std::string& generation)
+{
+    if (generation.empty()) return;
+    trigger_poweroff_completion(vm.get_oid(), "", poweroff_request_identity(vm), generation);
+}
+
 void DispatchManager::trigger_fenced_poweroff(int vid, const std::string& identity)
 {
     if (identity.empty()) return;
@@ -241,9 +249,10 @@ void DispatchManager::trigger_fenced_poweroff(int vid, const std::string& identi
 }
 
 void DispatchManager::trigger_poweroff_completion(int vid, const std::string& physical_identity,
-                                                 const std::string& request_identity)
+                                                 const std::string& request_identity,
+                                                 const std::string& cc_generation)
 {
-    trigger([this, vid, physical_identity, request_identity]
+    trigger([this, vid, physical_identity, request_identity, cc_generation]
     {
         auto vm = vmpool->get(vid);
 
@@ -256,6 +265,16 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
         // A delayed device callback cannot consume a later shutdown intent.
         if (request_identity.empty() && physical_identity.empty() &&
             vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF) return;
+
+        const bool protected_vm = memory_encryption::requires_protection(*vm);
+        if (protected_vm && (!vm->confidential_generation_matches(cc_generation) ||
+            !vm->confidential_action_result("SUCCESS") ||
+            !(vm->confidential_action_matches("SHUTDOWN") || vm->confidential_action_matches("CANCEL")) ||
+            vm->get_lcm_state() != VirtualMachine::SHUTDOWN_POWEROFF))
+        {
+            vm->log("DiM", Log::ERROR, "Ignored unmatched protected poweroff completion");
+            return;
+        }
 
         auto closure_identity = physical_identity;
         if (closure_identity.empty() && vm->get_state() == VirtualMachine::ACTIVE &&
@@ -273,6 +292,8 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
         }
         if (!closure_identity.empty())
         {
+            // A fenced physical plan is not a confidential absence receipt.
+            if (protected_vm) return;
             one_drs_shared_security::PoweroffCompletion completion;
             std::string error;
             if (!one_drs_shared_security::complete_fenced_poweroff(*vm, closure_identity, completion, error))
@@ -315,12 +336,14 @@ void DispatchManager::trigger_poweroff_completion(int vid, const std::string& ph
             vm->set_state(VirtualMachine::POWEROFF);
 
             vm->set_state(VirtualMachine::LCM_INIT);
+            if (protected_vm)
+                vm->settle_confidential_action();
 
             time_t the_time = time(0);
 
             vm->set_running_etime(the_time);
 
-            const bool durable = vm->capacity_enforced() || !vm->plan_action_generation().empty();
+            const bool durable = protected_vm || vm->capacity_enforced() || !vm->plan_action_generation().empty();
             if (vmpool->update_history(vm.get()) != 0 && durable) return;
             if (vmpool->update(vm.get()) != 0 && durable) return;
 

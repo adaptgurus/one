@@ -42,6 +42,10 @@ public:
                                  bool force,
                                  RequestAttributes& att);
 
+    Request::ErrorCode confidential_destroy(int oid, const std::string& binding,
+        const std::string& settlement, const std::string& issued,
+        const std::string& expires, const std::string& signature, RequestAttributes& att);
+
     Request::ErrorCode clone(int source_id,
                              const std::string& name,
                              int ds_id,

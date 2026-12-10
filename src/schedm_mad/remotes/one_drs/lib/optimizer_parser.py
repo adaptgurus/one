@@ -31,6 +31,10 @@ from pulp import COIN_CMD, COINMP_DLL, GLPK_CMD
 from xsdata.formats.dataclass.parsers import XmlParser
 
 from lib.mapper.ilp_optimizer import ILPOptimizer
+from lib.confidential_placement import (
+    STANDARD, UNKNOWN, PROFILES, OVERHEAD_MIB, HostEncryptionCapacity,
+    native_placement_inventory, validate_solution,
+)
 from lib.mapper.benefit import FIELDS as BENEFIT_FIELDS, parse_policy as parse_benefit_policy
 from lib.benefit_inputs import observe as observe_benefit_inputs
 from lib.mapper.model import (
@@ -133,6 +137,10 @@ class OptimizerParser:
         "_curr_alloc",
         "_used_local_dstores",
         "_used_shared_dstores",
+        "_confidential_profiles",
+        "_confidential_capacity",
+        "_confidential_restricted",
+        "_confidential_requirements",
     )
 
     def __init__(self, stdin_data: bytes, mode: str, decision_evidence=None):
@@ -141,6 +149,12 @@ class OptimizerParser:
         from native_automation_context import parse_context
         context = parse_context(stdin_data)
         self._original_input = stdin_data
+        (
+            self._confidential_profiles,
+            self._confidential_capacity,
+            self._confidential_restricted,
+        ) = native_placement_inventory(stdin_data, int(time.time()))
+        self._confidential_requirements = None
         self._automation_context = (json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
                                     if context is not None else None)
         self._solver_guard = self._solver_optimizer = self._solver_proof = None
@@ -246,6 +260,7 @@ class OptimizerParser:
         self._used_shared_dstores = used_shared_dstores
 
     def reserve_proof(self, plan, current_placement, proposed_placement, *, startup_guard=None):
+        self.validate_confidential_plan(plan, current_placement, proposed_placement)
         qualification = self._automation_digest(startup_guard)
         if self._reserve_input is None:
             return None
@@ -271,6 +286,38 @@ class OptimizerParser:
             stranded=self._reserve_input.stranded,
         )
         return AdmissionProof(self._reserve_input.binding, protection, digest, len(plan.action), qualification)
+
+    def validate_confidential_plan(self, plan, current, proposed):
+        requirements = self._confidential_requirements
+        if requirements is None:
+            raise ValueError("Confidential native requirement projection unavailable")
+        capacities = self._confidential_capacity
+        # Revalidate freshness at the existing publication boundary when
+        # the solver actually selected a protected launch. Ordinary plans
+        # never require a positive confidential capability observation.
+        if any(
+            req.state is VMState.PENDING and req.confidential_profile != STANDARD
+            and proposed.get(vid) is not None
+            for vid, req in requirements.items()
+        ):
+            profiles, capacities, restricted = native_placement_inventory(
+                self._original_input, int(time.time())
+            )
+            if profiles != self._confidential_profiles or restricted != self._confidential_restricted:
+                raise ValueError("Original confidential scheduler inventory changed")
+        validate_solution(requirements, current, proposed, capacities)
+        for action in plan.action:
+            req = requirements.get(action.vm_id)
+            if req is None:
+                raise ValueError("Serialized action is outside the original requirement set")
+            if req.native_movement_restricted and req.state is not VMState.PENDING:
+                raise ValueError("Unqualified protected resident action")
+            if req.confidential_profile != STANDARD:
+                allocation = proposed.get(req.id)
+                if (req.state is not VMState.PENDING or action.operation != "deploy"
+                        or allocation is None or action.host_id != allocation.host_id
+                        or action.ds_id != allocation.dstore_id):
+                    raise ValueError("Serialized protected action differs from admitted placement")
 
     @property
     def automation_context(self):
@@ -663,7 +710,11 @@ class OptimizerParser:
             self._apply_fixed_domain_peers(vm_reqs_dict, host_capacities,
                                            fixed_domain_peers, resilience_policy.require_failure_domain_labels, vmg)
 
-        fixed_residents = set()
+        confidential_fixed = {
+            vid for vid, req in vm_reqs_dict.items()
+            if req.native_movement_restricted and req.state is not VMState.PENDING
+        }
+        fixed_residents = set(confidential_fixed)
         if self._reserve_input is not None:
             # Live pinning does not erase qualified crash-recovery destinations
             # from the independent resilience requirement map captured above.
@@ -700,6 +751,14 @@ class OptimizerParser:
                             raise ValueError("Native resident local datastore is no longer eligible")
                         fixed_storage[key] = replace(storage, shared_dstore_ids=[], local_dstore_ids={current_host: [current_ds]})
                 vm_reqs_dict[vid] = replace(requirement, host_ids=requirement.host_ids & {current_host}, storage=fixed_storage)
+                if vid in confidential_fixed:
+                    # Distinguish a confidentiality prohibition from a
+                    # temporary live pin: do not claim crash recovery of
+                    # this resident at a destination that cannot run it.
+                    original = resilience_vm_reqs_dict[vid]
+                    resilience_vm_reqs_dict[vid] = replace(
+                        original, host_ids=original.host_ids & {current_host}, storage=fixed_storage
+                    )
 
         if allowed_migrations == -1:
             migrations = None
@@ -852,6 +911,14 @@ class OptimizerParser:
             and vid in resilience_vm_reqs_dict
         ) if self._reserve_input is not None and self._reserve_input.recovery_only else frozenset()
         degraded = bool(self._reserve_input is not None and self._reserve_input.recovery_only and resilience_policy.enabled)
+        if (resilience_policy.enabled and not degraded
+                and (resilience_policy.host_failure_tolerance > 0
+                     or resilience_policy.failure_domain_tolerance > 0)
+                and any(req.native_movement_restricted for req in resilience_vm_requirements)):
+            # An ordinary native N+K fit is not proof of confidential
+            # cold restart, key release or a safe PCI move. Existing
+            # explicit non-production exemptions retain owner semantics.
+            raise ValueError("Unqualified protected workload cannot acquire a native HA recovery guarantee")
         if degraded:
             selected = set(vm_reqs_dict) - set(background)
             if not recovery or selected != set(recovery):
@@ -878,6 +945,7 @@ class OptimizerParser:
             self._quality_trace["resilience"] = resilience_config.copy()
             self._quality_trace["recovery_only"] = degraded
 
+        self._confidential_requirements = vm_reqs_dict.copy()
         return ILPOptimizer(
             current_placement=curr_placement,
             vm_requirements=list(vm_reqs_dict.values()),
@@ -933,6 +1001,10 @@ class OptimizerParser:
                 vm_state = self._map_vm_requirement_state(vm, vm_req)
             except ValueError as error:
                 raise ValueError(f"VM {vm_req.id}: {error}") from error
+            profile = self._confidential_profiles.get(vm.id, UNKNOWN)
+            restricted = vm.id in self._confidential_restricted or profile != STANDARD
+            if restricted and vm_state is VMState.RESCHED:
+                raise ValueError("Native failed-host recovery is not qualified for protected workload")
             sys_storage, img_storage = self._build_vm_storage(vm, vm_req)
             cpu_current = float(vm.monitoring.cpu or 0)
             cpu_forecast = float(vm.monitoring.cpu_forecast or 0)
@@ -966,13 +1038,23 @@ class OptimizerParser:
             )
 
             host_ids = set(vm_req.hosts.id)
+            memory = int(vm.template.memory)
+            if profile != STANDARD:
+                memory += OVERHEAD_MIB
+                if vm_state is VMState.PENDING:
+                    host_ids = {
+                        hid for hid in host_ids
+                        if profile in PROFILES
+                        and self._confidential_capacity.get(hid, HostEncryptionCapacity()).contexts.get(profile, 0) > 0
+                        and self._confidential_capacity.get(hid, HostEncryptionCapacity()).free_memory_mib >= memory
+                    }
             if self.mode.upper()=="OPTIMIZE" and self._vm_migration_blocked(vm):
                 host_ids &= {self._curr_alloc.get(vm.id)}
 
             vm_requirements[int(vm_req.id)] = VMRequirements(
                 id=int(vm_req.id),
                 state=vm_state,
-                memory=int(vm.template.memory),
+                memory=memory,
                 cpu_ratio=float(vm.template.cpu),
                 cpu_usage=cpu_usage,
                 storage=sys_storage,
@@ -985,6 +1067,8 @@ class OptimizerParser:
                 share_vnets=not self.config["DIFFERENT_VNETS"],
                 nic_matches={nic.id: nic.vnets.id for nic in vm_req.nic},
                 net_usage=net_usage,
+                confidential_profile=profile,
+                native_movement_restricted=restricted,
             )
         return vm_requirements
 
@@ -1198,6 +1282,7 @@ class OptimizerParser:
             # Native HostShare and host monitoring memory are KiB; VM
             # TEMPLATE/MEMORY and OneDRS demand are MiB. Keep all three
             # host memory fields in MiB to avoid false HA admission/refusal.
+            encryption = self._confidential_capacity.get(int(host.id), HostEncryptionCapacity())
             result.append(
                 HostCapacity(
                     id=int(host.id),
@@ -1233,6 +1318,8 @@ class OptimizerParser:
                     ),
                     committed_memory=float(host.host_share.mem_usage or 0) / 1024,
                     committed_cpu=float(host.host_share.cpu_usage or 0) / 100,
+                    encryption_contexts=encryption.contexts,
+                    encryption_free_memory_mib=encryption.free_memory_mib,
                 )
             )
         return result

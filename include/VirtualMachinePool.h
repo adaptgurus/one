@@ -20,6 +20,7 @@
 #include "PoolSQL.h"
 #include "VirtualMachine.h"
 #include "OneDB.h"
+#include "NativeGPUCreateJournal.h"
 
 #include <time.h>
 
@@ -65,7 +66,13 @@ public:
             std::unique_ptr<VirtualMachineTemplate> vm_template,
             int *                    oid,
             std::string&             error_str,
-            bool                     on_hold = false);
+            bool                     on_hold = false,
+            bool                     original_confidential_template = false,
+            const NativeGPUCreateClaim* gpu_claim = nullptr);
+    // Native durable create reservation, shared with the native release owner.
+    NativeGPUCreateAdmission claim_gpu_create(const NativeGPUCreateClaim& claim, int& vm_id);
+    bool finish_gpu_create(const NativeGPUCreateClaim& claim, int vm_id);
+    bool gpu_create_committed(const VirtualMachine* vm);
 
     /**
      *  Gets an object from the pool (if needed the object is loaded from the

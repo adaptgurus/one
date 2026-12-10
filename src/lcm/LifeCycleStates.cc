@@ -31,10 +31,12 @@
 #include "ImagePool.h"
 #include "DatastorePool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "SchedulerManager.h"
 #include "PlanManager.h"
 #include "OneDRSNativeContext.h"
 #include "VMGroupPool.h"
+#include "MemoryEncryptionProfile.h"
 
 using namespace std;
 
@@ -371,9 +373,52 @@ void LifeCycleManager::trigger_save_failure(int vid, const NativeDriverReply& re
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+void LifeCycleManager::reconcile_confidential_acknowledgement(const VirtualMachine& vm)
+{
+    if (vm.driver_request_pending() || !memory_encryption::requires_protection(vm) || !vm.confidential_action_pending())
+        return;
+    const auto generation = vm.confidential_launch_generation();
+    const auto state = vm.get_lcm_state();
+    if (generation.empty())
+        return;
+    const bool success = vm.confidential_action_result("SUCCESS");
+    const bool no_effect = vm.confidential_action_result("NO_EFFECT");
+    if (!success && !no_effect && !vm.confidential_action_result("UNKNOWN"))
+        return; // A dispatch alone is not a receipt.
+    const int id = vm.get_oid();
+    if (vm.confidential_action_matches("ATTACH_NIC") && state==VirtualMachine::HOTPLUG_NIC)
+    {
+        if (success) trigger_attach_nic_success(id);
+        return;
+    }
+    if (vm.confidential_action_matches("DEPLOY") &&
+        (state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF ||
+         state == VirtualMachine::BOOT_UNDEPLOY))
+    {
+        if (success)
+            trigger_deploy_verified(id, generation);
+        else
+            trigger_deploy_failed_verified(id, generation, no_effect);
+    }
+    else if ((vm.confidential_action_matches("SHUTDOWN") || vm.confidential_action_matches("CANCEL")) &&
+             (state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF ||
+              state == VirtualMachine::SHUTDOWN_UNDEPLOY))
+    {
+        if (success)
+            trigger_shutdown_verified(id, generation);
+        else
+            trigger_shutdown_failed_verified(id, generation, no_effect);
+    }
+}
+
 void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& reply)
 {
-    trigger([this, vid, reply]
+    trigger_deploy_verified(vid, "", reply);
+}
+
+void LifeCycleManager::trigger_deploy_verified(int vid, const std::string& cc_generation, const NativeDriverReply& reply)
+{
+    trigger([this, vid, reply, cc_generation]
     {
         auto vm = vmpool->get(vid);
 
@@ -381,6 +426,29 @@ void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& 
         {
             return;
         }
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic VM status does not prove protected launch policy.
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if ((!reply.external && !one_drs_driver::consumed_confidential_success(
+                    vm->driver_request(), "DEPLOY",
+                    vm->get_state(), state)) ||
+                !vm->confidential_generation_matches(cc_generation) ||
+                !vm->confidential_action_result("SUCCESS") ||
+                !vm->confidential_action_matches("DEPLOY") ||
+                (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
+                 state != VirtualMachine::BOOT_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Protected deploy completion lacks the current launch acknowledgement");
+                return;
+            }
+        }
+
         if (vm->capacity_admission_pending())
         {
             vm->log("LCM", Log::ERROR, "Ignoring driver callback before native capacity admission");
@@ -471,6 +539,8 @@ void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& 
                   vm->get_lcm_state() == VirtualMachine::BOOT_FAILURE )
         {
             vm->set_state(VirtualMachine::RUNNING);
+            if (memory_encryption::requires_protection(*vm))
+                vm->settle_confidential_action();
 
             vm->clear_action();
 
@@ -484,9 +554,9 @@ void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& 
                 return;
             }
 
-            if (vmpool->update(vm.get()) != 0 && (!generation.empty() || vm->capacity_enforced()))
+            if (vmpool->update(vm.get()) != 0 && (!generation.empty() || vm->capacity_enforced() || memory_encryption::requires_protection(*vm)))
             {
-                vm->log("LCM", Log::ERROR, "Cannot persist checked migration completion");
+                vm->log("LCM", Log::ERROR, "Cannot persist native deployment completion");
                 return;
             }
         }
@@ -526,7 +596,12 @@ void LifeCycleManager::trigger_deploy_success(int vid, const NativeDriverReply& 
 
 void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& reply)
 {
-    trigger([this, vid, reply]
+    trigger_deploy_failed_verified(vid, "", false, reply);
+}
+
+void LifeCycleManager::trigger_deploy_failed_verified(int vid, const std::string& cc_generation, bool no_effect, const NativeDriverReply& reply)
+{
+    trigger([this, vid, reply, cc_generation, no_effect]
     {
         auto vm = vmpool->get(vid);
 
@@ -534,14 +609,38 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
         {
             return;
         }
-        if (!one_drs_driver::consume(vm.get(), vmpool, reply, "DEPLOY")) return;
-        one_drs_admission::LifecycleContext admission(*vm, one_drs_admission::Transition::CLEANUP, true);
         if (vm->capacity_admission_pending())
         {
             vm->log("LCM", Log::ERROR, "Ignoring driver callback before native capacity admission");
             return;
         }
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if (!vm->confidential_generation_matches(cc_generation) ||
+                !vm->confidential_action_result(no_effect ? "NO_EFFECT" : "UNKNOWN") || !vm->confidential_action_matches("DEPLOY") ||
+                !(state == VirtualMachine::BOOT || state == VirtualMachine::BOOT_POWEROFF || state == VirtualMachine::BOOT_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Ignored unmatched protected native failure");
+                return;
+            }
+        }
+        if (!one_drs_driver::consume(vm.get(), vmpool, reply, "DEPLOY")) return;
+        one_drs_admission::LifecycleContext admission(*vm, one_drs_admission::Transition::CLEANUP, true);
+        if (native_launch_pending(vm.get()))
+        {
+            // Keep VM resources and history in custody, not POWEROFF/FAILED
+            // where a retry could create a second unverified native effect.
+            vm->set_resched(false);
+            vm->set_state(VirtualMachine::UNKNOWN);
+            vm->log("LCM", Log::ERROR, "Protected launch outcome UNKNOWN; original attempt retained.");
+            vmpool->update(vm.get());
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm) && no_effect)
+            vm->settle_confidential_action();
 
         int plan_id   = vm->plan_id();
         int action_id = vm->action_id();
@@ -560,7 +659,8 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT)
         {
-            vm->set_state(VirtualMachine::BOOT_FAILURE);
+            vm->set_state(memory_encryption::requires_protection(*vm) ?
+                          VirtualMachine::UNKNOWN : VirtualMachine::BOOT_FAILURE);
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_MIGRATE)
         {
@@ -572,8 +672,17 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_POWEROFF)
         {
-            vm->set_state(VirtualMachine::POWEROFF);
-            vm->set_state(VirtualMachine::LCM_INIT);
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // A lost create/resume acknowledgement is not absence proof.
+                // Keep the reservation and allow an explicit containment action.
+                vm->set_state(VirtualMachine::UNKNOWN);
+            }
+            else
+            {
+                vm->set_state(VirtualMachine::POWEROFF);
+                vm->set_state(VirtualMachine::LCM_INIT);
+            }
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_SUSPENDED)
         {
@@ -588,9 +697,13 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
         }
         else if (vm->get_lcm_state() == VirtualMachine::BOOT_UNDEPLOY)
         {
-            vm->set_state(VirtualMachine::BOOT_UNDEPLOY_FAILURE);
-
-            vm->set_etime(the_time);
+            if (memory_encryption::requires_protection(*vm))
+                vm->set_state(VirtualMachine::UNKNOWN);
+            else
+            {
+                vm->set_state(VirtualMachine::BOOT_UNDEPLOY_FAILURE);
+                vm->set_etime(the_time);
+            }
         }
         //wrong state + recover failure from failure state
         else if ( vm->get_lcm_state() != VirtualMachine::BOOT_FAILURE &&
@@ -604,8 +717,8 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
 
         vm->set_running_etime(the_time);
 
-        if (vmpool->update_history(vm.get()) != 0 && enforced) return;
-        if (vmpool->update(vm.get()) != 0 && enforced) return;
+        if (vmpool->update_history(vm.get()) != 0 && (enforced || memory_encryption::requires_protection(*vm))) return;
+        if (vmpool->update(vm.get()) != 0 && (enforced || memory_encryption::requires_protection(*vm))) return;
         if (admission.cleanup_action())
         {
             std::string cleanup_error;
@@ -633,7 +746,12 @@ void LifeCycleManager::trigger_deploy_failure(int vid, const NativeDriverReply& 
 
 void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply& reply)
 {
-    trigger([this, vid, reply]
+    trigger_shutdown_verified(vid, "", reply);
+}
+
+void LifeCycleManager::trigger_shutdown_verified(int vid, const std::string& cc_generation, const NativeDriverReply& reply)
+{
+    trigger([this, vid, reply, cc_generation]
     {
         time_t              the_time = time(0);
 
@@ -649,8 +767,26 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
             return;
         }
         if (!has_enforced_capacity(vm.get())) return;
-        if (!one_drs_driver::consume(vm.get(), vmpool, reply, "SHUTDOWN")) return;
 
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if ((!reply.external && !one_drs_driver::consumed_confidential_success(
+                    vm->driver_request(), vm->confidential_action_matches("CANCEL") ? "CANCEL" : "SHUTDOWN",
+                    vm->get_state(), state)) ||
+                !vm->confidential_generation_matches(cc_generation) ||
+                !vm->confidential_action_result("SUCCESS") ||
+                !(vm->confidential_action_matches("SHUTDOWN") || vm->confidential_action_matches("CANCEL")) ||
+                (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
+                 state != VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Protected shutdown lacks current domain absence acknowledgement");
+                return;
+            }
+        }
+
+        if (!one_drs_driver::consume(vm.get(), vmpool, reply, "SHUTDOWN")) return;
 
         Template quota_tmpl;
 
@@ -675,6 +811,8 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
             //                   EPILOG STATE
             //----------------------------------------------------
             vm->set_state(VirtualMachine::EPILOG);
+            if (memory_encryption::requires_protection(*vm))
+                vm->settle_confidential_action();
 
             if ( !vmm->is_keep_snapshots(vm->get_vmm_mad()) )
             {
@@ -687,7 +825,8 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+                return;
 
             //----------------------------------------------------
 
@@ -698,6 +837,15 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
             //----------------------------------------------------
             //                POWEROFF STATE
             //----------------------------------------------------
+
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // The original dispatch callback consumes the still-pending
+                // claim with the POWEROFF row and running quota transition.
+                // Do not touch unqualified historical snapshot state here.
+                dm->trigger_poweroff_verified(*vm, cc_generation);
+                return;
+            }
 
             if ( !vmm->is_keep_snapshots(vm->get_vmm_mad()) )
             {
@@ -717,6 +865,8 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
             //----------------------------------------------------
 
             vm->set_state(VirtualMachine::EPILOG_UNDEPLOY);
+            if (memory_encryption::requires_protection(*vm))
+                vm->settle_confidential_action();
 
             if ( !vmm->is_keep_snapshots(vm->get_vmm_mad()) )
             {
@@ -729,7 +879,8 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+                return;
 
             //----------------------------------------------------
 
@@ -771,7 +922,12 @@ void LifeCycleManager::trigger_shutdown_success(int vid, const NativeDriverReply
 
 void LifeCycleManager::trigger_shutdown_failure(int vid, const NativeDriverReply& reply)
 {
-    trigger([this, vid, reply]
+    trigger_shutdown_failed_verified(vid, "", false, reply);
+}
+
+void LifeCycleManager::trigger_shutdown_failed_verified(int vid, const std::string& cc_generation, bool no_effect, const NativeDriverReply& reply)
+{
+    trigger([this, vid, reply, cc_generation, no_effect]
     {
         auto vm = vmpool->get(vid);
 
@@ -779,7 +935,6 @@ void LifeCycleManager::trigger_shutdown_failure(int vid, const NativeDriverReply
         {
             return;
         }
-        if (!one_drs_driver::consume(vm.get(), vmpool, reply, "SHUTDOWN")) return;
         int plan_id   = vm->plan_id();
         int action_id = vm->action_id();
         const auto generation = vm->plan_action_generation();
@@ -792,6 +947,21 @@ void LifeCycleManager::trigger_shutdown_failure(int vid, const NativeDriverReply
         }
 
 
+        if (memory_encryption::requires_protection(*vm))
+        {
+            const auto state = vm->get_lcm_state();
+            if (!vm->confidential_generation_matches(cc_generation) ||
+                !vm->confidential_action_result(no_effect ? "NO_EFFECT" : "UNKNOWN") || !(vm->confidential_action_matches("SHUTDOWN") || vm->confidential_action_matches("CANCEL")) ||
+                !(state == VirtualMachine::SHUTDOWN || state == VirtualMachine::SHUTDOWN_POWEROFF || state == VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("LCM", Log::ERROR, "Ignored unmatched protected native failure");
+                return;
+            }
+        }
+        if (!one_drs_driver::consume(vm.get(), vmpool, reply, "SHUTDOWN")) return;
+        if (memory_encryption::requires_protection(*vm) && no_effect)
+            vm->settle_confidential_action();
+
         if ( vm->get_lcm_state() == VirtualMachine::SHUTDOWN ||
              vm->get_lcm_state() == VirtualMachine::SHUTDOWN_POWEROFF ||
              vm->get_lcm_state() == VirtualMachine::SHUTDOWN_UNDEPLOY )
@@ -800,16 +970,19 @@ void LifeCycleManager::trigger_shutdown_failure(int vid, const NativeDriverReply
             //    RUNNING STATE FROM SHUTDOWN
             //----------------------------------------------------
 
-            vm->set_state(VirtualMachine::RUNNING);
+            vm->set_state(memory_encryption::requires_protection(*vm) ?
+                          VirtualMachine::UNKNOWN : VirtualMachine::RUNNING);
 
             vm->clear_action();
 
             vmpool->update_history(vm.get());
 
-            vmpool->update(vm.get());
+            if (vmpool->update(vm.get()) != 0 && memory_encryption::requires_protection(*vm))
+                return;
 
-            vm->log("LCM", Log::INFO, "Fail to shutdown VM."
-                    " Assuming that the VM is still RUNNING.");
+            vm->log("LCM", Log::INFO, memory_encryption::requires_protection(*vm) ?
+                    "Protected shutdown not established; reservation retained." :
+                    "Fail to shutdown VM. Assuming that the VM is still RUNNING.");
         }
         else if (vm->get_lcm_state() == VirtualMachine::SAVE_MIGRATE)
         {
@@ -1420,6 +1593,24 @@ void LifeCycleManager::trigger_monitor_suspend(int vid)
             return;
         }
         if (vm->driver_request_pending() || vm->cleanup_pending()) return;
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic VM status does not prove protected launch policy.
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // Only the original shutdown/cancel effect may confirm absence.
+            // A monitor report must not release capacity or authorize restart.
+            if (vm->get_lcm_state() == VirtualMachine::RUNNING)
+            {
+                vm->set_state(VirtualMachine::UNKNOWN);
+                vm->set_resched(false);
+                vmpool->update(vm.get());
+            }
+            return;
+        }
 
         Template quota_tmpl;
         int uid = vm->get_uid();
@@ -1515,6 +1706,24 @@ void LifeCycleManager::trigger_monitor_poweroff(int vid)
             return;
         }
         if (vm->driver_request_pending() || vm->cleanup_pending()) return;
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic VM status does not prove protected launch policy.
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // Only the original shutdown/cancel effect may confirm absence.
+            // A monitor report must not release capacity or authorize restart.
+            if (vm->get_lcm_state() == VirtualMachine::RUNNING)
+            {
+                vm->set_state(VirtualMachine::UNKNOWN);
+                vm->set_resched(false);
+                vmpool->update(vm.get());
+            }
+            return;
+        }
 
         Template quota_tmpl;
         int uid = vm->get_uid();
@@ -1581,6 +1790,25 @@ void LifeCycleManager::trigger_monitor_poweron(int vid)
             return;
         }
         if (vm->driver_request_pending() || vm->cleanup_pending()) return;
+        if (native_launch_pending(vm.get()))
+        {
+            // Generic RUNNING observations cannot settle a missing receipt.
+            if (vm->get_state() == VirtualMachine::ACTIVE &&
+                vm->get_lcm_state() != VirtualMachine::UNKNOWN)
+            {
+                vm->set_resched(false);
+                vm->set_state(VirtualMachine::UNKNOWN);
+                vmpool->update(vm.get());
+            }
+            return;
+        }
+
+        if (memory_encryption::requires_protection(*vm))
+        {
+            // A generic power-state observation lacks verified launch identity
+            // and policy. Never promote UNKNOWN/BOOT/POWEROFF to RUNNING here.
+            return;
+        }
 
         if ( vm->get_state() == VirtualMachine::POWEROFF ||
              vm->get_state() == VirtualMachine::SUSPENDED )
@@ -2070,6 +2298,21 @@ void LifeCycleManager::trigger_attach_nic_success(int vid)
             return;
         }
 
+        const bool protected_vm=vm->has_confidential_recovery_marker() || memory_encryption::requires_protection(*vm);
+        if (protected_vm)
+        {
+            if (vm->get_lcm_state()!=VirtualMachine::HOTPLUG_NIC ||
+                !vm->confidential_action_matches("ATTACH_NIC") ||
+                vm->confidential_launch_generation().empty() ||
+                !vm->confidential_action_result("SUCCESS"))
+                return;
+            vm->clear_attach_nic();
+            vm->set_state(VirtualMachine::RUNNING);
+            vm->settle_confidential_action();
+            vmpool->update(vm.get());
+            return;
+        }
+
         if ( vm->get_lcm_state() == VirtualMachine::HOTPLUG_NIC )
         {
             vm->clear_attach_nic();
@@ -2107,6 +2350,9 @@ void LifeCycleManager::trigger_attach_nic_failure(int vid)
         {
             return;
         }
+
+        if (vm->has_confidential_recovery_marker() || memory_encryption::requires_protection(*vm))
+            return; // preserve original native/IPAM custody on failure
 
         if ( vm->get_lcm_state() == VirtualMachine::HOTPLUG_NIC )
         {
@@ -3324,9 +3570,9 @@ static int create_backup_image(VirtualMachine * vm, string& msg)
 
 /* -------------------------------------------------------------------------- */
 
-void LifeCycleManager::trigger_backup_success(int vid)
+void LifeCycleManager::trigger_backup_success(int vid, const std::string& generation)
 {
-    trigger([this, vid]
+    trigger([this, vid, generation]
     {
         auto vm = vmpool->get(vid);
 
@@ -3334,6 +3580,16 @@ void LifeCycleManager::trigger_backup_success(int vid)
         {
             return;
         }
+
+        const bool protected_backup = memory_encryption::requires_protection(*vm);
+        const auto protected_generation = vm->confidential_launch_generation();
+        if (protected_backup && (!vm->confidential_action_matches("BACKUP") ||
+            !vm->confidential_action_result("SUCCESS") || !vm->confidential_generation_matches(generation) ||
+            vm->get_lcm_state() != VirtualMachine::BACKUP_POWEROFF ||
+            !vm->backups().cbt_mode() || vm->backups().last_increment_id() != -1 ||
+            vm->backups().incremental_backup_id() != -1 || vm->backups().keep_last() != 0 ||
+            vm->backups().backup_job_id() != -1))
+            return;
 
         /* ------------------------------------------------------------------ */
         /* State update and Quota values (worst case)                         */
@@ -3362,6 +3618,8 @@ void LifeCycleManager::trigger_backup_success(int vid)
         long long real_sz     = 0;
 
         one_util::str_cast(backups.last_backup_size(), real_sz);
+        if (protected_backup && (real_sz <= 0 || real_sz > reserved_sz))
+            return;
 
         ds_deltas.add("DATASTORE", backups.last_datastore_id());
 
@@ -3421,8 +3679,11 @@ void LifeCycleManager::trigger_backup_success(int vid)
                     image->add_backup_disk(id);
                 }
 
-                ipool->update(image.get());
+                if (ipool->update(image.get()) != 0 && protected_backup)
+                    return;
             }
+            else if (protected_backup)
+                return;
         }
 
         /* ------------------------------------------------------------------ */
@@ -3459,7 +3720,8 @@ void LifeCycleManager::trigger_backup_success(int vid)
                 increments = image->increments().total();
                 ds_id      = image->get_ds_id();
 
-                ipool->update(image.get());
+                if (ipool->update(image.get()) != 0 && protected_backup)
+                    return;
             }
             else
             {
@@ -3497,7 +3759,8 @@ void LifeCycleManager::trigger_backup_success(int vid)
             backups.active_flatten(true);
         }
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && protected_backup)
+            return;
 
         vm.reset();
 
@@ -3510,8 +3773,11 @@ void LifeCycleManager::trigger_backup_success(int vid)
             {
                 ds->add_image(image_id);
 
-                dspool->update(ds.get());
+                if (dspool->update(ds.get()) != 0 && protected_backup)
+                    return;
             }
+            else if (protected_backup)
+                return;
 
             for (int i : delete_ids)
             {
@@ -3563,6 +3829,19 @@ void LifeCycleManager::trigger_backup_success(int vid)
             bjpool->update(bj.get());
         }
 
+        if (protected_backup)
+        {
+            auto current = vmpool->get(vid);
+            if (!current || !current->confidential_generation_matches(protected_generation) ||
+                !current->confidential_action_result("SUCCESS") ||
+                current->get_state() != VirtualMachine::POWEROFF ||
+                current->backups().incremental_backup_id() != image_id ||
+                current->backups().last_increment_id() != 0)
+                return;
+            current->settle_confidential_action();
+            if (vmpool->update(current.get()) != 0)
+                return;
+        }
         return;
 
 error_increment_update:
@@ -3575,7 +3854,10 @@ error_increment_update:
 error_image_create:
         vm->log("LCM", Log::ERROR, "backup_success, " + error);
         vmpool->update(vm.get());
-
+        // The physical archive may already exist. Do not release protected
+        // quota/reservations or re-run allocation after uncertain metadata.
+        if (protected_backup)
+            return;
         vm.reset();
 
         Quotas::ds_del(vm_uid, vm_gid, &ds_deltas);
@@ -3595,6 +3877,16 @@ void LifeCycleManager::trigger_backup_failure(int vid)
 
         if ( auto vm = vmpool->get(vid) )
         {
+            if (memory_encryption::requires_protection(*vm))
+            {
+                // A failed protected storage action may have produced a
+                // partial archive. Keep the original reservation held.
+                if (vm->confidential_action_matches("BACKUP") &&
+                    vm->confidential_generation_matches(vm->confidential_launch_generation()) &&
+                    vm->acknowledge_confidential_action("UNKNOWN"))
+                    vmpool->update(vm.get());
+                return;
+            }
             switch(vm->get_lcm_state())
             {
                 case VirtualMachine::BACKUP:

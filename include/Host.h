@@ -21,6 +21,7 @@
 #include "HostTemplate.h"
 #include "HostMonitoringTemplate.h"
 #include "HostShare.h"
+#include "ConfidentialHostCapacity.h"
 #include "Cluster.h"
 #include "ClusterableSingle.h"
 #include "ObjectCollection.h"
@@ -240,7 +241,21 @@ public:
      *    @param sr the capacity request of the VM
      *    @return 0 on success
      */
-    void add_capacity(HostShareCapacity &sr);
+    int add_capacity(HostShareCapacity &sr);
+
+    // Must be evaluated under the existing host object lock. An initial
+    // placement is a read-only check; add_capacity repeats it atomically.
+    bool test_encryption_capacity(memory_encryption::Profile profile, int vmid,
+                                  std::string& error, bool require_existing = false) const;
+
+    // Derived snapshot only; allocation remains authoritative under the host lock.
+    long long available_encryption_contexts(memory_encryption::Profile profile) const;
+    long long unmanaged_encryption_domains() const;
+
+    // Called by the original native monitor while the VM and host locks are
+    // held, after exact live ordinary evidence and generation validation.
+    // Never rewrite protected, overlapping or quarantined reservations.
+    bool reconcile_ordinary_encryption_reservation(int vmid, bool ordinary);
 
     bool add_pci(HostShareCapacity &sr);
 
@@ -253,7 +268,22 @@ public:
     {
         if ( vm_collection.del(sr.vmid) == 0 )
         {
-            host_share.del(sr);
+            const auto reserved = memory_encryption::reservation_profile(sr.vmid,
+                encryption_standard.get_collection(), encryption_sev.get_collection(),
+                encryption_sev_es.get_collection());
+            const long long extra = !encryption_ledger_quarantined &&
+                (reserved == memory_encryption::Profile::SEV ||
+                 reserved == memory_encryption::Profile::SEV_ES) ?
+                memory_encryption::LEGACY_OVERHEAD_KIB : 0;
+            if (!encryption_ledger_quarantined)
+            {
+                encryption_standard.del(sr.vmid);
+                encryption_sev.del(sr.vmid);
+                encryption_sev_es.del(sr.vmid);
+            }
+            // A corrupt historical ledger cannot prove that its overhead was
+            // originally charged. Retain ambiguous entries for reconciliation.
+            host_share.del(sr, extra);
         }
         else
         {
@@ -287,7 +317,12 @@ public:
      */
     bool test_capacity(HostShareCapacity &sr, std::string& error, bool enforce)
     {
-        return host_share.test(sr, error, enforce);
+        const bool protected_vm = memory_encryption::requires_protection(sr.encryption_profile);
+        return confidential_host_capacity::allows(oid,sr,vm_collection.get_collection(),
+                    host_share.get_max_cpu(),host_share.get_max_mem(),error) &&
+               test_encryption_capacity(sr.encryption_profile, sr.vmid, error) &&
+               host_share.test(sr, error, enforce || protected_vm,
+                   protected_vm ? memory_encryption::LEGACY_OVERHEAD_KIB : 0);
     }
 
     /**
@@ -398,6 +433,15 @@ private:
      *  Stores a collection with the VMs running in the host
      */
     ObjectCollection vm_collection;
+
+    // Controller-owned reservation classification, serialized in the same
+    // host record as VMS. Not editable through host template APIs.
+    ObjectCollection encryption_standard{"ENCRYPTION_STANDARD_VMS"};
+    ObjectCollection encryption_sev{"ENCRYPTION_SEV_VMS"};
+    ObjectCollection encryption_sev_es{"ENCRYPTION_SEV_ES_VMS"};
+    // Sticky durable fence. Only an explicitly authorized reconciliation
+    // procedure may clear contradictory persisted accounting.
+    bool encryption_ledger_quarantined = false;
 
     /**
      *  Stores monitor information for the host

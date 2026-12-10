@@ -16,11 +16,15 @@
 
 #include "VirtualMachineManager.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "SecurityGroupPool.h"
 #include "LifeCycleManager.h"
 #include "Nebula.h"
 #include "NebulaLog.h"
+#include "MemoryEncryptionProfile.h"
+#include "NebulaUtil.h"
+#include <algorithm>
 
 using namespace std;
 
@@ -129,11 +133,123 @@ void VirtualMachineManager::_deploy(unique_ptr<vm_msg_t> msg)
 {
     log_message(msg.get());
     auto reply = one_drs_driver::parse(msg->type_str(), msg->status(), msg->payload());
-    auto vm = vmpool->get_ro(msg->oid());
+    auto vm = vmpool->get(msg->oid());
     if (!one_drs_driver::matches(vm.get(), reply))
     {
         if (vm) vm->log("VMM", Log::WARNING, "Ignoring unbound, stale, or wrong-state native driver reply");
         else NebulaLog::warn("VMM", "Ignoring reply for an unknown native VM");
+        return;
+    }
+    const int id = msg->oid();
+
+    // The ordinary driver protocol is unchanged. A protected completion
+    // must name the current placement and the exact native VM UUID.
+    {
+        if (native_vm_memory_mode(vm.get()) == MemoryEncryptionMode::INVALID)
+        {
+            vm->log("VMM", Log::ERROR, "Ignored deploy result for invalid native memory/RAW configuration");
+            return; // Never reinterpret an invalid protected kind as ordinary.
+        }
+        if (memory_encryption::requires_protection(*vm))
+        {
+            istringstream input(reply.payload);
+            string generation, evidence;
+            input >> generation;
+            const auto state = vm->get_lcm_state();
+            const auto attempt = native_launch_pending_token(vm.get());
+            const auto mode = native_vm_memory_mode(vm.get());
+            if ((mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+                !vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("DEPLOY") || attempt.empty() ||
+                vm->get_state() != VirtualMachine::ACTIVE ||
+                (state != VirtualMachine::BOOT && state != VirtualMachine::BOOT_POWEROFF &&
+                 state != VirtualMachine::BOOT_UNDEPLOY && state != VirtualMachine::UNKNOWN) ||
+                vm->confidential_action_result("UNKNOWN") ||
+                vm->confidential_action_result("NO_EFFECT") ||
+                vm->confidential_action_result("SUCCESS"))
+            {
+                vm->log("VMM", Log::ERROR, "Ignored unmatched or settled protected deploy result");
+                return;
+            }
+            auto lcm = Nebula::instance().get_lcm();
+            input >> evidence;
+            if (evidence == "CCV2_OBSERVATION_UNAVAILABLE")
+            {
+                // A failed READ can never prove that an earlier dispatch had
+                // no effect. Malformed observational results also change no
+                // claim, status, quota, resources or historical receipt.
+                const bool exact = reply.status != "SUCCESS" &&
+                    native_launch_observation_unavailable(reply.payload, generation, attempt) &&
+                    !vm->has_confidential_recovery_marker();
+                vm->log("VMM", exact ? Log::WARNING : Log::ERROR,
+                    exact ? "Original launch receipt observation unavailable; custody unchanged" :
+                            "Ignored malformed protected launch observation; custody unchanged");
+                return;
+            }
+            if (reply.status != "SUCCESS")
+            {
+                const auto failure = native_launch_failure(reply.payload, generation);
+                if (failure == NativeLaunchFailure::INVALID)
+                {
+                    vm->log("VMM", Log::ERROR, "Ignored malformed protected launch failure; custody unchanged");
+                    return;
+                }
+                const bool no_effect = failure == NativeLaunchFailure::NO_EFFECT;
+                log_error(vm.get(), "", "Protected deployment failed or outcome unknown");
+                if (!vm->acknowledge_confidential_action(no_effect ? "NO_EFFECT" : "UNKNOWN"))
+                    return;
+                if (no_effect)
+                    vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+                if (vmpool->update(vm.get()) != 0)
+                {
+                    if (no_effect)
+                        vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", attempt);
+                    return;
+                }
+                vm.reset();
+                lcm->trigger_deploy_failed_verified(id, generation, no_effect, reply);
+                return;
+            }
+            string deploy_id;
+            const auto* os = vm->get_template_attribute("OS");
+            if (!native_launch_receipt(reply.payload, generation, attempt, deploy_id) ||
+                !os || !one_util::icasecmp(os->vector_value("UUID"), deploy_id))
+            {
+                log_error(vm.get(), "", "Protected deployment generation, attempt or UUID acknowledgement mismatch");
+                if (!vm->acknowledge_confidential_action("UNKNOWN") || vmpool->update(vm.get()) != 0)
+                    return;
+                vm.reset();
+                // A malformed success has no verified native outcome to
+                // consume; both the pending ticket and UNKNOWN remain held.
+                return;
+            }
+            if (!vm->acknowledge_confidential_action("SUCCESS"))
+                return;
+            const string previous_id = vm->get_deploy_id();
+            vm->set_deploy_id(deploy_id);
+            vm->remove_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT");
+            if (state == VirtualMachine::UNKNOWN)
+                vm->set_state(VirtualMachine::BOOT);
+            if (vmpool->update(vm.get()) != 0)
+            {
+                vm->add_template_attribute("LS_NATIVE_LAUNCH_ATTEMPT", attempt);
+                vm->set_deploy_id(previous_id);
+                vm->set_state(state);
+                vm->log("VMM", Log::ERROR, "Protected deployment acknowledgement could not be persisted");
+                return;
+            }
+            vm.reset();
+            // The native ticket remains unchanged. Pass only the validated
+            // domain identity to its original deploy-id consumer.
+            reply.payload = deploy_id;
+            lcm->trigger_deploy_verified(id, generation, reply);
+            return;
+        }
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        vm->log("VMM", Log::ERROR, "Native launch kind mismatch; driver custody retained");
         return;
     }
     vm.reset();
@@ -159,13 +275,55 @@ void VirtualMachineManager::_shutdown(unique_ptr<vm_msg_t> msg)
 {
     log_message(msg.get());
     auto reply = one_drs_driver::parse(msg->type_str(), msg->status(), msg->payload());
-    auto vm = vmpool->get_ro(msg->oid());
+    auto vm = vmpool->get(msg->oid());
     if (!one_drs_driver::matches(vm.get(), reply))
     {
         if (vm) vm->log("VMM", Log::WARNING, "Ignoring unbound, stale, or wrong-state native driver reply");
         else NebulaLog::warn("VMM", "Ignoring reply for an unknown native VM");
         return;
     }
+    const int id = msg->oid();
+
+    {
+        if (memory_encryption::requires_protection(*vm))
+        {
+            auto lcm = Nebula::instance().get_lcm();
+            istringstream input(reply.payload);
+            string generation, evidence, trailing;
+            input >> generation;
+            const auto state = vm->get_lcm_state();
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("SHUTDOWN") ||
+                (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
+                 state != VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("VMM", Log::ERROR, "Ignored unmatched protected shutdown result");
+                return;
+            }
+            input >> evidence;
+            const bool verified = reply.status == "SUCCESS" &&
+                                  evidence == "CCV1_ABSENT" && !(input >> trailing);
+            const bool no_effect = reply.status != "SUCCESS" &&
+                                   evidence == "CCV2_NO_EFFECT" && !(input >> trailing);
+            if (!vm->acknowledge_confidential_action(verified ? "SUCCESS" : (no_effect ? "NO_EFFECT" : "UNKNOWN")) ||
+                vmpool->update(vm.get()) != 0)
+                return;
+            // Malformed SUCCESS is not a verified domain absence. Keep the
+            // outstanding native ticket and the immutable UNKNOWN together.
+            if (!verified && reply.status == "SUCCESS")
+            {
+                vm->log("VMM", Log::ERROR, "Unverified protected absence; retaining driver ticket");
+                return;
+            }
+            vm.reset();
+            if (verified)
+                lcm->trigger_shutdown_verified(id, generation, reply);
+            else
+                lcm->trigger_shutdown_failed_verified(id, generation, no_effect, reply);
+            return;
+        }
+    }
+
     vm.reset();
     auto lcm = Nebula::instance().get_lcm();
     if (reply.status == "SUCCESS") lcm->trigger_shutdown_success(msg->oid(), reply);
@@ -232,13 +390,55 @@ void VirtualMachineManager::_cancel(unique_ptr<vm_msg_t> msg)
 {
     log_message(msg.get());
     auto reply = one_drs_driver::parse(msg->type_str(), msg->status(), msg->payload());
-    auto vm = vmpool->get_ro(msg->oid());
+    auto vm = vmpool->get(msg->oid());
     if (!one_drs_driver::matches(vm.get(), reply))
     {
         if (vm) vm->log("VMM", Log::WARNING, "Ignoring unbound, stale, or wrong-state native driver reply");
         else NebulaLog::warn("VMM", "Ignoring reply for an unknown native VM");
         return;
     }
+    const int id = msg->oid();
+
+    {
+        if (memory_encryption::requires_protection(*vm))
+        {
+            auto lcm = Nebula::instance().get_lcm();
+            istringstream input(reply.payload);
+            string generation, evidence, trailing;
+            input >> generation;
+            const auto state = vm->get_lcm_state();
+            if (!vm->confidential_generation_matches(generation) ||
+                !vm->confidential_action_matches("CANCEL") ||
+                (state != VirtualMachine::SHUTDOWN && state != VirtualMachine::SHUTDOWN_POWEROFF &&
+                 state != VirtualMachine::SHUTDOWN_UNDEPLOY))
+            {
+                vm->log("VMM", Log::ERROR, "Ignored unmatched protected shutdown result");
+                return;
+            }
+            input >> evidence;
+            const bool verified = reply.status == "SUCCESS" &&
+                                  evidence == "CCV1_ABSENT" && !(input >> trailing);
+            const bool no_effect = reply.status != "SUCCESS" &&
+                                   evidence == "CCV2_NO_EFFECT" && !(input >> trailing);
+            if (!vm->acknowledge_confidential_action(verified ? "SUCCESS" : (no_effect ? "NO_EFFECT" : "UNKNOWN")) ||
+                vmpool->update(vm.get()) != 0)
+                return;
+            // Malformed SUCCESS is not a verified domain absence. Keep the
+            // outstanding native ticket and the immutable UNKNOWN together.
+            if (!verified && reply.status == "SUCCESS")
+            {
+                vm->log("VMM", Log::ERROR, "Unverified protected absence; retaining driver ticket");
+                return;
+            }
+            vm.reset();
+            if (verified)
+                lcm->trigger_shutdown_verified(id, generation, reply);
+            else
+                lcm->trigger_shutdown_failed_verified(id, generation, no_effect, reply);
+            return;
+        }
+    }
+
     vm.reset();
     auto lcm = Nebula::instance().get_lcm();
     if (reply.status == "SUCCESS") lcm->trigger_shutdown_success(msg->oid(), reply);
@@ -399,6 +599,27 @@ void VirtualMachineManager::_attachnic(unique_ptr<vm_msg_t> msg)
 
     int id = msg->oid();
     auto lcm = Nebula::instance().get_lcm();
+
+    if (auto vm=vmpool->get(id))
+    {
+        if (vm->has_confidential_recovery_marker() || memory_encryption::requires_protection(*vm))
+        {
+            std::istringstream in(msg->payload());
+            std::string generation,marker,trailing;
+            if (vm->get_lcm_state()!=VirtualMachine::HOTPLUG_NIC ||
+                !vm->confidential_action_matches("ATTACH_NIC") ||
+                !(in>>generation) || !vm->confidential_generation_matches(generation))
+                return;
+            const bool success=msg->status()=="SUCCESS" &&
+                static_cast<bool>(in>>marker) && marker=="CCV1_NIC_ATTACHED" && !(in>>trailing);
+            if (!vm->acknowledge_confidential_action(success?"SUCCESS":"UNKNOWN") ||
+                vmpool->update(vm.get())!=0)
+                return;
+            vm.reset();
+            if (success) lcm->trigger_attach_nic_success(id);
+            return; // never generic NIC cleanup on an uncertain effect
+        }
+    }
 
     if (!check_vm_state(id, msg.get()))
     {
@@ -818,6 +1039,47 @@ void VirtualMachineManager::_backup(unique_ptr<vm_msg_t> msg)
     int id = msg->oid();
 
     auto lcm = Nebula::instance().get_lcm();
+
+    {
+        auto vm = vmpool->get(id);
+        if (!vm)
+            return;
+        if (memory_encryption::requires_protection(*vm))
+        {
+            std::istringstream in(msg->payload());
+            std::string generation, backup_id, backup_size, format, trailing;
+            in >> generation;
+            if (!vm->confidential_action_matches("BACKUP") ||
+                !vm->confidential_generation_matches(generation) ||
+                vm->get_lcm_state() != VirtualMachine::BACKUP_POWEROFF ||
+                vm->confidential_action_result("SUCCESS") ||
+                vm->confidential_action_result("UNKNOWN") ||
+                vm->confidential_action_result("NO_EFFECT"))
+                return;
+            long long size = 0;
+            const bool valid = msg->status() == "SUCCESS" &&
+                static_cast<bool>(in >> backup_id >> backup_size >> format) &&
+                !(in >> trailing) && backup_id.size() >= 1 && backup_id.size() <= 64 &&
+                std::all_of(backup_id.begin(), backup_id.end(), [](char c)
+                    { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); }) &&
+                memory_encryption::bounded_decimal(backup_size, 9223372036854775807LL, size) &&
+                size > 0 && (format == "raw" || format == "qcow2");
+            if (!vm->acknowledge_confidential_action(valid ? "SUCCESS" : "UNKNOWN"))
+                return;
+            if (valid)
+            {
+                vm->backups().last_backup_id(backup_id);
+                vm->backups().last_backup_size(backup_size);
+                vm->backups().last_backup_format(format);
+            }
+            if (vmpool->update(vm.get()) != 0 || !valid)
+                return;
+            // A duplicate ACK may not dispatch another image allocation.
+            vm.reset();
+            lcm->trigger_backup_success(id, generation);
+            return;
+        }
+    }
 
     if (msg->status() == "SUCCESS")
     {

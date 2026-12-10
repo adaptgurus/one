@@ -410,6 +410,7 @@ void RequestManagerXRPC::register_xml_methods()
     // VM Template Methods
     xmlrpc_c::methodPtr template_allocate(new TemplateAllocateXRPC());
     xmlrpc_c::methodPtr template_delete(new TemplateDeleteXRPC());
+    xmlrpc_c::methodPtr template_confidentialdestroy(new TemplateConfidentialDestroyXRPC());
     xmlrpc_c::methodPtr template_info(new TemplateInfoXRPC());
     xmlrpc_c::methodPtr template_update(new TemplateUpdateXRPC());
     xmlrpc_c::methodPtr template_rename(new TemplateRenameXRPC());
@@ -419,11 +420,13 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr template_unlock(new TemplateUnlockXRPC());
     xmlrpc_c::methodPtr template_clone(new TemplateCloneXRPC());
     xmlrpc_c::methodPtr template_instantiate(new TemplateInstantiateXRPC());
+    xmlrpc_c::methodPtr template_instantiate_gpu(new TemplateInstantiateGPUXRPC());
 
     xmlrpc_c::methodPtr template_pool_info(new TemplatePoolInfoXRPC());
 
     RequestManagerRegistry.addMethod("one.template.allocate", template_allocate);
     RequestManagerRegistry.addMethod("one.template.delete", template_delete);
+    RequestManagerRegistry.addMethod("one.template.confidentialdestroy", template_confidentialdestroy);
     RequestManagerRegistry.addMethod("one.template.info", template_info);
     RequestManagerRegistry.addMethod("one.template.update", template_update);
     RequestManagerRegistry.addMethod("one.template.rename", template_rename);
@@ -433,6 +436,7 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.template.unlock", template_unlock);
     RequestManagerRegistry.addMethod("one.template.clone", template_clone);
     RequestManagerRegistry.addMethod("one.template.instantiate", template_instantiate);
+    RequestManagerRegistry.addMethod("one.template.instantiate_gpu", template_instantiate_gpu);
 
     RequestManagerRegistry.addMethod("one.templatepool.info", template_pool_info);
 
@@ -475,6 +479,10 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr vm_lock(new VirtualMachineLockXRPC());
     xmlrpc_c::methodPtr vm_unlock(new VirtualMachineUnlockXRPC());
     xmlrpc_c::methodPtr vm_deploy(new VirtualMachineDeployXRPC());
+    xmlrpc_c::methodPtr vm_confidential_recovery_start(new VirtualMachineConfidentialRecoveryStartXRPC());
+    xmlrpc_c::methodPtr vm_confidential_attach_nic(new VirtualMachineConfidentialAttachNICXRPC());
+    xmlrpc_c::methodPtr vm_confidential_terminate_active(new VirtualMachineConfidentialTerminateActiveXRPC());
+    xmlrpc_c::methodPtr vm_confidential_destroy_held(new VirtualMachineConfidentialDestroyHeldXRPC());
     xmlrpc_c::methodPtr vm_action(new VirtualMachineActionXRPC());
     xmlrpc_c::methodPtr vm_migrate(new VirtualMachineMigrateXRPC());
     xmlrpc_c::methodPtr vm_dsaveas(new VirtualMachineDiskSaveAsXRPC());
@@ -501,6 +509,7 @@ void RequestManagerXRPC::register_xml_methods()
     xmlrpc_c::methodPtr vm_sched_update(new VirtualMachineSchedUpdateXRPC());
     xmlrpc_c::methodPtr vm_sched_delete(new VirtualMachineSchedDeleteXRPC());
     xmlrpc_c::methodPtr vm_backup(new VirtualMachineBackupXRPC());
+    xmlrpc_c::methodPtr vm_confidential_backup(new VirtualMachineConfidentialBackupXRPC());
     xmlrpc_c::methodPtr vm_backupcancel(new VirtualMachineBackupCancelXRPC());
     xmlrpc_c::methodPtr vm_restore(new VirtualMachineRestoreXRPC());
     xmlrpc_c::methodPtr vm_attachpci(new VirtualMachinePciAttachXRPC());
@@ -528,6 +537,10 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.vm.lock", vm_lock);
     RequestManagerRegistry.addMethod("one.vm.unlock", vm_unlock);
     RequestManagerRegistry.addMethod("one.vm.deploy", vm_deploy);
+    RequestManagerRegistry.addMethod("one.vm.confidentialrecoverystart", vm_confidential_recovery_start);
+    RequestManagerRegistry.addMethod("one.vm.confidentialattachnic", vm_confidential_attach_nic);
+    RequestManagerRegistry.addMethod("one.vm.confidentialterminateactive", vm_confidential_terminate_active);
+    RequestManagerRegistry.addMethod("one.vm.confidentialdestroyheld", vm_confidential_destroy_held);
     RequestManagerRegistry.addMethod("one.vm.action", vm_action);
     RequestManagerRegistry.addMethod("one.vm.migrate", vm_migrate);
     RequestManagerRegistry.addMethod("one.vm.disksaveas", vm_dsaveas);
@@ -554,6 +567,7 @@ void RequestManagerXRPC::register_xml_methods()
     RequestManagerRegistry.addMethod("one.vm.schedupdate", vm_sched_update);
     RequestManagerRegistry.addMethod("one.vm.scheddelete", vm_sched_delete);
     RequestManagerRegistry.addMethod("one.vm.backup", vm_backup);
+    RequestManagerRegistry.addMethod("one.vm.confidentialbackup", vm_confidential_backup);
     RequestManagerRegistry.addMethod("one.vm.backupcancel", vm_backupcancel);
     RequestManagerRegistry.addMethod("one.vm.restore", vm_restore);
     RequestManagerRegistry.addMethod("one.vm.attachpci", vm_attachpci);
@@ -616,6 +630,7 @@ void RequestManagerXRPC::register_xml_methods()
     // Image Methods
     xmlrpc_c::methodPtr image_allocate(new ImageAllocateXRPC());
     xmlrpc_c::methodPtr image_delete(new ImageDeleteXRPC());
+    xmlrpc_c::methodPtr image_confidentialdestroy(new ImageConfidentialDestroyXRPC());
     xmlrpc_c::methodPtr image_info(new ImageInfoXRPC());
     xmlrpc_c::methodPtr image_update(new ImageUpdateXRPC());
     xmlrpc_c::methodPtr image_rename(new ImageRenameXRPC());
@@ -636,6 +651,7 @@ void RequestManagerXRPC::register_xml_methods()
 
     RequestManagerRegistry.addMethod("one.image.allocate", image_allocate);
     RequestManagerRegistry.addMethod("one.image.delete", image_delete);
+    RequestManagerRegistry.addMethod("one.image.confidentialdestroy", image_confidentialdestroy);
     RequestManagerRegistry.addMethod("one.image.info", image_info);
     RequestManagerRegistry.addMethod("one.image.update", image_update);
     RequestManagerRegistry.addMethod("one.image.rename", image_rename);

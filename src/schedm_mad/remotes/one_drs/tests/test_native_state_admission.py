@@ -42,6 +42,9 @@ class NativeStateAdmissionTests(unittest.TestCase):
         p._reserve_state = None
         p.mode = 'OPTIMIZE'
         p._curr_alloc = {}
+        p._confidential_profiles = {vm.id: "STANDARD" for vm in vms}
+        p._confidential_restricted = set()
+        p._confidential_capacity = {}
         p.config = {'DIFFERENT_VNETS': True, 'PREDICTIVE': 0}
         p.scheduler_driver_action = N(vm_pool=N(vm=vms), requirements=N(vm=requirements))
         return p
@@ -98,6 +101,24 @@ class NativeStateAdmissionTests(unittest.TestCase):
                 self.assertEqual(parsed[0].host_ids, {0, 1, 2})
                 self.assertEqual(parsed[0].memory, 256)
                 self.assertEqual(parsed[0].cpu_ratio, 1)
+
+    def test_protected_pending_profile_reserves_overhead_and_filters_host(self):
+        from lib.confidential_placement import HostEncryptionCapacity
+        vm = self.native_vm(0, (1, 0))
+        p = self.parser([vm], [N(id=0, hosts=N(id=[0, 1, 2]), nic=[])])
+        p._confidential_profiles = {0: "SEV"}
+        p._confidential_restricted = {0}
+        p._confidential_capacity = {
+            0: HostEncryptionCapacity({"SEV": 1}, 512),
+            1: HostEncryptionCapacity({"SEV": 0}, 1024),
+            2: HostEncryptionCapacity({"SEV-ES": 1}, 1024),
+        }
+        with patch.object(OptimizerParser, '_build_vm_storage', return_value=({}, {})):
+            parsed = p._parse_vm_requirements()[0]
+        self.assertEqual(parsed.memory, 512)
+        self.assertEqual(parsed.host_ids, {0})
+        self.assertTrue(parsed.native_movement_restricted)
+        self.assertEqual(parsed.confidential_profile, "SEV")
 
     def test_exhaustive_state_pairs_only_exact_supported_tuples(self):
         allowed = {(1, 0): VMState.PENDING, (3, 3): VMState.RUNNING, (8, 0): VMState.POWEROFF}

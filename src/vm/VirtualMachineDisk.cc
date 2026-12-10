@@ -883,7 +883,8 @@ void VirtualMachineDisks::assign_disk_targets(
 
 int VirtualMachineDisks::get_images(int vm_id, int uid, const std::string& tsys,
                                     vector<VectorAttribute *>& disks, VectorAttribute * vcontext, bool is_q35,
-                                    std::string& error_str)
+                                    std::string& error_str,
+                                    const confidential_dependent::RecoveryConsumer* recovery)
 {
     Nebula&    nd    = Nebula::instance();
     ImagePool* ipool = nd.get_ipool();
@@ -926,7 +927,7 @@ int VirtualMachineDisks::get_images(int vm_id, int uid, const std::string& tsys,
         }
 
         if ( ipool->acquire_disk(vm_id, disk, disk_id, image_type, dev_prefix,
-                                 uid, image_id, &snapshots, false, error_str) != 0 )
+                                 uid, image_id, &snapshots, false, error_str, recovery) != 0 )
         {
             oss << "DISK " << disk_id << ": " << error_str;
             error_str = oss.str();

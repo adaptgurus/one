@@ -21,6 +21,8 @@
 #include "NativeDriverRequest.h"
 #include "VMActions.h"
 
+namespace confidential_destruction { struct ActiveTerminationGrant; }
+
 //Forward definitions
 class TransferManager;
 class DispatchManager;
@@ -114,6 +116,15 @@ public:
     void trigger_shutdown_failure(int vid) { trigger_shutdown_failure(vid, NativeDriverReply{}); }
     void trigger_shutdown_failure(int vid, const NativeDriverReply& reply);
 
+    void trigger_deploy_verified(int vid, const std::string& generation, const NativeDriverReply& reply = NativeDriverReply{});
+    void trigger_deploy_failed_verified(int vid, const std::string& generation, bool no_effect, const NativeDriverReply& reply = NativeDriverReply{});
+    void trigger_shutdown_verified(int vid, const std::string& generation, const NativeDriverReply& reply = NativeDriverReply{});
+    void trigger_shutdown_failed_verified(int vid, const std::string& generation, bool no_effect, const NativeDriverReply& reply = NativeDriverReply{});
+
+    // Requeue only a previously persisted original acknowledgement. The
+    // monitor supplies no new launch, shutdown or absence authority.
+    void reconcile_confidential_acknowledgement(const VirtualMachine& vm);
+
     void trigger_monitor_suspend(int vid);
     void trigger_monitor_done(int vid);
     void trigger_monitor_poweroff(int vid);
@@ -174,7 +185,7 @@ public:
     void trigger_disk_restore_success(int vid);
     void trigger_disk_restore_failure(int vid);
 
-    void trigger_backup_success(int vid);
+    void trigger_backup_success(int vid, const std::string& generation = "");
     void trigger_backup_failure(int vid);
 
     void trigger_exec_success(int vid);
@@ -206,6 +217,8 @@ public:
     }
     void trigger_live_migrate(int vid, const RequestAttributes& ra);
     void trigger_shutdown(int vid, bool hard, const RequestAttributes& ra);
+    void trigger_confidential_termination(int vid, const RequestAttributes& ra,
+            const confidential_destruction::ActiveTerminationGrant& grant);
     void trigger_undeploy(int vid, bool hard, const RequestAttributes& ra);
     void trigger_undeploy(int vid, const RequestAttributes& ra)
     {

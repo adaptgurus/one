@@ -268,7 +268,7 @@ string * one_util::aes256cbc_decrypt(const string& in, const string& password)
 
 string one_util::random_password()
 {
-    array<unsigned char, 32> bytes;
+    array<unsigned char, 32> bytes{};
 
     if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1)
     {

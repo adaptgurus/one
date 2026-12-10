@@ -1,3 +1,4 @@
+# LAYERSENTRY_CCV1_REMOTE_CONTRACT=2
 # -------------------------------------------------------------------------- #
 # Copyright 2002-2026, OpenNebula Project, OpenNebula Systems                #
 #                                                                            #
@@ -434,6 +435,110 @@ function force_shutdown {
             exit -1
         fi
     fi
+}
+
+# KVM domain lookup: 0 exact identity absent, 1 present,
+# 2 inventory/identity unavailable or inconsistent.
+# Do not infer absence from a failed dominfo command.
+# Confidential V1 hardware and context observations are qualified only
+# against this local system connection. Do not treat an empty inventory
+# from another libvirt connection as protected domain absence.
+kvm_confidential_local_connection() {
+    [ "${LIBVIRT_URI:-}" = "qemu:///system" ]
+}
+
+# Only a positively observed, unique, non-shared protected domain can
+# supply a shutdown policy. A failed probe never means "ACPI absent".
+function kvm_protected_stopping_xml {
+    local identifier="$1" expected_name="$2" observed name uuid shape
+    [[ "$expected_name" =~ ^one-[0-9]+$ ]] || return 1
+    observed=$(virsh --connect "$LIBVIRT_URI" --readonly dumpxml "$identifier") || return 1
+    shape=$(xmllint --nonet --xpath 'count(/domain)=1 and count(/domain/name)=1 and count(/domain/uuid)=1 and not(/domain/name/*) and not(/domain/uuid/*) and not(//*[namespace-uri()="urn:layersentry:onedrs:shared-security:1"])' - <<< "$observed") || return 1
+    [[ "$shape" == true ]] || return 1
+    name=$(xmllint --nonet --xpath 'string(/domain/name)' - <<< "$observed") || return 1
+    uuid=$(xmllint --nonet --xpath 'string(/domain/uuid)' - <<< "$observed") || return 1
+    [[ "$name" == "$expected_name" && "${uuid,,}" == "${identifier,,}" ]] || return 1
+    printf '%s\n' "$observed"
+}
+
+function kvm_domain_absence {
+    local identifier="$1" expected_name="$2" inventory names actual_name
+    [ -n "$identifier" ] || return 2
+    if [[ "$identifier" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+        inventory=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --uuid) || return 2
+        local found=0 item
+        while IFS= read -r item; do
+            [ "${item,,}" = "${identifier,,}" ] && found=1
+        done <<< "$inventory"
+        if [ -n "$expected_name" ]; then
+            names=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --name) || return 2
+            if [ "$found" -eq 0 ]; then
+                while IFS= read -r item; do
+                    [ "$item" = "$expected_name" ] && return 2
+                done <<< "$names"
+                return 0
+            fi
+            actual_name=$(virsh --connect "$LIBVIRT_URI" --readonly domname "$identifier") || return 2
+            [ "$actual_name" = "$expected_name" ] || return 2
+        fi
+        [ "$found" -eq 0 ] && return 0
+        return 1
+    fi
+    [ -z "$expected_name" ] || return 2
+    # A reusable numeric runtime ID cannot prove domain absence.
+    if [[ "$identifier" =~ ^[0-9]+$ ]]; then
+        virsh --connect "$LIBVIRT_URI" --readonly dominfo "$identifier" >/dev/null 2>&1 && return 1
+        return 2
+    fi
+    names=$(virsh --connect "$LIBVIRT_URI" --readonly list --all --name) || return 2
+    local item
+    while IFS= read -r item; do
+        [ "$item" = "$identifier" ] && return 1
+    done <<< "$names"
+    return 0
+}
+
+# Validate the finite native launch policy, not cryptographic attestation.
+# allow_raw is only for the historical ordinary deployment path; protected
+# launches and newly admitted imported domains cannot use QEMU overrides.
+function kvm_verify_launch_policy {
+    local xml="$1" expected="$2" allow_raw="${3:-no}" count direct value n
+    [ -n "$xml" ] && [ "${#xml}" -le 4194304 ] || return 1
+    [[ "$xml" != *'<!DOCTYPE'* ]] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain)' - 2>/dev/null) || return 1
+    [ "$count" = "1" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(//*[translate(local-name(),"ABCDEFGHIJKLMNOPQRSTUVWXYZ","abcdefghijklmnopqrstuvwxyz")="launchsecurity"])' - 2>/dev/null) || return 1
+    direct=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity)' - 2>/dev/null) || return 1
+    [ "$count" = "$direct" ] || return 1
+    if [ "$allow_raw" != "yes" ] || [ -n "$expected" ]; then
+        count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(//*[namespace-uri()="http://libvirt.org/schemas/domain/qemu/1.0"] | //@*[namespace-uri()="http://libvirt.org/schemas/domain/qemu/1.0"])' - 2>/dev/null) || return 1
+        [ "$count" = "0" ] || return 1
+    fi
+    if [ -z "$expected" ]; then
+        [ "$direct" = "0" ]
+        return
+    fi
+    case "$expected" in 3|7|b|f) ;; *) return 1 ;; esac
+    [ "$direct" = "1" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/@*)' - 2>/dev/null) || return 1
+    [ "$count" = "1" ] || return 1
+    value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/@type)' - 2>/dev/null) || return 1
+    [ "$value" = "sev" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/*[not(self::policy or self::cbitpos or self::reducedPhysBits)] | /domain/launchSecurity/*/@* | /domain/launchSecurity/*/* | /domain/launchSecurity/text()[normalize-space(.)!=""])' - 2>/dev/null) || return 1
+    [ "$count" = "0" ] || return 1
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
+    [ "$count" = "1" ] || return 1
+    value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'string(/domain/launchSecurity/policy)' - 2>/dev/null) || return 1
+    [[ "${value,,}" =~ ^0x0*$expected$ ]] || return 1
+    for n in cbitpos reducedPhysBits; do
+        count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath "count(/domain/launchSecurity/$n)" - 2>/dev/null) || return 1
+        [ "$count" = "0" ] && continue
+        [ "$count" = "1" ] || return 1
+        value=$(printf '%s\n' "$xml" | xmllint --nonet --xpath "string(/domain/launchSecurity/$n)" - 2>/dev/null) || return 1
+        [[ "$value" =~ ^(0|[1-9][0-9]?)$ ]] && [ "$value" -le 63 ] || return 1
+    done
+    count=$(printf '%s\n' "$xml" | xmllint --nonet --xpath 'count(/domain/devices/graphics | /domain/devices/hostdev)' - 2>/dev/null) || return 1
+    [ "$count" = "0" ]
 }
 
 function contains {

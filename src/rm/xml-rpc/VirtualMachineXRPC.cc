@@ -163,6 +163,47 @@ void VirtualMachineDeployXRPC::request_execute(xmlrpc_c::paramList const& paramL
 
 /* -------------------------------------------------------------------------- */
 
+void VirtualMachineConfidentialRecoveryStartXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                                   RequestAttributesXRPC& att)
+{
+    const int oid = paramList.getInt(1);
+    const auto expected = paramList.getString(4);
+    if (expected.empty())
+    {
+        att.resp_msg = "Exact protected recovery binding required";
+        response(Request::ACTION, oid, att);
+        return;
+    }
+    response(deploy(oid, paramList.getInt(2), true, paramList.getInt(3), "", att, {}, expected), oid, att);
+}
+
+void VirtualMachineConfidentialAttachNICXRPC::request_execute(
+        xmlrpc_c::paramList const& paramList, RequestAttributesXRPC& att)
+{
+    const int oid=paramList.getInt(1);
+    response(confidential_attach_nic(oid,paramList.getInt(2),paramList.getString(3),
+        paramList.getString(4),paramList.getString(5),paramList.getString(6),
+        paramList.getString(7),paramList.getString(8),att),oid,att);
+}
+
+void VirtualMachineConfidentialTerminateActiveXRPC::request_execute(
+        xmlrpc_c::paramList const& paramList, RequestAttributesXRPC& att)
+{
+    const int oid = paramList.getInt(1);
+    response(confidential_terminate_active(oid, paramList.getString(2),
+                paramList.getString(3), paramList.getString(4), paramList.getString(5),
+                paramList.getString(6), paramList.getString(7), att), oid, att);
+}
+
+void VirtualMachineConfidentialDestroyHeldXRPC::request_execute(
+        xmlrpc_c::paramList const& paramList, RequestAttributesXRPC& att)
+{
+    const int oid = paramList.getInt(1);
+    response(confidential_destroy_held(oid, paramList.getString(2),
+                paramList.getString(3), paramList.getString(4),
+                paramList.getString(5), paramList.getString(6), att), oid, att);
+}
+
 void VirtualMachineActionXRPC::request_execute(xmlrpc_c::paramList const& paramList,
                                                RequestAttributesXRPC& att)
 {
@@ -552,6 +593,20 @@ void VirtualMachineBackupXRPC::request_execute(xmlrpc_c::paramList const& paramL
 }
 
 /* -------------------------------------------------------------------------- */
+
+void VirtualMachineConfidentialBackupXRPC::request_execute(xmlrpc_c::paramList const& paramList,
+                                                            RequestAttributesXRPC& att)
+{
+    int oid = paramList.getInt(1);
+    const auto expected = paramList.getString(3);
+    if (expected.empty())
+    {
+        att.resp_msg = "Exact stopped protected source binding required";
+        response(Request::ACTION, oid, att);
+        return;
+    }
+    response(backup(oid, paramList.getInt(2), true, -1, att, expected), oid, att);
+}
 
 void VirtualMachineBackupCancelXRPC::request_execute(xmlrpc_c::paramList const& paramList,
                                                      RequestAttributesXRPC& att)

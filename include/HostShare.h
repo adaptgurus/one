@@ -79,7 +79,7 @@ public:
      *  Add a VM capacity to this share
      *    @param sr requested capacity by the VM
      */
-    void add(HostShareCapacity &sr);
+    void add(HostShareCapacity &sr, long long extra_mem = 0);
 
     bool add_pci(HostShareCapacity &sr)
     {
@@ -91,7 +91,7 @@ public:
      *  Delete VM capacity from this share
      *    @param sr requested capacity by the VM
      */
-    void del(HostShareCapacity &sr);
+    void del(HostShareCapacity &sr, long long extra_mem = 0);
 
     void del_pci(HostShareCapacity &sr)
     {
@@ -115,7 +115,8 @@ public:
      *    @return true if the share can host the VM or it is the only one
      *    configured
      */
-    bool test(HostShareCapacity& sr, std::string& error, bool enforce) const;
+    bool test(HostShareCapacity& sr, std::string& error, bool enforce,
+              long long extra_mem = 0) const;
 
     /**
      *  Function to write a HostShare to an output stream

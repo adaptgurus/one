@@ -19,6 +19,8 @@
 
 #include "Request.h"
 #include <functional>
+
+namespace confidential_network { struct AttachGrant; }
 #include "SharedAPI.h"
 #include "Nebula.h"
 #include "VirtualMachinePool.h"
@@ -46,7 +48,19 @@ public:
                               int ds_id,
                               const std::string& str_tmpl,
                               RequestAttributes& att,
-                              const std::function<bool(const VirtualMachine&)>& scheduler_validate = {});
+                              const std::function<bool(const VirtualMachine&)>& scheduler_validate = {},
+                              const std::string& confidential_start_binding = "");
+
+    Request::ErrorCode confidential_attach_nic(int vid, int network_id, const std::string& binding,
+        const std::string& identity, const std::string& settlement, const std::string& issued,
+        const std::string& expires, const std::string& signature, RequestAttributes& att);
+
+    Request::ErrorCode confidential_terminate_active(int vid, const std::string& binding, const std::string& identity,
+        const std::string& settlement, const std::string& issued, const std::string& expires,
+        const std::string& signature, RequestAttributes& att);
+
+    Request::ErrorCode confidential_destroy_held(int vid, const std::string& binding, const std::string& settlement,
+        const std::string& issued, const std::string& expires, const std::string& signature, RequestAttributes& att);
 
     Request::ErrorCode action(int oid,
                               const std::string& action_str,
@@ -79,7 +93,8 @@ public:
 
     Request::ErrorCode nic_attach(int vid,
                                   VirtualMachineTemplate& tmpl,
-                                  RequestAttributes& att);
+                                  RequestAttributes& att,
+                                  const confidential_network::AttachGrant* grant = nullptr);
 
     Request::ErrorCode snapshot_create(int vid,
                                        std::string name,
@@ -98,7 +113,8 @@ public:
                               int backup_ds_id,
                               bool reset,
                               int bj_id, // backup job ID, use -1 for individual backup
-                              RequestAttributes& att);
+                              RequestAttributes& att,
+                              const std::string& confidential_expected = "");
 
     Request::ErrorCode nic_detach_helper(int vid,
                                          int nic_id,

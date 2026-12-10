@@ -90,12 +90,6 @@ const std::string& instance()
     return value;
 }
 
-bool token_valid(const std::string& value)
-{
-    return value.size() == 64 &&
-           value.find_first_not_of("0123456789abcdef") == std::string::npos;
-}
-
 bool critical_transfer_state(const VirtualMachine* vm)
 {
     return !operation_family(vm, "TRANSFER").empty();
@@ -228,6 +222,25 @@ bool matches(const VirtualMachine* vm, const NativeDriverReply& reply)
            !operation_family(vm, reply.operation).empty();
 }
 
+bool launch_observation_allowed(const VirtualMachine* vm)
+{
+    if (!vm || !vm->hasHistory() || vm->cleanup_pending() ||
+        vm->checked_capacity_pending() || vm->capacity_admission_pending())
+        return false;
+    const auto& ticket = vm->driver_request();
+    return ticket.pending && token_valid(ticket.token) && ticket.owner == instance() &&
+        ticket.operation == "DEPLOY" && ticket.state == vm->get_state() &&
+        ticket.lcm_state == vm->get_lcm_state() &&
+        operation_family(vm, "DEPLOY") == "DEPLOY";
+}
+
+bool bind_launch_observation(const VirtualMachine* vm, std::string& payload)
+{
+    if (!launch_observation_allowed(vm)) return false;
+    payload = prefix + vm->driver_request().token + " " + payload;
+    return true;
+}
+
 bool consume(VirtualMachine* vm, VirtualMachinePool* pool,
              const NativeDriverReply& reply, const std::string& family)
 {
@@ -302,6 +315,11 @@ bool manual_recovery(VirtualMachine* vm, VirtualMachinePool* pool,
         return false;
     }
     if (!vm->driver_request_pending()) return true;
+    if (vm->confidential_action_pending())
+    {
+        error = "An original protected action cannot lose its pending driver ticket to manual retirement";
+        return false;
+    }
     const auto observed = one_drs_shared_security::reconciled_driver(*vm, error);
     if (observed == one_drs_shared_security::INVALID) return false;
     auto request = vm->driver_request();

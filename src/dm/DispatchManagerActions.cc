@@ -15,11 +15,16 @@
 /* -------------------------------------------------------------------------- */
 
 #include "DispatchManager.h"
+#include "NativeDriverRequest.h"
 #include "NebulaLog.h"
 #include <fstream>
 
 #include "DatastorePool.h"
 #include "VirtualMachineManager.h"
+#include "MemoryEncryptionProfile.h"
+#include "ConfidentialNICAttachment.h"
+#include "ConfidentialHeldDestruction.h"
+#include "AcceleratorAdmission.h"
 #include "TransferManager.h"
 #include "ImageManager.h"
 #include "LifeCycleManager.h"
@@ -29,6 +34,7 @@
 #include "ClusterPool.h"
 #include "HostPool.h"
 #include "VirtualMachinePool.h"
+#include "NativeVMMemoryPolicy.h"
 #include "VirtualNetworkPool.h"
 #include "VirtualRouterPool.h"
 #include "SecurityGroupPool.h"
@@ -55,6 +61,19 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
         return -1;
     }
 
+    if (native_launch_pending(vm.get()) ||
+        (vm->get_state()==VirtualMachine::STOPPED &&
+         !native_vm_allows_memory_transfer(vm.get())))
+    {
+        return -1;
+    }
+
+    if (native_gpu_guarded(vm.get()) && !vm->hasHistory() &&
+        vm->get_state() == VirtualMachine::HOLD)
+    {
+        return -1;
+    }
+
     vid = vm->get_oid();
 
     oss << "Deploying VM " << vid;
@@ -67,7 +86,8 @@ int DispatchManager::deploy(unique_ptr<VirtualMachine> vm,
     {
         vm->set_state(VirtualMachine::ACTIVE);
 
-        if (vmpool->update(vm.get()) != 0 && vm->capacity_enforced()) return -2;
+        if (vmpool->update(vm.get()) != 0 &&
+            (vm->capacity_enforced() || memory_encryption::requires_protection(*vm))) return -2;
 
         lcm->trigger_deploy(vid, ra.capacity_admission_sequence);
     }
@@ -98,6 +118,18 @@ int DispatchManager::migrate(VirtualMachine * vm, int poff_migrate,
 
     if ( vm == nullptr )
     {
+        return -1;
+    }
+
+    if (memory_encryption::requires_protection(*vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified migration of memory-encrypted VM");
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified memory or accelerator migration denied");
         return -1;
     }
 
@@ -162,6 +194,18 @@ int DispatchManager::live_migrate(VirtualMachine * vm,
 
     if ( vm == nullptr )
     {
+        return -1;
+    }
+
+    if (memory_encryption::requires_protection(*vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified migration of memory-encrypted VM");
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm))
+    {
+        vm->log("DiM", Log::ERROR, "Unqualified memory or accelerator migration denied");
         return -1;
     }
 
@@ -323,6 +367,26 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery termination requires original custody settlement";
+        return -2;
+    }
+
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     oss << "Terminating VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -369,11 +433,16 @@ int DispatchManager::terminate(int vid, bool hard, const RequestAttributes& ra,
                 case VirtualMachine::PROLOG_RESUME_FAILURE:
                 case VirtualMachine::PROLOG_UNDEPLOY_FAILURE:
                 case VirtualMachine::PROLOG_MIGRATE_UNKNOWN_FAILURE:
+                    if (memory_encryption::requires_protection(*vm))
+                    {
+                        error_str = "Protected VM failure requires reconciled containment before deletion";
+                        return -2;
+                    }
                     lcm->trigger_delete(vid, ra);
                     break;
 
                 case VirtualMachine::SHUTDOWN:
-                    if (hard)
+                    if (hard && !memory_encryption::requires_protection(*vm))
                     {
                         // Override previous (probably freezed) shutdown action
                         lcm->trigger_shutdown(vid, hard, ra);
@@ -413,6 +482,20 @@ int DispatchManager::undeploy(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery undeploy requires original custody settlement";
+        return -2;
+    }
+
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
     oss << "Undeploying VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -430,7 +513,7 @@ int DispatchManager::undeploy(int vid, bool hard, const RequestAttributes& ra,
             lcm->trigger_undeploy(vid, ra);
         }
     }
-    else if ( hard &&
+    else if ( hard && !memory_encryption::requires_protection(*vm) &&
               vm->get_state() == VirtualMachine::ACTIVE &&
               vm->get_lcm_state() == VirtualMachine::SHUTDOWN_UNDEPLOY)
     {
@@ -471,6 +554,18 @@ int DispatchManager::poweroff(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     oss << "Powering off VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -489,7 +584,7 @@ int DispatchManager::poweroff(int vid, bool hard, const RequestAttributes& ra,
             lcm->trigger_poweroff(vid, ra);
         }
     }
-    else if (hard &&
+    else if (hard && !memory_encryption::requires_protection(*vm) &&
              vm->get_state() == VirtualMachine::ACTIVE &&
              lcm_state == VirtualMachine::SHUTDOWN_POWEROFF )
     {
@@ -575,12 +670,39 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
     {
         return -1;
     }
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery requires its original isolated lifecycle owner";
+        return -2;
+    }
+
+
+    if (accelerator_admission::guarded(*vm) &&
+        (vm->get_state() != VirtualMachine::HOLD ||
+         (accelerator_admission::enrolled(*vm) && vm->hasHistory()) ||
+         !accelerator_admission::validate_vm(*vm, false, error_str)))
+    {
+        error_str = "Release requires original qualified native accelerator allocation";
+        return -2;
+    }
 
     oss << "Releasing VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
     if (vm->get_state() == VirtualMachine::HOLD)
     {
+        const bool guarded = native_gpu_guarded(vm.get()) && !vm->hasHistory();
+        // Recheck original native ownership under the same object lock as
+        // the release transition; the earlier API authorization is not a CAS.
+        if (guarded && (!native_gpu_release_matches(vm.get()) ||
+                        !vmpool->gpu_create_committed(vm.get()) ||
+                        vm->get_uid() != ra.uid || vm->get_gid() != ra.gid ||
+                        vm->get_lcm_state() != VirtualMachine::LCM_INIT))
+        {
+            error_str = "Native GPU release does not match original held allocation";
+            return -2;
+        }
+
         set<int> cluster_ids;
         int rc = vm->automatic_requirements(cluster_ids, error_str);
 
@@ -591,9 +713,20 @@ int DispatchManager::release(int vid, const RequestAttributes& ra,
             goto error_requirements;
         }
 
+        if (guarded && !native_gpu_release_matches(vm.get()))
+        {
+            error_str = "Native GPU release configuration changed";
+            return -2;
+        }
+
         vm->set_state(VirtualMachine::PENDING);
 
-        vmpool->update(vm.get());
+        if (vmpool->update(vm.get()) != 0 && guarded)
+        {
+            vm->set_state(VirtualMachine::HOLD);
+            error_str = "Native GPU release persistence outcome unknown";
+            return -2;
+        }
 
         Nebula::instance().get_sm()->trigger_place();
     }
@@ -642,6 +775,17 @@ int DispatchManager::stop(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "stop (memory checkpoint)", error_str))
+    {
+        return -2;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Memory checkpoint or accelerator operation is not qualified";
+        return -2;
+    }
+
     oss << "Stopping VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -686,6 +830,17 @@ int DispatchManager::suspend(int vid, const RequestAttributes& ra,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "suspend", error_str))
+    {
+        return -2;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Memory checkpoint or accelerator operation is not qualified";
+        return -2;
+    }
+
     oss << "Suspending VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -727,6 +882,55 @@ int DispatchManager::resume(int vid, const RequestAttributes& ra,
     if ( vm == nullptr )
     {
         return -1;
+    }
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery requires its original isolated lifecycle owner";
+        return -2;
+    }
+
+
+    if (memory_encryption::requires_protection(*vm) && vm->confidential_action_pending())
+    {
+        error_str = "Original protected native action requires reconciliation";
+        return -2;
+    }
+
+    const auto profile = memory_encryption::from_vm(*vm);
+    if (profile == memory_encryption::Profile::INVALID ||
+        (memory_encryption::requires_protection(profile) &&
+         (vm->get_state() == VirtualMachine::STOPPED ||
+          vm->get_state() == VirtualMachine::SUSPENDED ||
+          (vm->get_state() == VirtualMachine::ACTIVE &&
+           vm->get_lcm_state() == VirtualMachine::UNKNOWN))))
+    {
+        error_str = "Unqualified memory-encrypted VM resume/recovery; fresh verified launch required";
+        return -2;
+    }
+
+    if (accelerator_admission::enrolled(*vm) &&
+        (vm->get_state() != VirtualMachine::POWEROFF ||
+         vm->get_lcm_state() != VirtualMachine::LCM_INIT ||
+         !vm->hasHistory() || !accelerator_admission::validate_vm(*vm, true, error_str)))
+    {
+        error_str = "Enrolled GPU resume requires qualified original cold assignment";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()) &&
+        (vm->get_state() == VirtualMachine::STOPPED ||
+         vm->get_state() == VirtualMachine::SUSPENDED ||
+         (vm->get_state() == VirtualMachine::ACTIVE &&
+          vm->get_lcm_state() == VirtualMachine::UNKNOWN)))
+    {
+        error_str = "Memory restore or uncertain accelerator restart is not qualified";
+        return -2;
     }
 
     oss << "Resuming VM " << vid;
@@ -806,6 +1010,27 @@ int DispatchManager::reboot(int vid, bool hard, const RequestAttributes& ra,
         return -1;
     }
 
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery reboot requires a new authorized attestation lifecycle";
+        return -2;
+    }
+
+    if (accelerator_admission::enrolled(*vm))
+    {
+        error_str = "GPU reset/reboot is not qualified; use the original cold restart path";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()) ||
+        (hard && !native_vm_allows_memory_transfer(vm.get())))
+    {
+        error_str = "Hard reset or unresolved protected launch is not qualified";
+        return -2;
+    }
+
     oss << "Rebooting VM " << vid;
     NebulaLog::log("DiM", Log::DEBUG, oss);
 
@@ -858,6 +1083,18 @@ int DispatchManager::resched(int vid, bool do_resched,
     if ( vm == nullptr )
     {
         return -1;
+    }
+
+    if (do_resched &&
+        accelerator_admission::restricted_lifecycle(*vm, "reschedule", error_str))
+    {
+        return -2;
+    }
+
+    if (do_resched && !native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Rescheduling is not qualified for this encryption or accelerator configuration";
+        return -2;
     }
 
     oss << "Setting rescheduling flag on VM " << vid;
@@ -932,6 +1169,31 @@ int DispatchManager::recover(unique_ptr<VirtualMachine> vm, bool success,
         return -2;
     }
 
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery lifecycle reconciliation requires its original recovery owner";
+        return -1;
+    }
+    if (accelerator_admission::restricted_lifecycle(*vm, "manual lifecycle recovery", error_str))
+    {
+        return -1;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
+    if (native_vm_has_unqualified_memory_recovery(vm.get()))
+    {
+        error_str = "Unqualified checkpoint or migration requires original native reconciliation";
+        return -2;
+    }
+
     int rc = 0;
     int vid = vm->get_oid();
 
@@ -973,9 +1235,55 @@ int DispatchManager::retry(unique_ptr<VirtualMachine> vm,
                            const RequestAttributes& ra,
                            string& error_str)
 {
-    if (vm->driver_request_pending())
+    if (vm->driver_request_pending() && !native_launch_pending(vm.get()))
     {
         error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery dispatch cannot be retried through ordinary lifecycle";
+        return -1;
+    }
+    if (native_launch_pending(vm.get()))
+    {
+        const auto mode = native_vm_memory_mode(vm.get());
+        const auto state = vm->get_lcm_state();
+        if (vm->get_state() != VirtualMachine::ACTIVE || !vm->hasHistory() ||
+            (state != VirtualMachine::UNKNOWN && state != VirtualMachine::BOOT &&
+             state != VirtualMachine::BOOT_POWEROFF && state != VirtualMachine::BOOT_UNDEPLOY) ||
+            !one_drs_driver::launch_observation_allowed(vm.get()) ||
+            native_launch_pending_token(vm.get()).empty() ||
+            (mode != MemoryEncryptionMode::SEV && mode != MemoryEncryptionMode::SEV_ES) ||
+            !vm->confidential_action_matches("DEPLOY") ||
+            !native_launch_generation(vm->confidential_launch_generation()) ||
+            vm->confidential_action_result("UNKNOWN") ||
+            vm->confidential_action_result("NO_EFFECT") ||
+            vm->confidential_action_result("SUCCESS"))
+        {
+            error_str = "Protected launch observation requires its unchanged original pending claim";
+            return -2;
+        }
+        // The original retry owner performs READ only. It cannot recreate,
+        // resume, clean up or rewrite an immutable confidential outcome.
+        lcm->retry(vm.get());
+        return 0;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "retry of unqualified lifecycle operation", error_str))
+    {
+        return -1;
+    }
+
+
+
+    if (native_vm_has_unqualified_memory_recovery(vm.get()))
+    {
+        error_str = "Unqualified checkpoint or migration requires original native reconciliation";
         return -2;
     }
 
@@ -1014,6 +1322,21 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
         return -2;
     }
 
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error = "Protected recovery deletion requires original custody settlement";
+        return -2;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error = "Protected launch outcome UNKNOWN; original native reconciliation required";
+        return -2;
+    }
+
     ostringstream oss;
 
     HostShareCapacity sr;
@@ -1022,6 +1345,23 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
 
     oss << "Deleting VM " << vm->get_oid();
     NebulaLog::log("DiM", Log::DEBUG, oss);
+
+    if (memory_encryption::requires_protection(*vm))
+    {
+        if (vm->get_state() == VirtualMachine::ACTIVE ||
+            vm->get_state() == VirtualMachine::SUSPENDED)
+        {
+            error = "Protected VM requires verified shutdown/termination before capacity release";
+            return -2;
+        }
+        if (vm->get_state() == VirtualMachine::POWEROFF)
+        {
+            // The ordinary force-delete path releases capacity immediately.
+            // Use original termination instead; it rechecks domain absence.
+            lcm->trigger_shutdown(vid, false, ra);
+            return 0;
+        }
+    }
 
     switch (vm->get_state())
     {
@@ -1065,6 +1405,50 @@ int DispatchManager::delete_vm(unique_ptr<VirtualMachine> vm,
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+int DispatchManager::confidential_delete_held(unique_ptr<VirtualMachine> vm,
+        const string& binding, const string& settlement, const string& issued,
+        const string& expires, const string& signature, string& error)
+{
+    // Only an allocation that has never executed is eligible. A running,
+    // previously booted, or uncertain VM needs the full stop/fence protocol.
+    string original;
+    using memory_encryption::Profile;
+    const auto profile = memory_encryption::from_vm(*vm);
+    const accelerator_admission::NativeTemplateView<VirtualMachine> native{*vm};
+    if (!vm->has_confidential_recovery_marker() ||
+        (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+        vm->get_state() != VirtualMachine::HOLD ||
+        vm->get_lcm_state() != VirtualMachine::LCM_INIT || vm->hasHistory() ||
+        vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+        vm->confidential_action_pending() || vm->confidential_action_sequence() != 0 ||
+        !vm->get_deploy_id().empty() ||
+        !vm->confidential_recovery_start_binding(original) || original != binding)
+    {
+        error = "Protected allocation not eligible for held-only destruction";
+        return -2;
+    }
+    for (const auto* field : {"NIC", "NIC_ALIAS", "CONTEXT", "RAW", "TPM", "PCI",
+                              "GRAPHICS", "IMPORTED", "VMGROUP", "VROUTER", "FILESYSTEM"})
+    {
+        if (accelerator_admission::present(native, field))
+        {
+            error = "Unexpected device in original held allocation";
+            return -2;
+        }
+    }
+    if (!confidential_destruction::verify(vm->get_oid(), binding, settlement, issued, expires, signature))
+    {
+        error = "Independent destruction settlement not verified";
+        return -2;
+    }
+
+    // Use the original native ownership/quota/image-release implementation.
+    // Success acknowledges dispatch only; the recovery owner must re-read
+    // native DONE and independent resource absence before releasing custody.
+    free_vm_resources(std::move(vm), true);
+    return 0;
+}
+
 int DispatchManager::delete_vm(int vid, const RequestAttributes& ra,
                                std::string& error_str)
 {
@@ -1088,6 +1472,25 @@ int DispatchManager::delete_recreate(unique_ptr<VirtualMachine> vm,
     if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         error = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error = "Protected recovery recreation requires its original recovery owner";
+        return -1;
+    }
+    if (accelerator_admission::restricted_lifecycle(*vm, "delete/recreate", error))
+    {
+        return -1;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error = "Protected launch outcome UNKNOWN; original native reconciliation required";
         return -2;
     }
 
@@ -1185,6 +1588,25 @@ int DispatchManager::delete_vm_db(unique_ptr<VirtualMachine> vm,
     if (vm->driver_request_pending() || vm->cleanup_pending())
     {
         error_str = "Native driver request is still outstanding; operation cannot supersede its reply";
+        return -2;
+    }
+
+
+    // Recovery ownership survives all ordinary native lifecycle paths.
+    // An admitted restore reservation is not destruction or reboot authority.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery database-only deletion is forbidden";
+        return -1;
+    }
+    if (accelerator_admission::restricted_lifecycle(*vm, "database-only deletion", error_str))
+    {
+        return -1;
+    }
+
+    if (native_launch_pending(vm.get()))
+    {
+        error_str = "Protected launch outcome UNKNOWN; original native reconciliation required";
         return -2;
     }
 
@@ -1287,6 +1709,11 @@ int DispatchManager::attach(int vid, VirtualMachineTemplate * tmpl,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "attach disk", err))
+    {
+        return -1;
+    }
+
     if ( vm->get_state()     == VirtualMachine::ACTIVE &&
          vm->get_lcm_state() == VirtualMachine::RUNNING )
     {
@@ -1363,6 +1790,11 @@ int DispatchManager::detach(int vid, int disk_id, const RequestAttributes& ra,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "detach disk", error_str))
+    {
+        return -1;
+    }
+
     if (( vm->get_state()     != VirtualMachine::ACTIVE ||
           vm->get_lcm_state() != VirtualMachine::RUNNING ) &&
         vm->get_state()       != VirtualMachine::POWEROFF)
@@ -1430,6 +1862,17 @@ int DispatchManager::snapshot_create(int vid, string& name, int& snap_id,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot create", error_str))
+    {
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Full VM snapshot is not qualified for this encryption or accelerator configuration";
+        return -1;
+    }
+
     if ( vm->get_state()     != VirtualMachine::ACTIVE ||
          vm->get_lcm_state() != VirtualMachine::RUNNING )
     {
@@ -1475,6 +1918,17 @@ int DispatchManager::snapshot_revert(int vid, int snap_id,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot revert", error_str))
+    {
+        return -1;
+    }
+
+    if (!native_vm_allows_memory_transfer(vm.get()))
+    {
+        error_str = "Full VM snapshot is not qualified for this encryption or accelerator configuration";
         return -1;
     }
 
@@ -1537,6 +1991,11 @@ int DispatchManager::snapshot_delete(int vid, int snap_id,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "memory snapshot delete", error_str))
+    {
+        return -1;
+    }
+
     bool is_keep_snapshots = false;
 
     if ( vm->hasHistory() )
@@ -1586,7 +2045,8 @@ int DispatchManager::snapshot_delete(int vid, int snap_id,
 /* -------------------------------------------------------------------------- */
 
 int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
-                                const RequestAttributes& ra, string& error_str)
+                                const RequestAttributes& ra, string& error_str,
+                                const confidential_network::AttachGrant* grant)
 {
     ostringstream oss;
 
@@ -1600,6 +2060,50 @@ int DispatchManager::attach_nic(int vid, VirtualMachineTemplate* tmpl,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    // Ordinary network mutations must not bypass the original protected
+    // recovery owner, even when initiated through an administrator RPC.
+    if (vm->has_confidential_recovery_marker())
+    {
+        if (!grant || ra.uid!=0 || !confidential_network::initial(*vm,*grant))
+        {
+            error_str="Protected recovery NIC mutation requires its original network authority";
+            return -1;
+        }
+        // Retain the original deployment history and boot attestation
+        // identity. Claim sequence 2 under the VM lock before native IPAM.
+        if (!vm->begin_confidential_action("ATTACH_NIC"))
+            return -1;
+        vm->set_state(VirtualMachine::HOTPLUG_NIC);
+        vm->set_resched(false);
+        if (vm->confidential_launch_generation().empty() || vmpool->update(vm.get())!=0)
+        {
+            error_str="Protected NIC intent persistence unresolved";
+            return -3;
+        }
+        if (vm->set_up_attach_nic(tmpl,error_str)!=0 || !confidential_network::assigned(*vm,*grant))
+        {
+            vm->acknowledge_confidential_action("UNKNOWN");
+            vmpool->update(vm.get());
+            error_str="Protected NIC allocation requires original reconciliation";
+            return -3;
+        }
+        vm->set_vm_info();
+        if (vmpool->update_history(vm.get())!=0 || vmpool->update(vm.get())!=0)
+        {
+            error_str="Protected NIC allocation persistence unresolved";
+            return -3;
+        }
+        vmm->trigger_attach_nic(vid,grant);
+        return 0;
+    }
+    if (grant)
+        return -1;
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "attach NIC", error_str))
+    {
         return -1;
     }
 
@@ -1721,6 +2225,19 @@ int DispatchManager::detach_nic(int vid, int nic_id, const RequestAttributes& ra
         return -1;
     }
 
+    // Ordinary network mutations must not bypass the original protected
+    // recovery owner, even when initiated through an administrator RPC.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC mutation requires its original network authority";
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "detach NIC", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state     = vm->get_state();
     VirtualMachine::LcmState lcm_state = vm->get_lcm_state();
 
@@ -1824,6 +2341,19 @@ int DispatchManager::update_nic(int vid, int nic_id, VirtualMachineTemplate* tmp
         return -1;
     }
 
+    // Ordinary network mutations must not bypass the original protected
+    // recovery owner, even when initiated through an administrator RPC.
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC mutation requires its original network authority";
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "update NIC", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachineNic *nic = vm->get_nic(nic_id);
 
     if ( !nic )
@@ -1920,6 +2450,24 @@ int DispatchManager::recover_nic(int vid, int nic_id, int network_id,
     ostringstream oss;
     oss << "Error recovering NIC (" << nic_id << ") for VM " << vid << ": ";
 
+    // Do not touch virtual-network bookkeeping for an isolated or
+    // recovery-owned VM. Release the VM read lock before taking the
+    // network lock to preserve the existing pool lock order.
+    {
+        auto vm = vmpool->get_ro(vid);
+        if (!vm)
+        {
+            error_str = "VM does not exist";
+            return -1;
+        }
+
+        if (vm->has_confidential_recovery_marker())
+        {
+            error_str = "Protected recovery NIC reconciliation requires original network authority";
+            return -1;
+        }
+    }
+
     if (auto vn = vnpool->get(network_id))
     {
         vn->clear_update_vm(vid);
@@ -1937,6 +2485,12 @@ int DispatchManager::recover_nic(int vid, int nic_id, int network_id,
 
         NebulaLog::error("DiM", error_str);
 
+        return -1;
+    }
+
+    if (vm->has_confidential_recovery_marker())
+    {
+        error_str = "Protected recovery NIC reconciliation requires original network authority";
         return -1;
     }
 
@@ -2013,6 +2567,11 @@ int DispatchManager::disk_snapshot_create(int vid, int did, const string& name,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk snapshot create", error_str))
+    {
         return -1;
     }
 
@@ -2096,6 +2655,11 @@ int DispatchManager::disk_snapshot_revert(int vid, int did, int snap_id,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk snapshot revert", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state  = vm->get_state();
     VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
@@ -2161,6 +2725,11 @@ int DispatchManager::disk_snapshot_delete(int vid, int did, int snap_id,
 
         NebulaLog::log("DiM", Log::ERROR, error_str);
 
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk snapshot delete", error_str))
+    {
         return -1;
     }
 
@@ -2257,6 +2826,11 @@ int DispatchManager::disk_resize(int vid, int did, long long new_size,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "disk resize", error_str))
+    {
+        return -1;
+    }
+
     VirtualMachine::VmState  state  = vm->get_state();
     VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
@@ -2325,6 +2899,11 @@ int DispatchManager::disk_resize(int vid, int did, long long new_size,
 int DispatchManager::live_updateconf(std::unique_ptr<VirtualMachine> vm,
                                      const RequestAttributes& ra, string& error_str)
 {
+    if (accelerator_admission::restricted_lifecycle(*vm, "live configuration replacement", error_str))
+    {
+        return -1;
+    }
+
     ostringstream oss;
 
     VirtualMachine::VmState  state  = vm->get_state();
@@ -2379,6 +2958,14 @@ int DispatchManager::attach_sg(int vid, int nicid, int sgid,
 
     if ( auto vm = vmpool->get(vid) )
     {
+        // Recovery-owned network policy cannot be changed by ordinary
+        // VM security-group actions, including administrative actions.
+        if (vm->has_confidential_recovery_marker())
+        {
+            error_str = "Protected recovery security-group attachment requires original network authority";
+            return -1;
+        }
+
         VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
         switch (lstate)
@@ -2509,6 +3096,14 @@ int DispatchManager::detach_sg(int vid, int nicid, int sgid,
     // -------------------------------------------------------------------------
     if ( auto vm = vmpool->get(vid) )
     {
+        // Recovery-owned network policy cannot be changed by ordinary
+        // VM security-group actions, including administrative actions.
+        if (vm->has_confidential_recovery_marker())
+        {
+            error_str = "Protected recovery security-group detachment requires original network authority";
+            return -1;
+        }
+
         VirtualMachine::LcmState lstate = vm->get_lcm_state();
 
         switch (lstate)
@@ -2632,7 +3227,8 @@ int DispatchManager::detach_sg(int vid, int nicid, int sgid,
 /* -------------------------------------------------------------------------- */
 
 int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
-                            const RequestAttributes& ra, string& error_str)
+                            const RequestAttributes& ra, string& error_str,
+                            const std::string& confidential_expected)
 {
     ostringstream oss;
 
@@ -2644,6 +3240,82 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
             << ", VM does not exist";
         error_str = oss.str();
 
+        return -1;
+    }
+
+    const bool protected_backup = !confidential_expected.empty();
+    if (protected_backup)
+    {
+        using memory_encryption::Profile;
+        const auto profile = memory_encryption::from_vm(*vm);
+        const auto sequence = vm->confidential_action_sequence();
+        const auto* os = vm->get_template_attribute("OS");
+        const auto* cpu = vm->get_template_attribute("CPU_MODEL");
+        const accelerator_admission::NativeTemplateView<VirtualMachine> tmpl{*vm};
+        if (!ra.is_oneadmin() || !reset || !vm->hasHistory() ||
+            (profile != Profile::SEV && profile != Profile::SEV_ES) ||
+            vm->get_state() != VirtualMachine::POWEROFF ||
+            vm->get_lcm_state() != VirtualMachine::LCM_INIT ||
+            vm->get_lock_state() != PoolObjectSQL::ST_NONE ||
+            vm->confidential_action_pending() || sequence < 2 ||
+            vm->get_vmm_mad() != "kvm" || !os || !cpu ||
+            os->vector_value("ARCH") != "x86_64" ||
+            os->vector_value("MACHINE") != "q35" ||
+            os->vector_value("FIRMWARE") != "UEFI" ||
+            (os->vector_value("FIRMWARE_SECURE") != "" && os->vector_value("FIRMWARE_SECURE") != "NO") ||
+            os->vector_value("NVRAM") != "" ||
+            os->vector_value("UUID") != vm->get_deploy_id() ||
+            vm->get_deploy_id().size() != 36 ||
+            cpu->vector_value("MODEL") != "host-passthrough" ||
+            !vm->backups().cbt_mode() || vm->backups().backup_job_id() != -1 ||
+            vm->backups().interactive() || vm->backups().keep_last() != 0 ||
+            vm->backups().active_flatten())
+        {
+            error_str = "Protected backup requires the exact stopped disk-only native profile";
+            return -1;
+        }
+        for (const auto* field : {"RAW", "TPM", "PCI", "GRAPHICS", "IMPORTED", "VMGROUP", "NIC_ALIAS", "MEMORY_MAX", "VCPU_MAX", "MEMORY_SLOTS", "MEMORY_RESIZE_MODE"})
+            if (accelerator_admission::present(tmpl, field))
+            {
+                error_str = "Protected backup contains an unqualified attachment or template field";
+                return -1;
+            }
+        if (accelerator_admission::guarded(*vm))
+            return -1;
+        const auto expected = "CCB1:" + std::to_string(sequence) + ":" +
+                              std::to_string(vm->get_hid()) + ":" +
+                              std::to_string(vm->get_ds_id()) + ":" +
+                              vm->get_deploy_id();
+        if (expected != confidential_expected)
+        {
+            error_str = "Protected backup source action or placement changed";
+            return -1;
+        }
+        std::set<int> all;
+        std::vector<int> chosen;
+        for (const auto* disk : vm->get_disks())
+        {
+            int image = -1;
+            if (disk->is_volatile() || disk->is_filesystem() ||
+                disk->vector_value("IMAGE_ID", image) != 0 || image < 0 ||
+                !all.insert(disk->get_disk_id()).second ||
+                (disk->vector_value("IMAGE_TYPE") != "OS" && disk->vector_value("IMAGE_TYPE") != "DATABLOCK"))
+            {
+                error_str = "Protected backup requires every original image-backed disk";
+                return -1;
+            }
+        }
+        vm->backup_disk_ids(chosen);
+        if (all.empty() || all.size() > 64 || all.size() != chosen.size() ||
+            std::set<int>(chosen.begin(), chosen.end()) != all ||
+            !vm->begin_confidential_action("BACKUP"))
+        {
+            error_str = "Protected backup disk coverage or original action unavailable";
+            return -1;
+        }
+    }
+    else if (accelerator_admission::restricted_lifecycle(*vm, "backup", error_str))
+    {
         return -1;
     }
 
@@ -2689,6 +3361,7 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
             return -1;
     }
 
+    vm->backups().last_datastore_id(backup_ds_id);
     if (auto ds = Nebula::instance().get_dspool()->get_ro(backup_ds_id))
     {
         auto bridge = ds->bridge(vid);
@@ -2699,26 +3372,26 @@ int DispatchManager::backup(int vid, int backup_ds_id, bool reset,
         }
     }
 
-    vm->backups().last_datastore_id( backup_ds_id );
-
     if (reset)
     {
         vm->backups().last_increment_id(-1);
         vm->backups().incremental_backup_id(-1);
     }
 
-    vmm->trigger_backup(vid);
-
     vm->set_resched(false);
 
     vm->set_vm_info();
 
-    close_cp_history(vmpool, vm.get(), VMActions::BACKUP_ACTION, ra);
+    if (!protected_backup)
+        close_cp_history(vmpool, vm.get(), VMActions::BACKUP_ACTION, ra);
 
-    vmpool->update(vm.get());
-
+    if (vmpool->update(vm.get()) != 0)
+    {
+        error_str = "Backup dispatch record could not be persisted";
+        return -1;
+    }
     vm.reset();
-
+    vmm->trigger_backup(vid);
     return 0;
 }
 
@@ -2734,6 +3407,11 @@ int DispatchManager::backup_cancel(int vid,
 
     if ( auto vm = vmpool->get(vid) )
     {
+        if (memory_encryption::requires_protection(*vm))
+        {
+            error_str = "Protected backup cancellation requires original effect reconciliation";
+            return -1;
+        }
         state = vm->get_lcm_state();
     }
     else
@@ -2772,6 +3450,11 @@ int DispatchManager::restore(int vid, int img_id, int inc_id, int disk_id,
     if ( vm == nullptr )
     {
         error_str = "Could not restore VM, it does not exist";
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "restore", error_str))
+    {
         return -1;
     }
 
@@ -2882,6 +3565,11 @@ int DispatchManager::resize(int vid, float cpu, int vcpu, long memory, bool enfo
     if (vm->driver_request_pending() || vm->capacity_admission_pending())
     {
         error_str = "Native admission or driver request is unresolved; resizing is refused";
+        return -1;
+    }
+
+    if (accelerator_admission::restricted_lifecycle(*vm, "CPU/RAM resize", error_str))
+    {
         return -1;
     }
 
@@ -3000,6 +3688,17 @@ int DispatchManager::attach_pci(int vid, VectorAttribute * pci,
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "attach PCI", error_str))
+    {
+        return -1;
+    }
+
+    if (!native_vm_allows_pci_change(vm.get(), pci))
+    {
+        error_str = "PCI replacement is not qualified for this encryption or accelerator configuration";
+        return -1;
+    }
+
     if ((vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::UNDEPLOYED) ||
         vm->get_lcm_state() != VirtualMachine::LCM_INIT)
@@ -3086,6 +3785,11 @@ int DispatchManager::detach_pci(int vid, int pci_id, const RequestAttributes& ra
         return -1;
     }
 
+    if (accelerator_admission::restricted_lifecycle(*vm, "detach PCI", error_str))
+    {
+        return -1;
+    }
+
     if ((vm->get_state() != VirtualMachine::POWEROFF &&
          vm->get_state() != VirtualMachine::UNDEPLOYED) ||
         vm->get_lcm_state() != VirtualMachine::LCM_INIT)
@@ -3106,6 +3810,12 @@ int DispatchManager::detach_pci(int vid, int pci_id, const RequestAttributes& ra
     if (vpci == nullptr)
     {
         error_str = "PCI device not found";
+        return -1;
+    }
+
+    if (!native_vm_allows_pci_change(vm.get(), vpci))
+    {
+        error_str = "PCI replacement is not qualified for this encryption or accelerator configuration";
         return -1;
     }
 
@@ -3166,6 +3876,11 @@ int DispatchManager::exec(int vid, const string& cmd, const string& cmd_stdin,
     if ( vm == nullptr )
     {
         error_str = "Could not execute command, VM does not exist";
+        return -1;
+    }
+
+    if (memory_encryption::lifecycle_unqualified(*vm, "host-mediated guest command", error_str))
+    {
         return -1;
     }
 

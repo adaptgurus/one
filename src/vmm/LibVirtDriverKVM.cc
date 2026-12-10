@@ -16,6 +16,9 @@
 
 #include "LibVirtDriver.h"
 #include "OneDRSSharedSecurity.h"
+#include "MemoryEncryptionProfile.h"
+#include "AcceleratorAdmission.h"
+#include "NativeVMMemoryPolicy.h"
 
 #include "HostPool.h"
 #include "ClusterPool.h"
@@ -26,11 +29,13 @@
 #include "DatastorePool.h"
 #include "NebulaUtil.h"
 
+#include <ctime>
 #include <sstream>
 #include <fstream>
 #include <libgen.h>
 #include <math.h>
 #include <iomanip>
+#include <iterator>
 
 using namespace std;
 
@@ -513,6 +518,95 @@ int LibVirtDriver::validate_raw(const string& raw_section, string& error) const
 /* -------------------------------------------------------------------------- */
 /* -------------------------------------------------------------------------- */
 
+int LibVirtDriver::validate_memory_encryption(const VirtualMachine* vm, const Host* host,
+                                                const Cluster* cluster, std::string& error) const
+{
+    const auto profile = memory_encryption::from_vm(*vm);
+    if (!memory_encryption::valid_for_driver(profile, emulator))
+    {
+        error = "Unsupported or invalid MEMORY_ENCRYPTION profile";
+        return -1;
+    }
+    if (profile == memory_encryption::Profile::NONE)
+        return 0;
+
+    if (!host || host->get_state() != Host::MONITORED ||
+            !memory_encryption::host_reports_profile(*host, profile, std::time(nullptr)))
+    {
+        error = "Selected host lacks a fresh exact memory-encryption capability observation";
+        return -1;
+    }
+
+    int overhead = memory_encryption::LEGACY_OVERHEAD_MIB;
+    if (get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", overhead) &&
+            overhead != memory_encryption::LEGACY_OVERHEAD_MIB)
+    {
+        error = "Unqualified memory-encryption memory overhead";
+        return -1;
+    }
+
+    string firmware, machine, arch, cpu, evc;
+    get_attribute(vm, host, cluster, "OS", "FIRMWARE", firmware);
+    get_attribute(vm, host, cluster, "OS", "MACHINE", machine);
+    get_attribute(vm, host, cluster, "OS", "ARCH", arch);
+    get_attribute(vm, host, cluster, "CPU_MODEL", "MODEL", cpu);
+    get_attribute(nullptr, nullptr, cluster, "EVC_MODE", evc);
+
+    // Initial native profile deliberately admits only the same tuple probed
+    // by domcapabilities. Named firmware and other machine/CPU tuples need
+    // their own compatibility contract, not an implicit fallback.
+    if (!one_util::icasecmp(firmware, "UEFI") || machine != "q35" ||
+            arch != "x86_64" || cpu != "host-passthrough" || !evc.empty())
+    {
+        error = "Memory encryption requires the observed x86_64/q35/UEFI/host-passthrough tuple without EVC override";
+        return -1;
+    }
+
+    if (vm->get_template_attribute("VMGROUP") != nullptr)
+    {
+        error = "Unqualified memory-encrypted VM group placement";
+        return -1;
+    }
+
+    // The baseline reservation and launch policy are qualified for a fixed
+    // memory/vCPU topology only. Resolve inherited vCPU limits as the XML
+    // generator does; do not allow an inherited limit to bypass accounting.
+    string vcpu_max;
+    get_attribute(vm, host, cluster, "VCPU_MAX", vcpu_max);
+    vector<const SingleAttribute*> memory_max, vcpu_max_fields;
+    vm->get_template_attribute("MEMORY_MAX", memory_max);
+    vm->get_template_attribute("VCPU_MAX", vcpu_max_fields);
+    vector<const VectorAttribute*> pci, raw, raw_memory_max, raw_vcpu_max, graphics;
+    vector<const SingleAttribute*> raw_scalar, pci_scalar, graphics_scalar;
+    vm->get_template_attribute("PCI", pci);
+    vm->get_template_attribute("PCI", pci_scalar);
+    vm->get_template_attribute("MEMORY_MAX", raw_memory_max);
+    vm->get_template_attribute("VCPU_MAX", raw_vcpu_max);
+    vm->get_template_attribute("GRAPHICS", graphics);
+    vm->get_template_attribute("GRAPHICS", graphics_scalar);
+    if (!vcpu_max.empty() || !vcpu_max_fields.empty() || !memory_max.empty() ||
+        !raw_memory_max.empty() || !raw_vcpu_max.empty() || !pci.empty() ||
+        !pci_scalar.empty() || !graphics.empty() || !graphics_scalar.empty())
+    {
+        error = "Memory-encrypted VM requires fixed capacity, no PCI and no host graphical console";
+        return -1;
+    }
+
+    string default_raw;
+    vm->get_template_attribute("RAW", raw);
+    vm->get_template_attribute("RAW", raw_scalar);
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+    if (!raw.empty() || !raw_scalar.empty() || !default_raw.empty())
+    {
+        error = "RAW overrides are unsupported for memory-encrypted VMs";
+        return -1;
+    }
+
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+
 int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
                                      int cluster_id, std::string& error) const
 {
@@ -523,6 +617,32 @@ int LibVirtDriver::validate_template(const VirtualMachine* vm, int hid,
 
     auto host    = host_ptr.get();
     auto cluster = cluster_ptr.get();
+
+    if (validate_memory_encryption(vm, host, cluster, error) != 0)
+        return -1;
+
+    if (accelerator_admission::guarded(*vm))
+    {
+        string inherited_raw;
+        get_attribute(nullptr, host, cluster, "RAW", inherited_raw);
+        if (!host || emulator != "kvm" || !inherited_raw.empty() ||
+            !accelerator_admission::validate_vm(*vm, false, error))
+        {
+            error = "Unqualified native GPU template or inherited RAW";
+            return -1;
+        }
+    }
+
+    const auto encryption_mode = native_vm_memory_mode(vm);
+    string raw_defaults;
+    get_attribute(nullptr, host, cluster, "RAW", raw_defaults);
+
+    if (!kvm_raw_memory_safe(raw_defaults, encryption_mode))
+    {
+        error = "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW";
+        return -1;
+
+    }
 
     string firmware;
 
@@ -578,6 +698,14 @@ int LibVirtDriver::deployment_description_kvm(
     { vm->log("VMM", Log::ERROR, custody_error); return -1; }
     if (custody == one_drs_shared_security::PRESENT)
     {
+        // The independently enrolled shared-state owner supplies its own
+        // complete immutable domain. It cannot replace a protected launch.
+        if (memory_encryption::requires_protection(*vm) || native_launch_pending(vm) ||
+            native_gpu_guarded(vm) || native_vm_memory_mode(vm) == MemoryEncryptionMode::INVALID)
+        {
+            vm->log("VMM", Log::ERROR, "Shared custody cannot supersede protected launch admission");
+            return -1;
+        }
         std::ofstream out(file_name, std::ios::out | std::ios::trunc);
         out << enrolled_domain;
         out.close();
@@ -758,11 +886,8 @@ int LibVirtDriver::deployment_description_kvm(
     string virtio_scsi_queues;
     string hyperv_options;
 
-    vector<const VectorAttribute *> memory_encryption;
-
     vector<const VectorAttribute *> raw;
     string default_raw;
-    string data;
 
     const VectorAttribute * topology;
     vector<const VectorAttribute *> nodes;
@@ -782,7 +907,73 @@ int LibVirtDriver::deployment_description_kvm(
     auto host    = host_ptr.get();
     auto cluster = cluster_ptr.get();
 
+    // Refuse unsupported, duplicate or ambiguous requests before emitting
+    // any deployment description. Never fall back to a plaintext domain.
+    const auto encryption_profile = memory_encryption::from_vm(*vm);
+
+    string encryption_error;
+    if (validate_memory_encryption(vm, host, cluster, encryption_error) != 0)
+    {
+        vm->log("VMM", Log::ERROR, encryption_error);
+        return -1;
+    }
+
+    if (memory_encryption::requires_protection(encryption_profile) &&
+        !host->test_encryption_capacity(encryption_profile, vm->get_oid(),
+                                        encryption_error, true))
+    {
+        vm->log("VMM", Log::ERROR, encryption_error);
+        return -1;
+    }
+
+    // Use the same resolved configuration for generation.
+    vm->get_template_attribute("RAW", raw);
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+
+    // The allocator's original receipt must also match the actual native
+    // assigned devices before any deployment XML is emitted.
+    if (accelerator_admission::guarded(*vm) &&
+        (!host || emulator != "kvm" || !default_raw.empty() ||
+         !accelerator_admission::validate_vm(*vm, true, encryption_error)))
+    {
+        vm->log("VMM", Log::ERROR, "Unqualified native GPU assignment or inherited RAW");
+        return -1;
+    }
+
     // ------------------------------------------------------------------------
+
+    // Recheck persisted native attributes before writing a deployment file.
+    // Older/imported VMs may not have passed the current allocation parser.
+    const auto encryption_mode = native_vm_memory_mode(vm);
+
+    if (encryption_mode == MemoryEncryptionMode::INVALID)
+    {
+        vm->log("VMM", Log::ERROR,
+                "Unsupported or ambiguous MEMORY_ENCRYPTION/RAW; refusing deployment.");
+        return -1;
+    }
+
+    if ((encryption_mode == MemoryEncryptionMode::NONE && native_launch_pending(vm)) ||
+        (encryption_mode != MemoryEncryptionMode::NONE &&
+         (!native_launch_uuid(native_launch_pending_token(vm)) ||
+          !native_launch_generation(vm->confidential_launch_generation()) ||
+          !vm->confidential_action_matches("DEPLOY"))))
+    {
+        vm->log("VMM", Log::ERROR, "Deployment lacks its exact native launch kind and original claim");
+        return -1;
+    }
+
+    // Validate every effective RAW fragment, including administrator defaults.
+    // This security check is independent of RAW/VALIDATE schema opt-out.
+    vm->get_template_attribute("RAW", raw);
+
+    get_attribute(nullptr, host, cluster, "RAW", default_raw);
+
+    if (!kvm_raw_memory_safe(default_raw, encryption_mode))
+    {
+        vm->log("VMM", Log::ERROR, "Host/cluster RAW XML conflicts with managed launch security.");
+        return -1;
+    }
 
     file.open(file_name.c_str(), ios::out);
 
@@ -2747,65 +2938,56 @@ int LibVirtDriver::deployment_description_kvm(
     // Memory encryption
     // ------------------------------------------------------------------------
 
-    num = vm->get_template_attribute("MEMORY_ENCRYPTION", memory_encryption);
-
-    for (int i = 0; i < num; i++)
+    if (encryption_profile == memory_encryption::Profile::SEV ||
+            encryption_profile == memory_encryption::Profile::SEV_ES)
     {
-        type = memory_encryption[i]->vector_value("TYPE");
+        // AMD SEV/SEV-ES: no debug, no key sharing, exact requested policy.
+        uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
 
-        // AMD SEV/SEV-ES
-        if (type.find("SEV") != string::npos && !one_util::icasecmp(type, "SEV-SNP"))
+        // Recovery-owned launches must also prohibit platform transfer.
+        // The independent launch owner verifies this exact firmware policy.
+        // Existing ordinary legacy SEV allocations keep their own profile.
+        if (vm->has_confidential_recovery_marker())
         {
-            // https://libvirt.org/formatdomain.html#launch-security.
-            // Setup policy bitmask, debug disallowed, key_sharing_disallowed
-            uint32_t policy = POLICY_DEBUG_DISALLOWED | POLICY_KEY_SHARING_DISALLOWED;
-
-            if (one_util::icasecmp(type, "SEV-ES"))
+            std::string original;
+            if (!vm->confidential_recovery_start_binding(original))
             {
-                policy |= POLICY_SEV_ES_REQUIRED;
+                vm->log("VMM", Log::ERROR, "Invalid original confidential recovery launch binding");
+                return -1;
             }
-
-            file << "\t<launchSecurity type='sev'>" << endl
-                 << "\t\t<policy>0x"
-                 << hex << setw(8) << setfill('0') << policy
-                 << "</policy>" << endl
-                 << "\t</launchSecurity>" << endl;
-
-            // Prevent qemu failing to allocate memory
-            int mem_tune_offset = 256;
-
-            get_attribute(vm, nullptr, nullptr, "MEMORY_TUNE_OFFSET", mem_tune_offset);
-
-            file << "\t<memtune>\n"
-                 << "\t\t<hard_limit unit='MiB'>"
-                 << (memory + mem_tune_offset)
-                 << "</hard_limit>\n"
-                 << "\t</memtune>\n";
+            policy |= POLICY_SEND_DISALLOWED;
         }
-        else  // SEV-SNP, Intel TDX...
+
+        if (encryption_profile == memory_encryption::Profile::SEV_ES)
         {
-            vm->log("VMM", Log::WARNING,
-                "Memory encryption " + type + " is not supported or undefined, ignored.");
+            policy |= POLICY_SEV_ES_REQUIRED;
         }
+
+        file << "\t<launchSecurity type='sev'>" << endl
+             << "\t\t<policy>0x"
+             << hex << setw(8) << setfill('0') << policy << dec << setfill(' ')
+             << "</policy>" << endl
+             << "\t</launchSecurity>" << endl;
+
+        const int mem_tune_offset = memory_encryption::LEGACY_OVERHEAD_MIB;
+
+        file << "\t<memtune>\n"
+             << "\t\t<hard_limit unit='MiB'>"
+             << (memory + mem_tune_offset)
+             << "</hard_limit>\n"
+             << "\t</memtune>\n";
     }
 
     // ------------------------------------------------------------------------
     // Raw KVM attributes
     // ------------------------------------------------------------------------
-    num = vm->get_template_attribute("RAW", raw);
-
-    for (int i=0; i<num; i++)
+    for (const auto* fragment : raw)
     {
-        type = raw[i]->vector_value("TYPE");
-
-        if ( one_util::icasecmp(type, "KVM") )
+        if (one_util::icasecmp(fragment->vector_value("TYPE"), "KVM"))
         {
-            data = raw[i]->vector_value("DATA");
-            file << "\t" << data << endl;
+            file << "\t" << fragment->vector_value("DATA") << endl;
         }
     }
-
-    get_attribute(nullptr, host, cluster, "RAW", default_raw);
 
     if ( !default_raw.empty() )
     {
@@ -2816,8 +2998,19 @@ int LibVirtDriver::deployment_description_kvm(
     // Metadata used by drivers
     // ------------------------------------------------------------------------
     file << "\t<metadata>\n"
-         << "\t\t<one:vm xmlns:one=\"http://opennebula.org/xmlns/libvirt/1.0\">\n"
-         << "\t\t\t<one:system_datastore>"
+         << "\t\t<one:vm xmlns:one=\"http://opennebula.org/xmlns/libvirt/1.0\">\n";
+
+    if (encryption_mode != MemoryEncryptionMode::NONE)
+    {
+        file << "\t\t\t<one:launch_attempt>"
+             << one_util::escape_xml(native_launch_pending_token(vm))
+             << "</one:launch_attempt>\n"
+             << "\t\t\t<one:confidential_generation>"
+             << one_util::escape_xml(vm->confidential_launch_generation())
+             << "</one:confidential_generation>\n";
+    }
+
+    file << "\t\t\t<one:system_datastore>"
          << one_util::escape_xml(vm->get_system_dir())
          << "</one:system_datastore>\n"
          << "\t\t\t<one:name>"
@@ -2852,6 +3045,31 @@ int LibVirtDriver::deployment_description_kvm(
          << "\t</metadata>\n";
 
     file << "</domain>" << endl;
+    file.close();
+
+    if (file.fail())
+    {
+        vm->log("VMM", Log::ERROR, "Could not complete KVM deployment file.");
+        return -1;
+    }
+
+    // Re-read the actual file, not a template or expected value. Refuse
+    // dispatch if serialization lost or changed the admitted launch policy.
+    ifstream generated(file_name.c_str(), ios::in | ios::binary);
+    if (!generated)
+    {
+        vm->log("VMM", Log::ERROR, "Could not read generated KVM deployment file.");
+        return -1;
+    }
+
+    const string domain_xml((istreambuf_iterator<char>(generated)),
+                            istreambuf_iterator<char>());
+    if (generated.bad() || !kvm_generated_memory_safe(domain_xml, encryption_mode,
+                                                     vm->has_confidential_recovery_marker()))
+    {
+        vm->log("VMM", Log::ERROR, "Generated KVM launch security does not match admission.");
+        return -1;
+    }
 
     return 0;
 }
