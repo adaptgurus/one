@@ -16,6 +16,7 @@
 
 #include "SharedAPI.h"
 #include "ConfidentialDependentDestruction.h"
+#include "ConfidentialDatastoreCapacity.h"
 #include "ClusterPool.h"
 #include "AclManager.h"
 #include "RequestLogger.h"
@@ -251,7 +252,9 @@ Request::ErrorCode SharedAPI::update(int oid,
         return Request::NO_EXISTS;
     }
 
-    if ((request.auth_object()==PoolObjectSQL::IMAGE &&
+    if ((request.auth_object()==PoolObjectSQL::DATASTORE &&
+         confidential_datastore::managed(*object)) ||
+        (request.auth_object()==PoolObjectSQL::IMAGE &&
          confidential_dependent::protected_object(*object,"IMAGE")) ||
         (request.auth_object()==PoolObjectSQL::TEMPLATE &&
          confidential_dependent::protected_object(*object,"TEMPLATE")))
@@ -953,6 +956,13 @@ Request::ErrorCode SharedAPI::update_db(int oid,
         return Request::NO_EXISTS;
     }
 
+    if ((request.auth_object()==PoolObjectSQL::DATASTORE && confidential_datastore::managed(*object)) ||
+        (request.auth_object()==PoolObjectSQL::IMAGE && confidential_dependent::protected_object(*object,"IMAGE")) ||
+        (request.auth_object()==PoolObjectSQL::TEMPLATE && confidential_dependent::protected_object(*object,"TEMPLATE")))
+    {
+        att.resp_msg="Protected native resource custody forbids direct database mutation";
+        return Request::AUTHORIZATION;
+    }
     std::string old_xml;
 
     object->to_xml(old_xml);
@@ -1017,6 +1027,13 @@ Request::ErrorCode SharedAPI::drop_db(int oid,
         return Request::NO_EXISTS;
     }
 
+    if ((request.auth_object()==PoolObjectSQL::DATASTORE && confidential_datastore::managed(*object)) ||
+        (request.auth_object()==PoolObjectSQL::IMAGE && confidential_dependent::protected_object(*object,"IMAGE")) ||
+        (request.auth_object()==PoolObjectSQL::TEMPLATE && confidential_dependent::protected_object(*object,"TEMPLATE")))
+    {
+        att.resp_msg="Protected native resource custody forbids direct database mutation";
+        return Request::AUTHORIZATION;
+    }
     if ( pool->drop(object.get(), att.resp_msg) != 0 )
     {
 

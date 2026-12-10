@@ -26,6 +26,7 @@
 #include "ImageManager.h"
 #include "VirtualMachineDisk.h"
 #include "DatastorePool.h"
+#include "ConfidentialDatastoreCapacity.h"
 #include "HookStateImage.h"
 #include "HookManager.h"
 
@@ -187,6 +188,23 @@ int ImagePool::allocate (
     // ---------------------------------------------------------------------
     // Insert the Object in the pool & Register the image in the repository
     // ---------------------------------------------------------------------
+    const bool protected_image=confidential_dependent::protected_object(img,"IMAGE");
+    std::string scope,slot,binding;
+    long long size=0;
+    if (protected_image &&
+        (cloning_id!=-1 || !extra_data.empty() ||
+         !confidential_dependent::scalar_digest(img,"LAYERSENTRY_RECOVERY_SCOPE",scope) ||
+         !img.get_template_attribute("LAYERSENTRY_RECOVERY_SLOT",slot) ||
+         !confidential_dependent::binding(img,"IMAGE",binding) ||
+         !img.get_template_attribute("SIZE",size) || size<=0))
+    {
+        error_str="Protected image lacks its exact original datastore allocation";
+        return -1;
+    }
+    if (!confidential_datastore::claim(Nebula::instance().get_dspool(),ds_id,protected_image,
+            scope,slot,"image",binding,"-",size,error_str))
+        return -1;
+
     *oid = PoolSQL::allocate(img, error_str);
 
     if ( *oid != -1 )

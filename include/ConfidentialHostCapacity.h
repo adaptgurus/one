@@ -24,9 +24,10 @@ enum class Read { ABSENT, PRESENT, INVALID };
 // The independently enrolled resource owner publishes the complete native
 // exclusive host policy. An unavailable/malformed existing policy never
 // becomes ordinary capacity. No request supplies the path or public key.
-inline Read read(int host,std::string& out)
+inline Read read_policy_file(const std::string& name,std::string& out)
 {
-    if (host<0) return Read::INVALID;
+    if (name.empty() || name.size()>128 || name.find('/')!=std::string::npos)
+        return Read::INVALID;
     int fd=open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (fd<0) return Read::INVALID;
     for (const char* component:{"etc","one"})
@@ -39,7 +40,6 @@ inline Read read(int host,std::string& out)
         {close(next);return Read::INVALID;}
         fd=next;
     }
-    const auto name="layersentry-confidential-host-"+std::to_string(host)+".policy";
     int file=openat(fd,name.c_str(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     const int saved=errno;
     close(fd);
@@ -70,6 +70,12 @@ inline Read read(int host,std::string& out)
     if (n!=0 || !same || raw.find('\0')!=std::string::npos) return Read::INVALID;
     out=std::move(raw);
     return Read::PRESENT;
+}
+
+inline Read read(int host,std::string& out)
+{
+    if (host<0) return Read::INVALID;
+    return read_policy_file("layersentry-confidential-host-"+std::to_string(host)+".policy",out);
 }
 
 inline bool number(const std::string& text,long long maximum,long long& result)

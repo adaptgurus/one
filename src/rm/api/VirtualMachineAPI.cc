@@ -18,6 +18,7 @@
 #include "MemoryEncryptionProfile.h"
 #include "ConfidentialNICAttachment.h"
 #include "ConfidentialActiveTermination.h"
+#include "ConfidentialDatastoreCapacity.h"
 #include "LifeCycleManager.h"
 #include "AcceleratorAdmission.h"
 #include "VMGroupPool.h"
@@ -754,6 +755,28 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
     // ------------------------------------------------------------------------
     // Add a new history record
     // ------------------------------------------------------------------------
+    std::string ds_scope,ds_slot,ds_binding;
+    long long ds_size=0;
+    const bool protected_ds_vm=vm->has_confidential_recovery_marker();
+    if (protected_ds_vm)
+    {
+        if (!vm->confidential_recovery_start_binding(ds_binding) ||
+            !vm->get_user_template_attribute("LAYERSENTRY_RECOVERY_SCOPE",ds_scope) ||
+            !vm->get_user_template_attribute("LAYERSENTRY_RECOVERY_SLOT",ds_slot))
+        {
+            att.resp_msg="Original confidential system datastore scope unavailable";
+            vm->release_vnc_port();
+            return Request::ACTION;
+        }
+        ds_size=vm->get_disks().system_ds_size(true);
+    }
+    if (!confidential_datastore::claim(dspool,ds_id,protected_ds_vm,ds_scope,ds_slot,
+            "vm",ds_binding,std::to_string(vid),ds_size,att.resp_msg))
+    {
+        vm->release_vnc_port();
+        return Request::ACTION;
+    }
+
     if (add_history(vm.get(),
                     hid,
                     cluster_id,
@@ -1056,6 +1079,12 @@ Request::ErrorCode VirtualMachineAPI::migrate(int vid,
     // Get System DS information from current History record
     c_ds_id  = vm->get_ds_id();
     c_tm_mad = vm->get_tm_mad();
+    if (!confidential_datastore::ordinary(dspool,c_ds_id) ||
+        (ds_id!=-1 && !confidential_datastore::ordinary(dspool,ds_id)))
+    {
+        att.resp_msg="Ordinary migration cannot use a dedicated confidential datastore";
+        return Request::ACTION;
+    }
 
     // Check we are not migrating to the same host and the same system DS
     c_hid = vm->get_hid();

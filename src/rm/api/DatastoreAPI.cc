@@ -15,6 +15,7 @@
 /* -------------------------------------------------------------------------- */
 
 #include "DatastoreAPI.h"
+#include "ConfidentialDatastoreCapacity.h"
 #include "ClusterPool.h"
 #include "VdcPool.h"
 #include "ImagePool.h"
@@ -60,6 +61,11 @@ int DatastoreAPI::drop(std::unique_ptr<PoolObjectSQL> object,
                        RequestAttributes& att)
 {
     int oid = object->get_oid();
+    if (confidential_datastore::managed(*object))
+    {
+        att.resp_msg="Dedicated confidential datastore retains original physical custody";
+        return -1;
+    }
 
     int rc = SharedAPI::drop(std::move(object), recursive, att);
 
