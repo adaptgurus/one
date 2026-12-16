@@ -1,0 +1,49 @@
+# Historical regression input for test_rollback_guard.py. Never run as a script.
+# adaptgurus/one 9c22b201df93e977dc4ef91a4647a1098e278198
+# evidence/onedrs-r10-live-reschedule-20261114/cohort-attempt3/cohort_test.py
+# Git blob ef280b5387eb75d6d203dfe3a6a83ef52c80daa5
+# Only quorum and the prepared branch of the finally block are included.
+# Tests inject local fakes for the clock, reads and restoration actions.
+
+def quorum(wait=0):
+    global leader
+    start=time.monotonic(); last=''
+    while True:
+        try:
+            states={i:{k:r.findtext(k) for k in ['STATE','TERM','COMMIT','LOG_INDEX']} for i in HOSTS for r in [E.fromstring(rpc(i,'one.zone.raftstatus'))]}
+            leaders=[i for i,r in states.items() if r['STATE']=='3']; assert len(leaders)==1
+            leader=leaders[0]
+            assert all(r['STATE'] in ['2','3'] for r in states.values()) and len({r['TERM'] for r in states.values()})==1
+            assert all(int(r['COMMIT'])>=int(states[leader]['COMMIT']) for r in states.values())
+            return states
+        except Exception as ex:
+            last=str(ex)
+            if time.monotonic()-start>=wait: raise RuntimeError('quorum verification failed: '+last)
+            time.sleep(1)
+
+if prepared:
+    try:
+        # Reestablish all cores if an interruption happened during the stopped maintenance phase.
+        if stopped:
+            for i in HOSTS:
+                try: actor(i,'stop');actor(i,'rollback')
+                except Exception as ex: recovery_errors.append('partial phase host '+str(i)+': '+str(ex))
+            for i in HOSTS: actor(i,'start-core')
+            quorum(90)
+            if result.get('zone_disabled') or disabled: unfreeze()
+            stopped=False
+        # A completed candidate cohort is returned to the original package regardless of test outcome.
+        current={i:actor(i,'readback')['core'] for i in HOSTS}
+        if any(x==NEW for x in current.values()):
+            result['rollback_raft']=transition('rollback')
+        elif result.get('zone_disabled') or disabled:
+            quorum(60);unfreeze()
+        for i in prepared: actor(i,'restore-services')
+        for i in prepared: actor(i,'finish')
+        result['after_raft']=quorum(30)
+        after=inventory();(D/'cohort-vm-after.json').write_text(json.dumps(after,indent=2)+'\n')
+        result['original_VM_records_preserved']=before is not None and all(after.get(i)==v for i,v in before.items())
+        result['final_all_cores_original_r8']=all(actor(i,'readback')['core']==BASE for i in HOSTS)
+        result['temporary_lab_keys_removed']=all(not actor(i,'readback')['key_added'] for i in prepared)
+        result['original_services_restored']=True
+    except BaseException as ex: recovery_errors.append(str(ex))

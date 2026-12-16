@@ -7,8 +7,9 @@ from rollback_guard import (EvidenceError, Status, SyncReceipt, SyncTimeout,
                             UnsafeSnapshot, complete_restoration, parse_status,
                             wait_strict_sync)
 
-ROOT = Path(__file__).resolve().parents[2]
-OLD = ROOT / 'evidence/onedrs-r10-live-reschedule-20261114/cohort-attempt3/cohort_test.py'
+# Keep the two historical AST nodes with the suite. Release source trees
+# exclude the live evidence directory, including its original lab runner.
+OLD = Path(__file__).resolve().parent / 'testdata' / 'legacy_cohort_attempt3.py.txt'
 
 
 class Clock:
@@ -211,8 +212,9 @@ class LegacyReproductionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as c:q(2)
         self.assertEqual(str(c.exception),'quorum verification failed: ')
     def test_actual_old_finally_skips_remaining_restoration(self):
-        tree=ast.parse(OLD.read_text());main=next(x for x in tree.body if isinstance(x,ast.Try) and x.finalbody)
-        branch=next(x for x in main.finalbody if isinstance(x,ast.If));block=branch.body[0]
+        tree = ast.parse(OLD.read_text())
+        branch = next(x for x in tree.body if isinstance(x, ast.If))
+        block = branch.body[0]
         self.assertIsInstance(block,ast.Try)
         calls=[]
         def fail(*a):raise RuntimeError('quorum verification failed: ')
