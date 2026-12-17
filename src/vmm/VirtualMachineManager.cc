@@ -69,6 +69,9 @@ int VirtualMachineManager::start()
                     bind(&VirtualMachineManager::_shutdown, this, _1));
 
     register_action(VMManagerMessages::RESET,
+                    bind(&VirtualMachineManager::_reset, this, _1));
+
+    register_action(VMManagerMessages::REBOOT,
                     bind(&VirtualMachineManager::_reboot, this, _1));
 
     register_action(VMManagerMessages::CANCEL,
