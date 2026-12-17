@@ -15,6 +15,7 @@
 # -------------------------------------------------------------------------- #
 
 import os
+import subprocess
 import SCons
 
 ############
@@ -23,17 +24,9 @@ import SCons
 
 
 def build_lex(target, source, env):
-    cwd = os.getcwd()
-
     src = SCons.Util.to_String(source[0])
-    src_dir = os.path.dirname(src)
-    src_name = os.path.basename(src)
-
-    os.chdir(src_dir)
-    os.system("flex "+src_name)
-    os.chdir(cwd)
-
-    return None
+    directory, filename = os.path.split(src)
+    return subprocess.call(["flex", filename], cwd=directory or ".")
 
 
 def emitter_lex(target, source, env):
@@ -52,19 +45,13 @@ def add_lex(environment):
 
 
 def build_bison(target, source, env):
-    cwd = os.getcwd()
-
     src = SCons.Util.to_String(source[0])
-    src_dir = os.path.dirname(src)
-    src_name = os.path.basename(src)
-    (base, ext) = os.path.splitext(src_name)
-
-    os.chdir(src_dir)
-    os.system("bison "+src_name)
-    os.rename(base+".hh", base+".h")
-    os.chdir(cwd)
-
-    return None
+    directory, filename = os.path.split(src)
+    # The checked-in .hh is a symlink to .h. Renaming it over .h
+    # would create a self-referential link on regeneration.
+    header = os.path.splitext(filename)[0] + ".h"
+    return subprocess.call(["bison", "--defines=" + header, filename],
+                           cwd=directory or ".")
 
 
 def emitter_bison(target, source, env):
