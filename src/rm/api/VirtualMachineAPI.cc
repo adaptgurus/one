@@ -819,19 +819,13 @@ Request::ErrorCode VirtualMachineAPI::deploy(int vid,
     // ------------------------------------------------------------------------
     // Add a new history record
     // ------------------------------------------------------------------------
-    if (add_history(vm.get(),
-                    hid,
-                    cluster_id,
-                    hostname,
-                    vmm_mad,
-                    tm_mad,
-                    ds_id,
-                    enforce,
-                    att) != 0)
+    const int history_rc = add_history(vm.get(), hid, cluster_id, hostname, vmm_mad,
+                                       tm_mad, ds_id, enforce, att);
+    if (history_rc != 0)
     {
         vm->release_vnc_port();
-
-        return Request::INTERNAL;
+        return history_rc == Request::ONEDRS_NO_DISPATCH ?
+            Request::ONEDRS_NO_DISPATCH : Request::INTERNAL;
     }
 
     scope_guard.release(); // Success! Disarm the guard.
@@ -5222,10 +5216,17 @@ int VirtualMachineAPI::add_history(VirtualMachine * vm,
         publication.finish(0);
         return -1;
     }
-    if (one_drs_admission::require_demand_proof(cid, vm->get_oid(), hid,
-            enforce, true, att.resp_msg) != one_drs_admission::OK)
+    const int proof = one_drs_admission::require_demand_proof(
+        cid, vm->get_oid(), hid, enforce, true, att.resp_msg);
+    if (proof != one_drs_admission::OK)
     {
-        publication.finish(0);
+        // Only a native first-placement refusal, before any History attempt,
+        // can be retried by the scheduler as an undispatched operation.
+        if (publication.finish(0) == 0 && proof == one_drs_admission::PROOF_REQUIRED &&
+            att.plan_action.plan_id == -1 && !att.plan_action.generation.empty() &&
+            !att.scheduler_history_attempted && !vm->hasHistory() &&
+            vm->get_state() == VirtualMachine::PENDING)
+            return Request::ONEDRS_NO_DISPATCH;
         return -1;
     }
     if (vm->hasHistory() && (vm->history_sequence() < 0 || vm->history_sequence() == INT_MAX))

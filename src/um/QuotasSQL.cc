@@ -173,11 +173,20 @@ int QuotasSQL::insert_replace(SqlDB *db, bool replace, string& error_str)
             << oid << ",'" << escaped << "')";
     }
     db->free_str(escaped);
-    const int write_rc = exact_release_write.empty() ? db->exec_wr(oss) :
-        (replace && !previous_body.empty() ?
-            one_drs_admission::write_poweroff_quota(db, oss, table(), oid,
-                previous_body, xml_quota, exact_release_write) : -1);
-    if (write_rc != 0) return -1;
+    // First placement can check a cluster with no cluster-specific quota.
+    // A redundant UPDATE would invalidate the scheduler's current proof.
+    // Never fold a named release into this path. Even an unchanged ordinary
+    // replacement must pass the exact, single-row readback below.
+    const bool unchanged = replace && !previous_body.empty() &&
+                           exact_release_write.empty() && previous_body == xml_quota;
+    if (!unchanged)
+    {
+        const int write_rc = exact_release_write.empty() ? db->exec_wr(oss) :
+            (replace && !previous_body.empty() ?
+                one_drs_admission::write_poweroff_quota(db, oss, table(), oid,
+                    previous_body, xml_quota, exact_release_write) : -1);
+        if (write_rc != 0) return -1;
+    }
     // UPDATE can match no rows and still report SQL success. Verify the
     // committed complete XML before acknowledging this owner's mutation.
     ostringstream read;

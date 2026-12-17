@@ -1,6 +1,7 @@
 #include "OneDRSAdmission.h"
 #include "OneDRSMaterial.h"
 #include "OneDRSMoveCompletion.h"
+#include "OneDRSStandardReservation.h"
 #include "OneDRSOperatorJournal.h"
 #include "Callbackable.h"
 #include "LogDB.h"
@@ -687,6 +688,20 @@ bool owner_change(const State& state, const std::string& table,
         const int delta = already ? 0 : direction;
         if (new_cpu - old_cpu != delta * state.cpu || new_mem - old_mem != delta * state.memory ||
             new_count - old_count != delta) return false;
+        // Host::add_capacity records a second, typed membership for an
+        // ordinary VM. Only recognize the exact new ID on first placement.
+        if (direction > 0 && !already && state.operation == "deploy" &&
+            state.source_sequence == -1 && state.target_sequence == 0 &&
+            new_xml.count_nodes("/HOST/ENCRYPTION_STANDARD_VMS/ID[.='" +
+                std::to_string(state.vm_id) + "']") == 1)
+        {
+            std::string body;
+            ObjectXML vm;
+            if (!row(database, "vm_pool", state.vm_id, -1, body) || body.empty() ||
+                vm.update_from_str(body) != 0 ||
+                !one_drs_standard_reservation::match(old_xml, new_xml, vm, state.vm_id))
+                return false;
+        }
         remove = {"/HOST/VMS", "/HOST/HOST_SHARE/CPU_USAGE", "/HOST/HOST_SHARE/MEM_USAGE", "/HOST/HOST_SHARE/RUNNING_VMS"};
     }
     else return false;

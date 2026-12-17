@@ -1189,7 +1189,14 @@ bool PlanManager::start_action(Plan& plan, PlanAction& action, const one_drs_dis
 
         if (auto vm = vm_pool->get(action.vm_id()))
         {
-            vm->set_template_error_message(error_msg);
+            // Preserve the refusal in the manager log. The next accepted
+            // plan clears SCHED_MESSAGE. Never clear a VM lifecycle error.
+            if (no_dispatch && plan_id == -1 && rc == Request::ONEDRS_NO_DISPATCH &&
+                admission == one_drs_admission::OK && vm_action == VMActions::DEPLOY_ACTION &&
+                vm->get_state() == VirtualMachine::PENDING && !vm->hasHistory())
+                vm->set_template_error_message("SCHED_MESSAGE", error_msg);
+            else
+                vm->set_template_error_message(error_msg);
 
             vm_pool->update(vm.get());
         }
@@ -1230,12 +1237,16 @@ void PlanManager::action_finished(int plan_id, int action_id, PlanState state,
 
         if (plan_pool->update(plan.get()) == 0)
         {
-            trigger_placement = plan_id == -1 && plan->state() != PlanState::APPLYING;
+            trigger_placement = plan_id == -1 && plan->state() == PlanState::DONE;
             one_drs_move::action_finished(*plan, plan->state() == PlanState::DONE);
         }
         else
             NebulaLog::error("PLM", "Native terminal plan persistence is unresolved");
     }
+
+    // place_finished can immediately call place(), which locks plan -1.
+    // Publish the terminal state first and release the non-recursive lock.
+    plan.reset();
 
     if (trigger_placement)
     {
@@ -1449,7 +1460,13 @@ void PlanManager::execute_plans()
             NebulaLog::error("PLM", "Native plan execution persistence is unresolved");
             continue;
         }
-        if (plan_id == -1 && plan->state() != PlanState::APPLYING)
+        // Only advance the queue immediately on success. A refused placement
+        // must wait for the scheduler retry window to avoid a tight loop.
+        if (plan_id == -1 && plan->state() == PlanState::DONE)
+        {
+            // PLACE will lock the global plan to capture a fresh input.
+            plan.reset();
             nd.get_sm()->place_finished();
+        }
     }
 }
