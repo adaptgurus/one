@@ -2804,6 +2804,16 @@ int LibVirtDriver::deployment_description_kvm(
              << "\t\t</tpm>\n";
     }
 
+    get_attribute(vm, host, cluster, "FEATURES", "GUEST_AGENT", guest_agent);
+
+    if ( guest_agent )
+    {
+        file << "\t\t<channel type='unix'>" << endl
+             << "\t\t\t<source mode='bind'/>"
+             << "<target type='virtio' name='org.qemu.guest_agent.0'/>" << endl
+             << "\t\t</channel>" << endl;
+    }
+
     file << "\t</devices>" << endl;
 
     // ------------------------------------------------------------------------
@@ -2849,7 +2859,6 @@ int LibVirtDriver::deployment_description_kvm(
     get_attribute(vm, host, cluster, "FEATURES", "APIC", apic);
     get_attribute(vm, host, cluster, "FEATURES", "HYPERV", hyperv);
     get_attribute(vm, host, cluster, "FEATURES", "LOCALTIME", localtime);
-    get_attribute(vm, host, cluster, "FEATURES", "GUEST_AGENT", guest_agent);
     get_attribute(vm, host, cluster, "FEATURES", "GIC", gic);
     get_attribute(vm, host, cluster, "FEATURES", "RAS", ras);
 
@@ -2922,16 +2931,6 @@ int LibVirtDriver::deployment_description_kvm(
         }
 
         file << "\t</clock>" << endl;
-    }
-
-    if ( guest_agent )
-    {
-        file << "\t<devices>" << endl
-             << "\t\t<channel type='unix'>" << endl
-             << "\t\t\t<source mode='bind'/>"
-             << "<target type='virtio' name='org.qemu.guest_agent.0'/>" << endl
-             << "\t\t</channel>" << endl
-             << "\t</devices>" << endl;
     }
 
     // ------------------------------------------------------------------------
