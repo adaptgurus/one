@@ -66,8 +66,10 @@ class PredictiveInputTests(unittest.TestCase):
                                            used_memory_forecast=forecast_memory,
                                            used_cpu_forecast=forecast_cpu)))
         parser = self.parser()
+        parser.mode = "PLACE"
         parser._reserve_input = None
         parser._reserve_state = None
+        parser._confidential_capacity = {}
         parser.scheduler_driver_action = NS(host_pool=NS(host=[host]))
         with patch.object(OptimizerParser, "_parse_local_dstore_capacities", return_value={}), \
              patch.object(OptimizerParser, "_build_net_capacity", return_value=0.0), \

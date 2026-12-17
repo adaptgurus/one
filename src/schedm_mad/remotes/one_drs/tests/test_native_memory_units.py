@@ -32,6 +32,7 @@ def native_host(host_id, max_kib, allocated_kib, cpu_hundredths, used_kib):
 def parse(hosts):
     # Exercise exact production parser without initializing an external solver.
     parser=OptimizerParser.__new__(OptimizerParser)
+    parser.mode = "PLACE"
     parser._reserve_input = None
     parser._reserve_state = None
     parser._confidential_capacity = {}

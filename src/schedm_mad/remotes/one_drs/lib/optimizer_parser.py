@@ -58,6 +58,10 @@ from lib.resilience import (
 )
 
 
+class MissingPlacementObservations(ValueError):
+    """A PLACE request lacks capacity observations required for scheduling."""
+
+
 class OptimizerParser:
     CONFIG_FILE_PATH = "/etc/one/schedulers/one_drs.conf"
     SOLVERS = {"GLPK": GLPK_CMD, "CBC": COIN_CMD, "COINMP": COINMP_DLL}
@@ -1261,6 +1265,14 @@ class OptimizerParser:
     def _parse_host_capacities(self, *, production_only=False) -> list[HostCapacity]:
         result = []
         for host in self.scheduler_driver_action.host_pool.host:
+            if self.mode.upper() == "PLACE":
+                # An unobserved host must not be treated as an idle host.
+                capacity = getattr(host.monitoring, "capacity", None)
+                if (getattr(capacity, "used_memory", None) is None or
+                        getattr(host.host_share, "cpu_usage", None) is None):
+                    raise MissingPlacementObservations(
+                        f"Host {host.id} lacks placement observations for memory or CPU"
+                    )
             failure_domain, explicit_failure_domain = self._host_failure_domain(host)
             readiness = [
                 child for child in (host.template.children if host.template else [])

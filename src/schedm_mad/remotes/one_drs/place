@@ -26,6 +26,8 @@ import base64
 import time
 
 from lib import OptimizerParser, OptimizerSerializer
+from lib.optimizer_parser import MissingPlacementObservations
+from lib.reserve_input import MissingReservePolicyFields
 
 
 def main():
@@ -34,8 +36,12 @@ def main():
     decoded_data = base64.b64decode(stdin_data)
 
     # Parse XML input and build Optimizer
-    parser = OptimizerParser(stdin_data=decoded_data, mode="place")
-    optimizer = parser.build_optimizer()
+    try:
+        parser = OptimizerParser(stdin_data=decoded_data, mode="place")
+        optimizer = parser.build_optimizer()
+    except (MissingPlacementObservations, MissingReservePolicyFields) as error:
+        OptimizerParser.log_general("ERROR", str(error))
+        return 1
 
     # Execute Optimizer
     start_time = time.time()

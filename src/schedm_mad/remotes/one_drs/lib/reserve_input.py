@@ -11,6 +11,10 @@ from lib.models.admission import AdmissionInput
 from lib.vmgroup_recovery import reconcile_groups
 
 
+class MissingReservePolicyFields(ValueError):
+    """A protected cluster snapshot lacks mandatory admission fields."""
+
+
 @dataclass(frozen=True)
 class StrandedResident:
     vm_id: int
@@ -293,7 +297,7 @@ def _native_policy(root) -> dict[str, object]:
             continue
         if set(values) != _POLICY_FIELDS:
             missing = sorted(_POLICY_FIELDS - set(values))
-            raise ValueError("Protected native policy must explicitly preserve every hard field; missing: " + ", ".join(missing))
+            raise MissingReservePolicyFields("Protected native policy must explicitly preserve every hard field; missing: " + ", ".join(missing))
         result = {}
         for name, value in values.items():
             if name in _POLICY_BOOL:
